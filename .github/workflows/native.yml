@@ -120,6 +120,21 @@ jobs:
           NATIVE_VERIFY_LOGS="$PWD/wheel-evidence/native" \
             bash scripts/gates/native-verify.sh "$CHECK_PYTHON" dist
 
+      - name: Verify a presented desktop window from the installed wheel
+        # E8/GW-7: run, look, decode and quit on a real window. This is not an
+        # offscreen substitute; exit 2 means the runner has no usable desktop.
+        if: runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 8
+        env:
+          CHECK_PYTHON: ${{ matrix.python }}
+          WHEEL_DESKTOP_EVIDENCE: ${{ github.workspace }}/wheel-evidence/desktop-windows
+        run: |
+          # Git Bash needs a POSIX temporary directory on Windows.
+          export TMPDIR=/tmp
+          uv run --no-project --python "$CHECK_PYTHON" python \
+            scripts/gates/native-desktop-wheel.py "$CHECK_PYTHON" dist
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
