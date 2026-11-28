@@ -645,6 +645,13 @@ def probe_spec(probe, script, out):
             "expect": {"gui_scale_over": 1.0},
         }
     if probe == "gui":
+        # The slider is proven through G_ref; the visible change is measured on
+        # the reset rail. Measuring the slider and reset together hid both: the
+        # reset returns the bodies to their seeded layout, so the frame after
+        # the events looked like the frame before them (0.0226 rust / 0.0297
+        # python) while a no-event run moved further (1.4455 / 1.9114). One
+        # frame of reset changes the evolved layout by 0.4440 rust / 0.6137
+        # python; one frame without the reset moves it 0.0258 / 0.0413.
         return common | {
             "dt": 1 / 30,
             "rails": [
@@ -652,15 +659,23 @@ def probe_spec(probe, script, out):
                 {
                     "events": [
                         {"kind": "bus", "name": "gui:slider:G:change", "payload": {"value": 1.0}},
-                        {"kind": "bus", "name": "gui:button:reset:click", "payload": {}},
                     ],
                     "frames": 20,
-                    "save": "after.png",
+                    "save": "after_slider.png",
+                    "snapshot": True,
+                    "namespace": ["G_ref"],
+                },
+                {
+                    "events": [
+                        {"kind": "bus", "name": "gui:button:reset:click", "payload": {}},
+                    ],
+                    "frames": 1,
+                    "save": "after_reset.png",
                     "snapshot": True,
                     "namespace": ["G_ref"],
                 },
             ],
-            "diff": [0, 1],
+            "diff": [1, 2],
             "expect": {"ns_G_ref": 1.0, "diff_mean_abs": 0.05},
         }
     if probe == "vehicle":

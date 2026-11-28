@@ -361,8 +361,10 @@ def main():
             )
         rails = []
         images = []
-        wanted = tuple(spec.get("namespace", ()))
         for index, rail in enumerate(spec.get("rails", [])):
+            # A rail names the globals it wants snapshotted; the top-level
+            # namespace stays as the fallback for specs that share one list.
+            wanted = tuple(rail.get("namespace", spec.get("namespace", ())))
             for event in rail.get("events", []):
                 apply_event(engine, event)
             if rail.get("clear"):
