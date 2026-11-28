@@ -55,6 +55,7 @@ UNSUPPORTED_MARKERS = (
     "no suitable gpu adapter",
     "no compatible adapter",
     "no adapters found",
+    "hardware adapter required",
     "requestadaptererror",
     "failed to create window",
     "failed to create a window",
@@ -202,12 +203,17 @@ def wait_for_url(stream, deadline):
 
 
 def unsupported_marker(log_path):
+    """The host's own line for the first unsupported marker, or None."""
     try:
-        text = Path(log_path).read_text(encoding="utf-8", errors="replace").lower()
+        raw = Path(log_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
+    text = raw.lower()
     for marker in UNSUPPORTED_MARKERS:
         if marker in text:
+            for line in raw.splitlines():
+                if marker in line.lower():
+                    return line.strip()
             return marker
     return None
 
@@ -504,7 +510,7 @@ def probe(probe_dir, console, wheel):
         if marker and error.code == 1:
             status["status"] = "unsupported-host"
             status["exit_code"] = 2
-            status["reason"] = f"the host cannot open a desktop window: {marker}"
+            status["reason"] = f"the host has no usable desktop: {marker}"
     except BaseException:
         status["status"] = "wrong-test"
         status["exit_code"] = 1
