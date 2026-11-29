@@ -363,11 +363,11 @@ class FakePool:
         self.jobs = {}  # node -> Future, in the order submitted
         self.submitted = []
 
-    def submit(self, fn, *args):
+    def submit(self, fn, *args, **kwargs):
         from concurrent.futures import Future
 
         f = Future()
-        f.job = (fn, args)
+        f.job = (fn, args, kwargs)
         node = tuple(args[1:])
         self.jobs[node] = f
         self.submitted.append(node)
@@ -379,8 +379,8 @@ class FakePool:
             if f.cancelled():
                 del self.jobs[node]
             elif not keep(node):
-                fn, args = f.job
-                f.set_result(fn(*args))
+                fn, args, kwargs = f.job
+                f.set_result(fn(*args, **kwargs))
                 del self.jobs[node]
 
     def shutdown(self, **_):
