@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from itertools import count
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -42,7 +43,7 @@ from manifoldx.resources import (
 )
 from manifoldx.systems import Query
 from manifoldx.textures import TextureHandle, _mip_chain
-from manifoldx.world import World
+from manifoldx.world import Clock, Entity, World
 
 
 def _color(value):
@@ -101,6 +102,54 @@ class _Rows:
 
     def get_component_data(self, name, indices):
         return self._components[name][indices]
+
+
+class _NativeQuery(ComponentView):
+    def __init__(self, arrays, slots):
+        super().__init__(_Rows(arrays), list(arrays), np.arange(len(slots), dtype=np.intp))
+        self._slots = slots
+
+    def __iter__(self):
+        return iter(self._slots)
+
+
+class _NativeStore:
+    """Component registration for declarations that use the Engine store."""
+
+    def __init__(self, engine):
+        self._engine = engine
+        self._components = {}
+
+    def register_component(self, name, dtype, shape):
+        from manifoldx.components import _COMPONENT_CLASSES
+
+        component = _COMPONENT_CLASSES[name]
+        if component._dtype != dtype or component._shape != shape:
+            raise ValueError(f"{name}: component layout differs from its declaration")
+        self._engine._register_component(component)
+
+
+class _NativeColumn:
+    """Slot-indexed writes to the corresponding native component rows."""
+
+    def __init__(self, engine, component):
+        self._engine = engine
+        self._component = component
+
+    def __setitem__(self, key, value):
+        engine = self._engine
+        slots, *fields = key if isinstance(key, tuple) else (key,)
+        slots = np.asarray(slots)
+        entities = engine._live_entities(slots.flat)
+        if len(entities) != slots.size:
+            raise ValueError("component write requires live entity slots")
+        name = engine._column_name(self._component)
+        read = engine._world._readback(
+            engine._world._native.read_component(name, engine._world._handles(entities))
+        )
+        rows = read.numpy().copy()
+        rows[((0 if slots.ndim == 0 else slice(None)), *fields)] = value
+        engine._world.replace(self._component, entities, rows)
 
 
 class _TransformHandle:
@@ -163,6 +212,9 @@ class _EntityHandle:
         self.indices = np.array([entity.slot for entity in entities])
         self.transform = _TransformHandle(engine, entities[0])
 
+    def destroy(self):
+        self._engine._destroy_live_entities(self._entities)
+
     def set_geometry(self, geometry):
         if hasattr(geometry, "to_geometry"):
             geometry = geometry.to_geometry()
@@ -194,10 +246,7 @@ class _NativeEngine:
 
         if _preparing.get():
             raise RuntimeError("reload registration modules cannot create an Engine")
-        if pipelined:
-            raise NotImplementedError(
-                "Python graphics pipelining is unavailable with the Rust Engine"
-            )
+        self.pipelined = pipelined
         if not 1 <= max_fps <= 1000:
             raise ValueError("max_fps must be between 1 and 1000")
         self.title, self.w, self.h = title, width, height
@@ -247,12 +296,14 @@ class _NativeEngine:
         self._task_errors = []
         self._frame_waiters = FrameWaiters(self._get_active_loop)
         self._application_systems = {}
+        self._warned_serial_systems = False
         self._systems_changed = False
         self._registration_reload = None
         self.lines = Lines()
         self.benders = []
         self._line_rows = {}
         self._world = World(max_entities)
+        self.store = _NativeStore(self)
         self._position_binding = None
         self._compute_classes = {}
         self._compute_columns = set()
@@ -271,13 +322,14 @@ class _NativeEngine:
 
         for component in _COMPONENT_CLASSES.values():
             if not component._gpu_only:
-                self._world.register(component)
+                self._register_component(component)
         self._registries = {"Mesh": {}, "Material": {}}
         self._view_materials = {}
         self._mesh_ids = count(1)
         self._material_ids = count(1)
         self._cell_versions = count(1)
         self._streamers = WeakSet()
+        self._executor = None
         self._process_executor = None
         self._pending_tasks = []
         self._manual_registry = MaterialRegistry()
@@ -591,6 +643,10 @@ class _NativeEngine:
         return lines
 
     def _begin_application_frame(self, dt):
+        from manifoldx.engine import Engine
+
+        self._finish_texture_reads()
+        Engine._drain_tasks(self)
         self._last_dt = dt
         payload = {"dt": dt, "elapsed": self.elapsed, "frame": self._frame_index}
         self._frame_index += 1
@@ -598,7 +654,7 @@ class _NativeEngine:
         self.input._begin_frame()
         self._pump_events()
 
-    def _desktop_begin_frame(self, size, dpi, elapsed, events, world_available):
+    def _desktop_begin_frame(self, size, dpi, elapsed, events, world_available, dt=None):
         # Dev-channel requests run at the frame barrier, before this frame's events
         # are delivered and the Rust scheduler dispatches its systems.
         if self._dev_channel is not None:
@@ -607,6 +663,8 @@ class _NativeEngine:
         self._finish_look()
         self._arm_look()
         self.elapsed = elapsed
+        if dt is not None:
+            self._last_dt = dt
         self._world._running = not world_available
         self._world._started = True
         try:
@@ -680,23 +738,29 @@ class _NativeEngine:
 
     def component(self, cls):
         cls = _make_component_class(cls, None)
-        width = sum(size for _, size in cls._component_start_idx.values())
-        self._world.register(cls.__name__, kind="f32", width=width)
+        if issubclass(cls, Component):
+            self._register_component(cls)
+        else:
+            width = sum(size for _, size in cls._component_start_idx.values())
+            self._world._register(cls.__name__, kind="f32", width=width, scene=True)
         return cls
 
     def system(self, callback=None, *, parallel=False):
-        if parallel:
-            raise NotImplementedError(
-                "parallel Engine systems require explicit World access declarations"
-            )
         if callback is None:
-            return self.system
+            return lambda fn: self.system(fn, parallel=parallel)
+        if parallel and not self._warned_serial_systems:
+            warnings.warn(
+                "Rust Engine systems with implicit scene access execute in registration order",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self._warned_serial_systems = True
         if iscoroutinefunction(callback):
             raise NotImplementedError("the Rust base Engine requires synchronous systems")
         if callback in self._application_systems:
             raise ValueError("system is already registered")
         self._application_systems[callback] = self._bind_application_system(
-            callback, callback.__annotations__.values(), register=True
+            callback, get_type_hints(callback).values(), register=True
         )
         self._systems_changed = True
         return callback
@@ -714,35 +778,58 @@ class _NativeEngine:
                     columns.append(self._column_key(component))
         columns = tuple(dict.fromkeys(columns))
         access = tuple(dict.fromkeys((*columns, "Transform", "Mesh")))
+        indices = self._world._columns(columns)
+        layouts = [self._world._metadata[index][:3] for index in indices]
 
-        def invoke(snapshot, commands):
-            self._finish_texture_reads()
-            if self._pending_tasks:
-                from manifoldx.engine import Engine
-
-                Engine._drain_tasks(self)
-            clock = snapshot.clock
-            self.elapsed = self._time_base + clock.time
-            data = {key: snapshot.read(key) for key in columns}
+        def query_data(data):
             selected = None
             for value in data.values():
                 ids = {entity for entity, member in zip(value.entities, value.membership) if member}
                 selected = ids if selected is None else selected & ids
             entities = (
                 tuple(entity for entity in next(iter(data.values())).entities if entity in selected)
-                if data
-                else ()
+                if data else ()
             )
             arrays = {}
             for key, value in data.items():
                 rows = {entity: index for index, entity in enumerate(value.entities)}
-                arrays[self._column_name(key)] = value.numpy()[
-                    [rows[entity] for entity in entities]
-                ]
+                arrays[self._column_name(key)] = value.numpy()[[rows[entity] for entity in entities]]
+            return entities, arrays
+
+        def invoke_owned(clock):
+            self.elapsed = self._time_base + clock.time
+            self._world._running = False
+            try:
+                entities, arrays = query_data({key: self._world.query(key).read() for key in columns})
+                originals = {name: rows.copy() for name, rows in arrays.items()}
+                origin = self._origin_vector()
+                callback(_NativeQuery(arrays, entities), clock.dt)
+                for key in columns:
+                    name = self._column_name(key)
+                    rows = arrays[name]
+                    changed = np.flatnonzero(np.any(rows != originals[name], axis=1))
+                    if not len(changed):
+                        continue
+                    changed_entities = [entities[i] for i in changed]
+                    live = set(self._live_entities(entity.slot for entity in changed_entities))
+                    keep = [i for i, entity in enumerate(changed_entities) if entity in live]
+                    if keep:
+                        updated = rows[changed[keep]]
+                        if name == "Transform":
+                            updated[:, :3] += origin - self._origin_vector()
+                        self._world.replace(key, [changed_entities[i] for i in keep], updated)
+            finally:
+                self._world._running = True
+
+        def invoke(snapshot, commands):
+            if commands is None:
+                return invoke_owned(Clock(*snapshot))
+            clock = snapshot.clock
+            self.elapsed = self._time_base + clock.time
+            data = {key: snapshot.read(key) for key in columns}
+            entities, arrays = query_data(data)
             originals = {name: rows.copy() for name, rows in arrays.items()}
-            query = ComponentView(
-                _Rows(arrays), list(arrays), np.arange(len(entities), dtype=np.intp)
-            )
+            query = _NativeQuery(arrays, [entity.slot for entity in entities])
             self._commands, self._entities = commands, entities
             self._snapshot = snapshot
             self._callback_origin = self._origin_vector()
@@ -890,7 +977,8 @@ class _NativeEngine:
 
     def _register_component(self, component):
         if component not in self._world._schemas:
-            self._world.register(component)
+            self._world._register(component, scene=True)
+            self.store._components[component.__name__] = _NativeColumn(self, component)
 
     def _mesh(self, geometry, *, reuse=None):
         registry = self._registries["Mesh"]
@@ -930,6 +1018,7 @@ class _NativeEngine:
             np.asarray(geometry.get("uvs", [])).tolist(),
             (
                 colors.tolist(), joints, surfaces.tolist(),
+                np.asarray(geometry.get("facade", []), dtype="f4").tolist(),
             ),
         )
         registry[key] = (index, geometry)
@@ -937,8 +1026,9 @@ class _NativeEngine:
 
     def _replace_geometry(self, entities, geometry):
         if self._commands is None:
-            raise RuntimeError("geometry swaps require a native frame command lease")
-        data = self._snapshot.read("Mesh")
+            data = self._world.query("Mesh").read()
+        else:
+            data = self._snapshot.read("Mesh")
         owners = dict(zip(data.entities, zip(data.membership, data.numpy().ravel())))
         owned = set(entities)
         if any(entity not in owners or not owners[entity][0] for entity in owned):
@@ -964,7 +1054,9 @@ class _NativeEngine:
         reuse = next(iter(old)) if len(old) == 1 and old.isdisjoint(others) else None
         index = self._mesh(geometry, reuse=reuse)
         if index not in old or len(old) != 1:
-            self._commands.replace("Mesh", entities, np.full((len(entities), 1), index, dtype="uint32"))
+            rows = np.full((len(entities), 1), index, dtype="uint32")
+            target = self._world if self._commands is None else self._commands
+            target.replace("Mesh", entities, rows)
         for key, (mesh, obj) in list(registry.items()):
             if mesh in old and mesh not in others and obj is not geometry:
                 del registry[key]
@@ -991,6 +1083,12 @@ class _NativeEngine:
         materials.clear()
         self._view_materials.clear()
         self._graphics.take_unused_view_materials()
+
+    def background(self, fn):
+        """Run pure CPU preparation on the engine's background thread."""
+        from manifoldx.engine import Engine
+
+        return Engine.background(self, fn)
 
     def submit_process(self, fn, *args):
         """Submit CPU preparation to a spawned process without sharing GPU objects."""
@@ -1345,10 +1443,28 @@ class _NativeEngine:
             frames.append(((int(index), None), int(clip_id), float(position)))
         self._graphics.pose_frames(frames)
 
+    def _live_entities(self, indices):
+        self._world._owner()
+        handles = self._world._native.live_handles([int(index) for index in indices])
+        return tuple(Entity(slot, generation, self._world._identity) for slot, generation in handles)
+
     def destroy(self, indices):
+        slots = tuple(dict.fromkeys(int(index) for index in indices))
         if self._commands is None:
-            raise RuntimeError("destroy requires an active native system")
-        self._pending_destroy.extend(self._entities[i] for i in indices)
+            entities = self._live_entities(slots)
+        else:
+            by_slot = {entity.slot: entity for entity in self._snapshot.read("Transform").entities}
+            entities = tuple(by_slot[slot] for slot in slots if slot in by_slot)
+        self._destroy_live_entities(entities)
+
+    def _destroy_live_entities(self, entities):
+        if self._commands is not None:
+            self._pending_destroy.extend(entities)
+        else:
+            live = set(self._live_entities(entity.slot for entity in entities))
+            handles = self._world._handles(entity for entity in entities if entity in live)
+            if len(handles):
+                self._world._native.destroy(handles)
 
     def set_lights(self, lights):
         lights = list(lights)
@@ -1558,6 +1674,8 @@ class _NativeEngine:
             self._world.stop()
 
     def close(self):
+        from manifoldx.engine import Engine
+
         if self._closed:
             return
         self._closed = True
@@ -1569,14 +1687,11 @@ class _NativeEngine:
         self._texture_reads.clear()
         for streamer in list(self._streamers):
             streamer.close()
-        if self._process_executor is not None:
-            self._process_executor.shutdown(wait=False, cancel_futures=True)
         try:
-            if self._started:
-                from manifoldx.engine import Engine
-
+            if self._started or self._desktop_ran:
                 Engine.shutdown_events(self)
         finally:
+            Engine._shutdown_task_workers(self)
             self._gui_runtime.reset()
             self.gui.clear()
             self._graphics.close()
@@ -1625,8 +1740,10 @@ class _NativeEngine:
                 self._desktop_probe,
                 (self._desktop_begin_frame, self._desktop_finish_frame),
                 debug=debug,
+                pipelined=bool(self.pipelined),
+                realtime=self._fixed_dt is None and self.pipelined is not None,
             )
-            self.elapsed = self.desktop_report["scheduler_frames"] / hz
+            self.elapsed = self.desktop_report["elapsed"]
             self.desktop_report["gui_getter_calls"] = self._gui_runtime.getter_total
             if location := os.environ.get("MANIFOLDX_DESKTOP_REPORT"):
                 Path(location).write_text(json.dumps(self.desktop_report, indent=2) + "\n")

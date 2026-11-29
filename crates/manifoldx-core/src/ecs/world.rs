@@ -628,6 +628,26 @@ impl World {
         element: ElementType,
         width: u32,
     ) -> Result<usize, WorldError> {
+        self.register_column(name, element, width, false)
+    }
+
+    /// Add an empty column while the scene owner has exclusive access.
+    pub fn register_scene_component(
+        &mut self,
+        name: &str,
+        element: ElementType,
+        width: u32,
+    ) -> Result<usize, WorldError> {
+        self.register_column(name, element, width, true)
+    }
+
+    fn register_column(
+        &mut self,
+        name: &str,
+        element: ElementType,
+        width: u32,
+        allow_published: bool,
+    ) -> Result<usize, WorldError> {
         if name.trim().is_empty() {
             return Err(WorldError::EmptyName);
         }
@@ -636,7 +656,7 @@ impl World {
                 name: name.to_string(),
             });
         }
-        if self.published {
+        if self.published && !allow_published {
             return Err(WorldError::SchemaLocked {
                 name: name.to_string(),
             });
@@ -1094,6 +1114,34 @@ mod tests {
             WorldError::SchemaLocked {
                 name: "late".into()
             }
+        );
+    }
+
+    #[test]
+    fn the_scene_owner_can_add_an_unpopulated_column() {
+        let (mut world, position, _, _) = world(8);
+        let original = world
+            .spawn(
+                1,
+                &[ComponentPayload {
+                    component: position,
+                    data: f32_rows(&[&[1.0, 2.0, 3.0]]),
+                }],
+            )
+            .unwrap();
+        let late = world
+            .register_scene_component("late", ElementType::U32, 1)
+            .unwrap();
+        let readout = world.read_component(late, Some(&original)).unwrap();
+        assert_eq!(readout.ids, original);
+        assert_eq!(readout.membership, vec![false]);
+        assert_eq!(readout.data, u32_rows(&[&[0]]));
+        assert_eq!(
+            world
+                .read_component(position, Some(&original))
+                .unwrap()
+                .data,
+            f32_rows(&[&[1.0, 2.0, 3.0]]),
         );
     }
 

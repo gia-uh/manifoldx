@@ -160,6 +160,10 @@ pub trait DesktopApplication {
         Ok(())
     }
 
+    fn submitted(&mut self) -> Result<bool, RenderError> {
+        Ok(true)
+    }
+
     fn presented(&mut self, _frame: PresentedFrame) -> Result<(), RenderError> {
         Ok(())
     }
@@ -657,6 +661,9 @@ impl<A: DesktopApplication> Desktop<'_, A> {
         context.renderer.queue().submit([encoder.finish()]);
         let submit = submitted_at.elapsed();
         drop(color);
+        if !self.app.submitted()? {
+            return Ok(false);
+        }
         if self.options.suppress_present && self.options.sample_limit == Some(self.presents + 1) {
             // The diagnostic submits the final frame but never presents it.
             // Exit without another acquisition on the discarded swapchain image.

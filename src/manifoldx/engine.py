@@ -2306,15 +2306,19 @@ class Engine:
                 self._aio_loop.close()
         if self._render_canvas is not None:
             self._input_bridge.detach(self._render_canvas)
-        for executor in (self._executor, self._process_executor):
-            if executor is not None:
-                executor.shutdown(wait=False, cancel_futures=True)
+        self._shutdown_task_workers()
         if self._frame_pool is not None:
             self._frame_pool.shutdown(wait=False, cancel_futures=True)
             self._frame_pool = None
         if self._pipeline_executor is not None:
             self._pipeline_executor.shutdown(wait=False, cancel_futures=True)
             self._pipeline_executor = None
+
+    def _shutdown_task_workers(self):
+        for executor in (self._executor, self._process_executor):
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
+        self._pending_tasks.clear()
 
     def close(self) -> None:
         """Stop the engine and free the GPU device it requested; safe to call twice.

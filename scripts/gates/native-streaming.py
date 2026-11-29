@@ -370,6 +370,7 @@ def invalidation(output, *, facade=False):
             packed = _pack_now(lambda: mesh, ())
             assert packed.info["has_facade"]
             assert np.array_equal(np.frombuffer(packed.vbytes, np.float32).reshape(4, 14)[:, -4:], attributes)
+            mesh = mesh._replace(facade=attributes[:-1])
         return CellResult(((mesh, 0),), ((0, 1, bytes([current])),))
 
     def convert(request, rows):

@@ -233,6 +233,9 @@ class World:
 
     def register(self, component, *, kind=None, width=None):
         """Register a Component class or an explicitly typed component name."""
+        return self._register(component, kind=kind, width=width, scene=False)
+
+    def _register(self, component, *, kind=None, width=None, scene):
         self._owner()
         if self._started:
             raise RuntimeError("registration closes when the runtime starts")
@@ -252,7 +255,8 @@ class World:
             if kind is None or not component._dtype.isnative:
                 raise TypeError("native World supports native-endian float32 and uint32")
             width = component._shape[0]
-        column = self._native.register_component(name, kind, width)
+        register = self._native.register_scene_component if scene else self._native.register_component
+        column = register(name, kind, width)
         self._schemas[component] = column
         self._metadata.append((name, kind, width, layout))
         return column
@@ -423,6 +427,8 @@ class World:
     def _system_registration(self, callback, hz, reads, writes):
         @wraps(callback)
         def invoke(snapshot, commands):
+            if commands is None:  # the desktop scheduler lent the scene owner its World
+                return callback(snapshot, None)
             self._callback.active = True
             try:
                 return callback(_Snapshot(self, snapshot), _Commands(self, commands))

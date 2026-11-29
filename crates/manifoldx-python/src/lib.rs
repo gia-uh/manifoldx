@@ -564,6 +564,22 @@ impl PyNativeWorld {
         result.map_err(map_world_error)
     }
 
+    fn register_scene_component(&self, name: &str, kind: &str, width: u32) -> PyResult<usize> {
+        let element = parse_element(kind)?;
+        self.lock()?
+            .register_scene_component(name, element, width)
+            .map_err(map_world_error)
+    }
+
+    fn live_handles(&self, slots: Vec<u32>) -> PyResult<Vec<(u32, u64)>> {
+        let world = self.lock()?;
+        Ok(slots
+            .into_iter()
+            .filter_map(|slot| world.live_identity(slot))
+            .map(|entity| (entity.slot(), entity.generation()))
+            .collect())
+    }
+
     /// Publish `count` entities with `{component_name: 2-D array}` payloads.
     ///
     /// Each payload is C-contiguous with dtype `float32` or `uint32` and shape
