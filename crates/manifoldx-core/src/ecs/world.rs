@@ -1164,6 +1164,57 @@ mod tests {
     }
 
     #[test]
+    fn select_members_keeps_only_entities_carrying_every_column() {
+        let (mut world, position, mesh, marker) = world(8);
+        let pos = world
+            .spawn(1, &[ComponentPayload { component: position, data: f32_rows(&[&[1.0, 2.0, 3.0]]) }])
+            .unwrap();
+        let pos_mesh = world
+            .spawn(
+                1,
+                &[
+                    ComponentPayload { component: position, data: f32_rows(&[&[4.0, 5.0, 6.0]]) },
+                    ComponentPayload { component: mesh, data: u32_rows(&[&[7]]) },
+                ],
+            )
+            .unwrap();
+        let mesh_marker = world
+            .spawn(
+                1,
+                &[
+                    ComponentPayload { component: mesh, data: u32_rows(&[&[8]]) },
+                    ComponentPayload { component: marker, data: ColumnData::U32(Vec::new()) },
+                ],
+            )
+            .unwrap();
+        let all = world
+            .spawn(
+                1,
+                &[
+                    ComponentPayload { component: position, data: f32_rows(&[&[9.0, 10.0, 11.0]]) },
+                    ComponentPayload { component: mesh, data: u32_rows(&[&[12]]) },
+                    ComponentPayload { component: marker, data: ColumnData::U32(Vec::new()) },
+                ],
+            )
+            .unwrap();
+        let mut expected_mesh = pos_mesh.clone();
+        expected_mesh.extend(&mesh_marker);
+        expected_mesh.extend(&all);
+        let mut expected_position_mesh = pos_mesh.clone();
+        expected_position_mesh.extend(&all);
+        assert_eq!(world.select_members(&[mesh]).unwrap(), expected_mesh);
+        assert_eq!(
+            world.select_members(&[position, mesh]).unwrap(),
+            expected_position_mesh
+        );
+        assert_eq!(world.select_members(&[position, marker]).unwrap(), all);
+        assert_eq!(world.select_members(&[]).unwrap(), Vec::new());
+        assert_eq!(world.select_members(&[position, mesh, marker]).unwrap(), all);
+        assert_eq!(world.select_members(&[position]).unwrap().len(), 3);
+        assert!(world.select_members(&[position]).unwrap().contains(&pos_mesh[0]));
+    }
+
+    #[test]
     fn spawn_reads_values_defaults_and_membership() {
         let (mut world, position, mesh, marker) = world(8);
         let ids = world
