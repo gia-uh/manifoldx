@@ -443,12 +443,13 @@ def _clear_color(color):
 
 class Engine:
     def __new__(cls, *args, **kwargs):
-        import os
+        if cls is Engine and (args or "title" in kwargs):
+            from manifoldx._core import _selection
 
-        if cls is Engine and (args or "title" in kwargs) and os.environ.get("MANIFOLDX_CORE") == "rust":
-            from manifoldx._core import _make_native_engine
+            if _selection()[0] == "rust":
+                from manifoldx._core import _make_native_engine
 
-            return _make_native_engine(*args, **kwargs)
+                return _make_native_engine(*args, **kwargs)
         return super().__new__(cls)
 
     def __init__(

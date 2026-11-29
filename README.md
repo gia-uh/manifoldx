@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/pypi/l/manifold-gfx)](LICENSE)
 [![Tests](https://github.com/gia-uh/manifoldx/actions/workflows/test.yml/badge.svg)](https://github.com/gia-uh/manifoldx/actions/workflows/test.yml)
 
-A real-time 3D rendering engine built on pure [wgpu](https://github.com/gfx-rs/wgpu) with an Entity Component System (ECS) architecture. Written in Python with numpy for high-performance data handling.
+A real-time 3D rendering engine with an Entity Component System (ECS) architecture. The core — frame loop, entity store, scheduler, renderer and streaming — is Rust; applications are Python, with numpy for data preparation and their own systems.
 
 > ⚠️ **Beta / Academic Project** — This is an experimental proof-of-concept exploring the extent to which Python can be used for high-performance graphics via wgpu. Not recommended for production use. Expect bugs, breaking changes, and missing features.
 
