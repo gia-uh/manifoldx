@@ -16,6 +16,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Rust
+        # maturin builds manifoldx._core_native during `uv sync`, and after the
+        # move the Rust core is the engine these tests run against or the
+        # reference they are pinned to.
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install a software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
 
@@ -55,6 +61,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Rust
+        # maturin builds manifoldx._core_native during `uv sync`, and after the
+        # move the Rust core is the engine these tests run against or the
+        # reference they are pinned to.
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install a software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
 
@@ -79,6 +91,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Rust
+        # maturin builds manifoldx._core_native during `uv sync`, and after the
+        # move the Rust core is the engine these tests run against or the
+        # reference they are pinned to.
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install a software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
@@ -112,6 +130,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Rust
+        # maturin builds manifoldx._core_native during `uv sync`, and after the
+        # move the Rust core is the engine these tests run against or the
+        # reference they are pinned to.
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install a software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
