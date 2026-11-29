@@ -155,6 +155,8 @@ class WebReloader(HotReloader):
         port=devchannel.PORT,
         web_root=None,
     ):
+        # The dev loop prepares the same Python frame the web target transpiles.
+        os.environ.setdefault("MANIFOLDX_CORE", "python")
         super().__init__(
             script=None if script is None else str(script),
             module=module,
