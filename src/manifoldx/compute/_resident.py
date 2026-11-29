@@ -8,6 +8,7 @@ from time import perf_counter_ns
 
 import wgpu
 
+from manifoldx import counters
 from manifoldx.compute.kernel import _VERSION, _Kernel
 
 _WORKGROUP = 64
@@ -176,8 +177,8 @@ class GpuKernelGroup:
         size = len(data) + len(selected)
         self._admit(size)
         queue = self._device.queue
-        queue.write_buffer(self._data, 0, data)
-        queue.write_buffer(self._selected, 0, selected)
+        counters.write_buffer(queue, self._data, 0, data)
+        counters.write_buffer(queue, self._selected, 0, selected)
         queue.submit([])
         self._submitted(size)
         self._counts["upload_calls"] += 2
@@ -207,7 +208,7 @@ class GpuKernelGroup:
         compute.set_bind_group(0, bindings)
         compute.dispatch_workgroups((self._rows + _WORKGROUP - 1) // _WORKGROUP)
         compute.end()
-        queue.write_buffer(self._uniform, 0, uniforms)
+        counters.write_buffer(queue, self._uniform, 0, uniforms)
         queue.submit([encoder.finish()])
         self._submitted(len(uniforms))
         self._counts["dispatches"] += 1
