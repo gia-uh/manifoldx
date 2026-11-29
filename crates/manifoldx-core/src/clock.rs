@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 pub struct FrameClock {
     tick: u64,
     step: Duration,
+    elapsed: Option<Duration>,
     next_frame: Instant,
 }
 
@@ -13,6 +14,7 @@ impl FrameClock {
         Self {
             tick: 0,
             step,
+            elapsed: None,
             next_frame: Instant::now(),
         }
     }
@@ -22,15 +24,27 @@ impl FrameClock {
     }
 
     pub fn time(&self) -> f64 {
-        self.tick as f64 * self.dt()
+        self.elapsed
+            .map_or_else(|| self.tick as f64 * self.dt(), |time| time.as_secs_f64())
     }
 
     pub fn dt(&self) -> f64 {
         self.step.as_secs_f64()
     }
 
+    /// Adopt the measured step without resetting time already advanced.
+    pub fn set_step(&mut self, step: Duration) {
+        if self.elapsed.is_none() {
+            self.elapsed = Some(Duration::from_secs_f64(self.time()));
+        }
+        self.step = step;
+    }
+
     pub fn advance(&mut self) -> Instant {
         self.tick += 1;
+        if let Some(elapsed) = self.elapsed.as_mut() {
+            *elapsed += self.step;
+        }
         self.next_frame += self.step;
         self.next_frame
     }

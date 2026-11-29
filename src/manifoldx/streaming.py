@@ -206,8 +206,6 @@ def _pack_mesh(data, side, *, native):
     if data.surfaces is not None:
         geo["surfaces"] = np.asarray(data.surfaces, np.int32)
     if data.facade is not None:
-        if native:
-            raise ValueError("MeshData.facade requires facade_albedo support in the Rust renderer")
         geo["facade"] = np.asarray(data.facade, np.float32)
     levels = None
     if getattr(data, "albedo", None) is not None and side and data.surfaces is not None:
@@ -233,13 +231,20 @@ def _pack_native_vertices(geo):
             or any(not np.isfinite(values).all() for values in (positions, normals, colors))
             or not indices.size or indices.size % 3 or indices.max() >= len(positions)):
         raise ValueError("streamed mesh needs finite vertex triples and valid triangle indices")
-    rows = np.zeros((len(positions), 13), dtype=np.float32)
-    rows[:, :3], rows[:, 3:6], rows[:, 8:11] = positions, normals, srgb_to_linear(colors)
+    # Match the native vertex layout: facade coordinates occupy the spare
+    # lanes of position, normal and UV, keeping the input under 16 locations.
+    rows = np.zeros((len(positions), 17), dtype=np.float32)
+    rows[:, :3], rows[:, 4:7], rows[:, 12:15] = positions, normals, srgb_to_linear(colors)
+    if "facade" in geo:
+        facade = geo["facade"]
+        if facade.shape != (len(positions), 4) or not np.isfinite(facade).all():
+            raise ValueError("MeshData.facade needs four finite values per vertex")
+        rows[:, (3, 7, 10, 11)] = facade
     if "surfaces" in geo:
-        rows[:, 11] = geo["surfaces"]
-        baked = rows[:, 11] == SURFACE_BAKED
+        rows[:, 15] = geo["surfaces"]
+        baked = rows[:, 15] == SURFACE_BAKED
         if baked.any() and "baked_uv" in geo:
-            rows[baked, 8:11] = baked_columns(colors[baked], geo["baked_uv"][baked])
+            rows[baked, 12:15] = baked_columns(colors[baked], geo["baked_uv"][baked])
     return rows.tobytes()
 
 

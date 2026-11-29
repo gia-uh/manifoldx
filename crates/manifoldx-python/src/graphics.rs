@@ -45,7 +45,7 @@ type CameraInput = ([f32; 3], [f32; 3], [f32; 3], f32, f32, f32);
 type LightInput = ([f32; 3], [f32; 3], f32);
 type SpotInput = ([f32; 3], [f32; 3], [f32; 3], f32, f32, f32, f32);
 type MaterialInput = (f32, f32, f32, Option<u32>);
-type VertexInput = (Vec<[f32; 3]>, Vec<u32>, Vec<f32>);
+type VertexInput = (Vec<[f32; 3]>, Vec<u32>, Vec<f32>, Vec<[f32; 4]>);
 type PoseIdentity = (u32, Option<u64>);
 type PoseInput = (PoseIdentity, JointMatrices);
 type FrameInput = (PoseIdentity, u32, f64);
@@ -267,13 +267,13 @@ impl Scene {
                 Upload::ViewDrop(id) => renderer.drop_view(id),
                 Upload::ViewRelease(id) => renderer.release_view(id),
                 Upload::ViewRead(id, result) => renderer.read_view(id, result),
-                Upload::Mesh(id, mesh, uv, (colors, joints, surfaces)) => renderer
+                Upload::Mesh(id, mesh, uv, (colors, joints, surfaces, facade)) => renderer
                     .upload_mesh_surfaces(
                         id,
                         &mesh,
                         [1.0; 3],
                         &uv,
-                        (&colors, &surfaces),
+                        (&colors, &surfaces, &facade),
                         &joints,
                     )?,
                 Upload::Surface(id, patterns, detail) => {

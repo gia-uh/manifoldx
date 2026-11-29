@@ -16,7 +16,7 @@ use manifoldx_render::{
     },
     FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
-use pyo3::types::PyTuple;
+use pyo3::types::{PyTracebackMethods, PyTuple};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::OnceLock;
@@ -39,6 +39,7 @@ type Prepared = (String, Option<f64>, Vec<usize>, Vec<usize>, Participant);
 
 enum Participant {
     Callback(Py<PyAny>),
+    SceneCallback(Py<PyAny>),
     Kernel(usize, Arc<Program>),
 }
 
@@ -556,6 +557,7 @@ struct FrameMetrics {
 enum Work {
     Kernel(usize, Arc<Program>),
     Sync(Py<PyAny>),
+    Scene(Py<PyAny>),
     Async(Cadence, Worker),
 }
 
@@ -716,6 +718,7 @@ struct Loop {
     bridge: Option<Bridge>,
     profile: bool,
     state: CallState,
+    owner: Arc<Mutex<Option<World>>>,
 }
 
 impl Loop {
@@ -723,6 +726,7 @@ impl Loop {
         registrations: Vec<Prepared>,
         bridge: Option<Bridge>,
         state: CallState,
+        owner: Arc<Mutex<Option<World>>>,
         profile: bool,
     ) -> std::io::Result<Self> {
         let mut systems = Vec::with_capacity(registrations.len());
@@ -738,6 +742,7 @@ impl Loop {
                     Worker::new(callback, access.clone(), state.clone())?,
                 ),
                 (None, Participant::Callback(callback)) => Work::Sync(callback),
+                (_, Participant::SceneCallback(callback)) => Work::Scene(callback),
             };
             systems.push(System {
                 name,
@@ -756,13 +761,14 @@ impl Loop {
             systems,
             bridge,
             state,
+            owner,
             profile,
         })
     }
 
     fn execute(
         &mut self,
-        world: &mut World,
+        world: &mut Option<World>,
         control: &Control,
         frames: u64,
         step: Duration,
@@ -782,7 +788,7 @@ impl Loop {
         let mut due = Vec::with_capacity(self.systems.len());
         for _ in 0..frames {
             let start = Instant::now();
-            if !control.frame_boundary(world, clock.tick(), batches_per_frame) {
+            if !control.frame_boundary(world.as_mut().unwrap(), clock.tick(), batches_per_frame) {
                 break;
             }
             let barrier = if profile { nanos(start.elapsed()) } else { 0 };
@@ -832,7 +838,7 @@ impl Loop {
 
     fn systems_at_barrier(
         &mut self,
-        world: &mut World,
+        world: &mut Option<World>,
         clock: &FrameClock,
         cache: &mut Cache,
         due: &mut Vec<(Option<u64>, usize)>,
@@ -848,6 +854,34 @@ impl Loop {
         // Settle ready work in registration order. A sync callback sees
         // the commits from all preceding registrations at this barrier.
         for (index, system) in self.systems.iter_mut().enumerate() {
+            if let Work::Scene(callback) = &system.work {
+                let start = Instant::now();
+                // The application owns the World for this callback. Return it
+                // before any other system, even when Python raises.
+                *self.owner.lock().unwrap() = world.take();
+                let result = Python::attach(|py| {
+                    let clock = (clock.tick(), clock.time(), clock.dt());
+                    callback
+                        .call1(py, (clock, py.None()))
+                        .map(|_| ())
+                        .map_err(|error| {
+                            let traceback = error
+                                .traceback(py)
+                                .and_then(|traceback| traceback.format().ok())
+                                .unwrap_or_default();
+                            format!("{traceback}{error}")
+                        })
+                });
+                *world = self.owner.lock().unwrap().take();
+                result.map_err(|error| format!("{}: {error}", system.name))?;
+                system.ran = true;
+                system.calls += 1;
+                system.last_ns = nanos(start.elapsed());
+                system.ns = system.ns.max(system.last_ns);
+                system.over_budget += u64::from(system.last_ns > 1_000_000);
+                continue;
+            }
+            let world = world.as_mut().unwrap();
             let (ready, current) = match &mut system.work {
                 Work::Kernel(column, program) => {
                     let start = Instant::now();
@@ -880,9 +914,11 @@ impl Loop {
                     system.ran = true;
                     (call(callback, snap, &system.access, &self.state), true)
                 }
+                Work::Scene(_) => unreachable!(),
             };
             system.finish(world, ready, report, clock.tick(), current, apply)?;
         }
+        let world = world.as_mut().unwrap();
         // Prefer the least recently dispatched registration when starts
         // conflict. Ties use registration order. No missed start is queued.
         due.clear();
@@ -1131,7 +1167,37 @@ impl FrameLoop {
         Ok(result)
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false))]
+    fn read_scene<'py>(
+        &self,
+        py: Python<'py>,
+        columns: Vec<usize>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<Bound<'py, PyBytes>>)> {
+        let (ids, readouts) = {
+            let guard = self.owner.lock().unwrap();
+            let world = guard.as_ref().ok_or_else(|| {
+                PyRuntimeError::new_err("scene query requires the World owner")
+            })?;
+            let ids = world.select_members(&columns).map_err(map_world_error)?;
+            let readouts = columns.into_iter()
+                .map(|column| world.read_component(column, Some(&ids)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_world_error)?;
+            (ids, readouts)
+        };
+        let handles = handles_bytes(&ids);
+        let mut bytes = handles.len();
+        let rows = readouts.iter().map(|readout| {
+            bytes += readout.data.byte_len();
+            PyBytes::new(py, &column_bytes(&readout.data))
+        }).collect();
+        let mut counts = self.rows.lock().unwrap();
+        counts.rows += (ids.len() * readouts.len()) as u64;
+        counts.bytes += bytes as u64;
+        counts.calls += 1;
+        Ok((PyBytes::new(py, &handles), rows))
+    }
+
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1145,6 +1211,8 @@ impl FrameLoop {
         diagnostics: DesktopDiagnostics,
         application: Option<ApplicationInput>,
         debug: bool,
+        pipelined: bool,
+        realtime: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1231,6 +1299,10 @@ impl FrameLoop {
             debug,
             metrics: Arc::clone(&self.metrics),
             pending_metrics: None,
+            pipelined,
+            pending_update: None,
+            realtime,
+            last_update: None,
         };
         let options = DesktopOptions {
             title,
@@ -1269,6 +1341,7 @@ impl FrameLoop {
         let result = PyDict::new(py);
         result.set_item("presented", presented)?;
         result.set_item("scheduler_frames", self.control.stats().frames)?;
+        result.set_item("elapsed", frames.clock.time())?;
         result.set_item("bridge_calls", frames.report.bridge_calls)?;
         result.set_item("system_commands", frames.report.system_commands)?;
         result.set_item("snapshot_bytes", frames.report.snapshot_bytes)?;
@@ -1386,12 +1459,13 @@ impl FrameLoop {
             .into_iter()
             .map(|registration| prepare(py, registration))
             .collect::<PyResult<Vec<_>>>()?;
-        let (mut world, state) = self
+        let (world, state) = self
             .begin(
                 &registrations,
                 bridge.as_ref().map(|(reads, _)| reads.as_slice()),
             )
             .map_err(PyValueError::new_err)?;
+        let mut world = Some(world);
         let step = if freeze_clock {
             Duration::ZERO
         } else {
@@ -1400,8 +1474,14 @@ impl FrameLoop {
         let bridge = bridge.map(|(reads, callback)| Bridge { reads, callback });
         let execution = py.detach(|| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut run =
-                    Loop::new(registrations, bridge, state, profile).map_err(|e| e.to_string())?;
+                let mut run = Loop::new(
+                    registrations,
+                    bridge,
+                    state,
+                    Arc::clone(&self.owner),
+                    profile,
+                )
+                .map_err(|e| e.to_string())?;
                 let report = run.execute(
                     &mut world,
                     &self.control,
@@ -1417,7 +1497,9 @@ impl FrameLoop {
             self.control.complete();
             result.map_err(|_| "native frame loop panicked".to_string())?
         });
-        *self.owner.lock().unwrap() = Some(world);
+        if world.is_some() {
+            *self.owner.lock().unwrap() = world;
+        }
         let (report, run) = execution.map_err(PyRuntimeError::new_err)?;
         let result = PyDict::new(py);
         result.set_item("frames", self.control.stats().frames)?;
@@ -1550,6 +1632,10 @@ struct WindowFrames<'a> {
     debug: bool,
     metrics: Arc<Mutex<Option<FrameMetrics>>>,
     pending_metrics: Option<FrameMetrics>,
+    pipelined: bool,
+    pending_update: Option<([u32; 2], f64)>,
+    realtime: bool,
+    last_update: Option<Instant>,
 }
 
 impl WindowFrames<'_> {
@@ -1565,7 +1651,15 @@ impl WindowFrames<'_> {
         }
         let events = std::mem::take(&mut self.events);
         let updates = Python::attach(|py| {
-            let result = begin.call1(py, (size, dpi, self.clock.time(), events, owner_slot))?;
+            let elapsed = self.clock.time();
+            let result = if self.realtime {
+                begin.call1(
+                    py,
+                    (size, dpi, elapsed, events, owner_slot, self.clock.dt()),
+                )?
+            } else {
+                begin.call1(py, (size, dpi, elapsed, events, owner_slot))?
+            };
             result
                 .extract::<Option<Vec<Registration>>>(py)
                 .and_then(|rows| {
@@ -1578,7 +1672,7 @@ impl WindowFrames<'_> {
         }
         let updates: Option<Vec<Prepared>> =
             updates.map_err(|error| RenderError::Window(error.to_string()))?;
-        if let Some(updates) = updates {
+        if let Some(mut updates) = updates {
             let world = self
                 .world
                 .as_ref()
@@ -1591,7 +1685,7 @@ impl WindowFrames<'_> {
             if original + updates.len() > MAX_SYSTEMS {
                 return Err(RenderError::Window("too many desktop systems".into()));
             }
-            for (_, hz, reads, writes, participant) in &updates {
+            for (_, hz, reads, writes, participant) in &mut updates {
                 validate_columns(world, reads, writes)
                     .map_err(|error| RenderError::Window(error.into()))?;
                 if hz.is_some() || !matches!(participant, Participant::Callback(_)) {
@@ -1607,9 +1701,30 @@ impl WindowFrames<'_> {
                     }
                 }
             }
+            if owner_slot {
+                updates = updates
+                    .into_iter()
+                    .map(|(name, hz, reads, writes, participant)| match participant {
+                        Participant::Callback(callback) => (
+                            name,
+                            hz,
+                            reads,
+                            writes,
+                            Participant::SceneCallback(callback),
+                        ),
+                        _ => unreachable!("validated application callback"),
+                    })
+                    .collect();
+            }
             self.application_systems = updates.len();
-            let extra = Loop::new(updates, None, runner.state.clone(), runner.profile)
-                .map_err(|error| RenderError::Window(error.to_string()))?;
+            let extra = Loop::new(
+                updates,
+                None,
+                runner.state.clone(),
+                Arc::clone(&self.owner.owner),
+                runner.profile,
+            )
+            .map_err(|error| RenderError::Window(error.to_string()))?;
             runner.systems.truncate(original);
             runner.systems.extend(extra.systems);
         }
@@ -1624,6 +1739,94 @@ impl WindowFrames<'_> {
             }
             *self.owner.owner.lock().unwrap() = Some(world);
         }
+    }
+
+    fn update(&mut self, size: [u32; 2], dpi: f64) -> Result<bool, RenderError> {
+        let started = Instant::now();
+        if self.realtime {
+            if let Some(previous) = self.last_update.replace(started) {
+                self.clock.set_step(started.duration_since(previous));
+            }
+        }
+        self.application_frame(size, dpi)?;
+        let world = self.world.as_mut().expect("desktop start owns the World");
+        let control = &self.owner.control;
+        let resident = &mut self.resident;
+        let mut commit = |world: &mut World, command| match resident {
+            Some(resident) => resident.apply(world, command),
+            None => apply(world, command),
+        };
+        if !control.frame_boundary_with(
+            self.clock.tick(),
+            self.owner.batches_per_frame,
+            |command| commit(world, command),
+        ) {
+            return Ok(false);
+        }
+        self.runner
+            .as_mut()
+            .expect("desktop start owns the scheduler")
+            .systems_at_barrier(
+                &mut self.world,
+                &self.clock,
+                &mut self.cache,
+                &mut self.due,
+                &mut self.report,
+                &mut commit,
+            )
+            .map_err(RenderError::Window)?;
+        // The desktop Engine owns this queue and has no external receipt consumer.
+        // Return credit after each barrier and surface any rejected scene edit.
+        while let Some(outcome) = control.take() {
+            if let Err(error) = outcome.result {
+                return Err(RenderError::Window(format!(
+                    "scene command {} at frame {}: {error}",
+                    outcome.sequence, outcome.frame
+                )));
+            }
+        }
+        if let Some((_, after)) = &self.application {
+            Python::attach(|py| after.call0(py))
+                .map_err(|error| RenderError::Window(error.to_string()))?;
+        }
+        self.report.events.clear();
+        let update_ns = nanos(started.elapsed());
+        let (systems, over_budget) = if self.debug {
+            let runner = self
+                .runner
+                .as_ref()
+                .expect("desktop start owns the scheduler");
+            let systems = runner
+                .systems
+                .iter()
+                .filter(|system| system.ran)
+                .map(|system| (system.name.clone(), system.last_ns))
+                .collect();
+            // A synchronous Python callback over the frame budget is the
+            // documented HUD/bench signal, so only that lane is marked here.
+            let over_budget = runner
+                .systems
+                .iter()
+                .filter(|system| {
+                    system.ran
+                        && matches!(system.work, Work::Sync(_) | Work::Scene(_))
+                        && system.last_ns > 1_000_000
+                })
+                .map(|system| (system.name.clone(), system.last_ns))
+                .collect();
+            (systems, over_budget)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if self.debug {
+            let metrics = self
+                .pending_metrics
+                .get_or_insert_with(FrameMetrics::default);
+            metrics.update_ns = update_ns;
+            metrics.systems = systems;
+            metrics.over_budget = over_budget;
+        }
+        Ok(true)
     }
 }
 
@@ -1666,8 +1869,14 @@ impl DesktopApplication for WindowFrames<'_> {
             )?);
         }
         self.runner = Some(
-            Loop::new(registrations, None, state, self.frame_limit.is_some())
-                .map_err(|error| RenderError::Window(error.to_string()))?,
+            Loop::new(
+                registrations,
+                None,
+                state,
+                Arc::clone(&self.owner.owner),
+                self.frame_limit.is_some(),
+            )
+            .map_err(|error| RenderError::Window(error.to_string()))?,
         );
         Ok(true)
     }
@@ -1685,75 +1894,16 @@ impl DesktopApplication for WindowFrames<'_> {
         {
             return Ok(None);
         }
-        let draw_start = Instant::now();
-        self.application_frame([target.width, target.height], window.scale_factor())?;
-        let world = self.world.as_mut().expect("desktop start owns the World");
-        let control = &self.owner.control;
-        let resident = &mut self.resident;
-        let mut commit = |world: &mut World, command| match resident {
-            Some(resident) => resident.apply(world, command),
-            None => apply(world, command),
-        };
-        if !control.frame_boundary_with(
-            self.clock.tick(),
-            self.owner.batches_per_frame,
-            |command| commit(world, command),
-        ) {
+        let size = [target.width, target.height];
+        let dpi = window.scale_factor();
+        // Bootstrap the scene before its first draw. Subsequent frames can run
+        // their systems while the GPU executes the submitted, previous state.
+        if self.pipelined && self.clock.tick() != 0 {
+            self.pending_update = Some((size, dpi));
+        } else if !self.update(size, dpi)? {
             return Ok(None);
         }
-        self.runner
-            .as_mut()
-            .expect("desktop start owns the scheduler")
-            .systems_at_barrier(
-                world,
-                &self.clock,
-                &mut self.cache,
-                &mut self.due,
-                &mut self.report,
-                &mut commit,
-            )
-            .map_err(RenderError::Window)?;
-        // The desktop Engine owns this queue and has no external receipt consumer.
-        // Return credit after each barrier and surface any rejected scene edit.
-        while let Some(outcome) = control.take() {
-            if let Err(error) = outcome.result {
-                return Err(RenderError::Window(format!(
-                    "scene command {} at frame {}: {error}",
-                    outcome.sequence, outcome.frame
-                )));
-            }
-        }
-        if let Some((_, after)) = &self.application {
-            Python::attach(|py| after.call0(py))
-                .map_err(|error| RenderError::Window(error.to_string()))?;
-        }
-        self.report.events.clear();
-        let update_ns = nanos(draw_start.elapsed());
-        let (systems, over_budget) = if self.debug {
-            let runner = self
-                .runner
-                .as_ref()
-                .expect("desktop start owns the scheduler");
-            let systems = runner
-                .systems
-                .iter()
-                .filter(|system| system.ran)
-                .map(|system| (system.name.clone(), system.last_ns))
-                .collect();
-            // A synchronous Python callback over the frame budget is the
-            // documented HUD/bench signal, so only that lane is marked here.
-            let over_budget = runner
-                .systems
-                .iter()
-                .filter(|system| {
-                    system.ran && matches!(system.work, Work::Sync(_)) && system.last_ns > 1_000_000
-                })
-                .map(|system| (system.name.clone(), system.last_ns))
-                .collect();
-            (systems, over_budget)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let world = self.world.as_mut().expect("desktop start owns the World");
         let render_start = Instant::now();
         let dispatch = graphics::compute_overrides(&self.scene)?;
         let camera = {
@@ -1778,17 +1928,22 @@ impl DesktopApplication for WindowFrames<'_> {
             &camera,
         )?;
         if self.debug {
-            self.pending_metrics = Some(FrameMetrics {
-                update_ns,
-                render_ns: nanos(render_start.elapsed()),
-                systems,
-                over_budget,
-                ..FrameMetrics::default()
-            });
+            self.pending_metrics
+                .get_or_insert_with(FrameMetrics::default)
+                .render_ns = nanos(render_start.elapsed());
         }
-        control.record_frame();
-        self.clock.advance();
         Ok(Some(draw))
+    }
+
+    fn submitted(&mut self) -> Result<bool, RenderError> {
+        if let Some((size, dpi)) = self.pending_update.take() {
+            if !self.update(size, dpi)? {
+                return Ok(false);
+            }
+        }
+        self.owner.control.record_frame();
+        self.clock.advance();
+        Ok(true)
     }
 
     fn event(&mut self, _: &Window, event: &WindowEvent) -> Result<(), RenderError> {

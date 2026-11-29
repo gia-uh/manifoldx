@@ -628,6 +628,26 @@ impl World {
         element: ElementType,
         width: u32,
     ) -> Result<usize, WorldError> {
+        self.register_column(name, element, width, false)
+    }
+
+    /// Add an empty column while the scene owner has exclusive access.
+    pub fn register_scene_component(
+        &mut self,
+        name: &str,
+        element: ElementType,
+        width: u32,
+    ) -> Result<usize, WorldError> {
+        self.register_column(name, element, width, true)
+    }
+
+    fn register_column(
+        &mut self,
+        name: &str,
+        element: ElementType,
+        width: u32,
+        allow_published: bool,
+    ) -> Result<usize, WorldError> {
         if name.trim().is_empty() {
             return Err(WorldError::EmptyName);
         }
@@ -636,7 +656,7 @@ impl World {
                 name: name.to_string(),
             });
         }
-        if self.published {
+        if self.published && !allow_published {
             return Err(WorldError::SchemaLocked {
                 name: name.to_string(),
             });
@@ -976,6 +996,24 @@ impl World {
         Ok(flags[0])
     }
 
+    /// Select live entities carrying every requested component, in slot order.
+    pub fn select_members(&self, components: &[usize]) -> Result<Vec<EntityId>, WorldError> {
+        if components.is_empty() {
+            return Ok(Vec::new());
+        }
+        let columns = components
+            .iter()
+            .map(|&index| {
+                self.columns
+                    .get(index)
+                    .ok_or(WorldError::UnknownComponentIndex { index })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ids = self.slots.alive_ids();
+        ids.retain(|id| columns.iter().all(|column| column.is_member(id.slot())));
+        Ok(ids)
+    }
+
     /// Owned readback of one component.
     ///
     /// `ids` selects and orders rows; `None` reads every live entity in
@@ -1095,6 +1133,85 @@ mod tests {
                 name: "late".into()
             }
         );
+    }
+
+    #[test]
+    fn the_scene_owner_can_add_an_unpopulated_column() {
+        let (mut world, position, _, _) = world(8);
+        let original = world
+            .spawn(
+                1,
+                &[ComponentPayload {
+                    component: position,
+                    data: f32_rows(&[&[1.0, 2.0, 3.0]]),
+                }],
+            )
+            .unwrap();
+        let late = world
+            .register_scene_component("late", ElementType::U32, 1)
+            .unwrap();
+        let readout = world.read_component(late, Some(&original)).unwrap();
+        assert_eq!(readout.ids, original);
+        assert_eq!(readout.membership, vec![false]);
+        assert_eq!(readout.data, u32_rows(&[&[0]]));
+        assert_eq!(
+            world
+                .read_component(position, Some(&original))
+                .unwrap()
+                .data,
+            f32_rows(&[&[1.0, 2.0, 3.0]]),
+        );
+    }
+
+    #[test]
+    fn select_members_keeps_only_entities_carrying_every_column() {
+        let (mut world, position, mesh, marker) = world(8);
+        let pos = world
+            .spawn(1, &[ComponentPayload { component: position, data: f32_rows(&[&[1.0, 2.0, 3.0]]) }])
+            .unwrap();
+        let pos_mesh = world
+            .spawn(
+                1,
+                &[
+                    ComponentPayload { component: position, data: f32_rows(&[&[4.0, 5.0, 6.0]]) },
+                    ComponentPayload { component: mesh, data: u32_rows(&[&[7]]) },
+                ],
+            )
+            .unwrap();
+        let mesh_marker = world
+            .spawn(
+                1,
+                &[
+                    ComponentPayload { component: mesh, data: u32_rows(&[&[8]]) },
+                    ComponentPayload { component: marker, data: ColumnData::U32(Vec::new()) },
+                ],
+            )
+            .unwrap();
+        let all = world
+            .spawn(
+                1,
+                &[
+                    ComponentPayload { component: position, data: f32_rows(&[&[9.0, 10.0, 11.0]]) },
+                    ComponentPayload { component: mesh, data: u32_rows(&[&[12]]) },
+                    ComponentPayload { component: marker, data: ColumnData::U32(Vec::new()) },
+                ],
+            )
+            .unwrap();
+        let mut expected_mesh = pos_mesh.clone();
+        expected_mesh.extend(&mesh_marker);
+        expected_mesh.extend(&all);
+        let mut expected_position_mesh = pos_mesh.clone();
+        expected_position_mesh.extend(&all);
+        assert_eq!(world.select_members(&[mesh]).unwrap(), expected_mesh);
+        assert_eq!(
+            world.select_members(&[position, mesh]).unwrap(),
+            expected_position_mesh
+        );
+        assert_eq!(world.select_members(&[position, marker]).unwrap(), all);
+        assert_eq!(world.select_members(&[]).unwrap(), Vec::new());
+        assert_eq!(world.select_members(&[position, mesh, marker]).unwrap(), all);
+        assert_eq!(world.select_members(&[position]).unwrap().len(), 3);
+        assert!(world.select_members(&[position]).unwrap().contains(&pos_mesh[0]));
     }
 
     #[test]

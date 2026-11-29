@@ -36,7 +36,7 @@ const INSTANCE_FLOATS: usize = 40;
 const PALETTE_SLOTS: usize = 8;
 const SURFACE_BAKED: f32 = 12.0;
 const INSTANCE_BYTES: usize = INSTANCE_FLOATS * 4;
-const VERTEX_BYTES: usize = 13 * 4;
+const VERTEX_BYTES: usize = 17 * 4;
 const SURFACE_FLOATS: usize = 52;
 const FLAT_STYLE: [f32; 4] = [0.0, 0.0, 0.0, 2.0];
 /// Largest offscreen side accepted by this slice.
@@ -1185,9 +1185,16 @@ impl NativeRenderer {
             return Ok(());
         }
         let attributes = [
-            VERTEX_ATTRIBUTES[0],
-            VERTEX_ATTRIBUTES[1],
             wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                ..VERTEX_ATTRIBUTES[0]
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                ..VERTEX_ATTRIBUTES[1]
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
                 shader_location: 2,
                 ..VERTEX_ATTRIBUTES[2]
             },
@@ -1249,7 +1256,14 @@ impl NativeRenderer {
         colors: &[[f32; 3]],
         joints: &[u32],
     ) -> Result<(), RenderError> {
-        self.upload_mesh_surfaces(geometry_id, mesh, color_srgb, uvs, (colors, &[]), joints)
+        self.upload_mesh_surfaces(
+            geometry_id,
+            mesh,
+            color_srgb,
+            uvs,
+            (colors, &[], &[]),
+            joints,
+        )
     }
 
     pub fn upload_mesh_surfaces(
@@ -1258,7 +1272,7 @@ impl NativeRenderer {
         mesh: &MeshData,
         color_srgb: [f32; 3],
         uvs: &[[f32; 2]],
-        (colors, surfaces): (&[[f32; 3]], &[f32]),
+        (colors, surfaces, facade): (&[[f32; 3]], &[f32], &[[f32; 4]]),
         joints: &[u32],
     ) -> Result<(), RenderError> {
         if geometry_id == 0 {
@@ -1290,6 +1304,14 @@ impl NativeRenderer {
         {
             return Err(RenderError::Resource("invalid vertex surface ids".into()));
         }
+        if !facade.is_empty()
+            && (facade.len() != vertex_count
+                || facade.as_flattened().iter().any(|v| !v.is_finite()))
+        {
+            return Err(RenderError::Resource(
+                "invalid vertex facade coordinates".into(),
+            ));
+        }
         let mut interleaved = Vec::with_capacity(vertex_count * (VERTEX_BYTES / 4));
         let mut bounds = [mesh.positions[0]; 2];
         for (index, (position, normal)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
@@ -1297,9 +1319,13 @@ impl NativeRenderer {
                 bounds[0][axis] = bounds[0][axis].min(position[axis]);
                 bounds[1][axis] = bounds[1][axis].max(position[axis]);
             }
+            let facade = facade.get(index).copied().unwrap_or_default();
             interleaved.extend_from_slice(position);
+            interleaved.push(facade[0]);
             interleaved.extend_from_slice(normal);
+            interleaved.push(facade[1]);
             interleaved.extend_from_slice(uvs.get(index).unwrap_or(&[0.0; 2]));
+            interleaved.extend_from_slice(&facade[2..]);
             let surface = surfaces.get(index).copied().unwrap_or_default();
             let color = colors.get(index).copied().unwrap_or([1.0; 3]);
             if surface == SURFACE_BAKED {
@@ -3781,28 +3807,28 @@ struct DrawGroup {
 
 const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
     wgpu::VertexAttribute {
-        format: wgpu::VertexFormat::Float32x3,
+        format: wgpu::VertexFormat::Float32x4,
         offset: 0,
         shader_location: 0,
     },
     wgpu::VertexAttribute {
-        format: wgpu::VertexFormat::Float32x3,
-        offset: 12,
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 16,
         shader_location: 1,
-    },
-    wgpu::VertexAttribute {
-        format: wgpu::VertexFormat::Float32x2,
-        offset: 24,
-        shader_location: 7,
     },
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x4,
         offset: 32,
+        shader_location: 7,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 48,
         shader_location: 9,
     },
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Uint32,
-        offset: 48,
+        offset: 64,
         shader_location: 12,
     },
 ];
@@ -3955,9 +3981,9 @@ fn fs_sky(in: SkyOutput) -> @location(0) vec4<f32> {
 }
 
 struct VertexIn {
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(7) uv: vec2<f32>,
+    @location(0) position: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(7) uv: vec4<f32>,
     @location(9) color: vec4<f32>,
     @location(12) joints: u32,
 };
@@ -3988,6 +4014,7 @@ struct VertexOut {
     @location(9) surface: f32,
     @location(10) @interpolate(flat) material_color: vec3<f32>,
     @location(11) @interpolate(flat) baked_layer: f32,
+    @location(12) facade: vec4<f32>,
 };
 
 fn safe_normalize(v: vec3<f32>) -> vec3<f32> {
@@ -4086,8 +4113,8 @@ fn sway_vertex(world: vec4<f32>, height: f32, strength: f32, reach: f32) -> vec4
 @vertex
 fn vs_main(in: VertexIn, instance: InstanceIn, @builtin(instance_index) index: u32) -> VertexOut {
     let model = mat4x4<f32>(instance.m0, instance.m1, instance.m2, instance.m3);
-    var position = in.position;
-    var normal = in.normal;
+    var position = in.position.xyz;
+    var normal = in.normal.xyz;
     if instance.joint_pose != 0u {
         let joints = in.joints;
         let w = f32(joints >> 16u) / 65535.0;
@@ -4135,7 +4162,8 @@ fn vs_main(in: VertexIn, instance: InstanceIn, @builtin(instance_index) index: u
     out.ripple = instance.motion.z;
     out.fade = instance.motion.w;
     out.world_position = world.xyz;
-    out.uv = in.uv;
+    out.uv = in.uv.xy;
+    out.facade = vec4<f32>(in.position.w, in.normal.w, in.uv.zw);
     out.style = instance.style;
     out.surface = in.color.w;
     return out;
@@ -4283,6 +4311,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let pattern_uv = select(select(pattern_pos.xy, pattern_pos.zy, pattern_normal.x >= pattern_normal.z),
         pattern_pos.xz, pattern_normal.y >= pattern_normal.x && pattern_normal.y >= pattern_normal.z);
     let pattern_width = length(fwidth(pattern_uv));
+    let facade_width = fwidth(in.facade.xy);
     let detail_x = length(dpdx(pattern_pos.xz));
     let detail_y = length(dpdy(pattern_pos.xz));
     let detail_width = vec2<f32>(sqrt(detail_x * detail_y), max(detail_x, detail_y));
@@ -4332,6 +4361,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             albedo = details.xyz;
             roughness = clamp(roughness + details.w, 0.04, 1.0);
         }
+    }
+    if mode == 3u && in.effects.w > 0.0 {
+        albedo = facade_albedo(albedo, in.facade, facade_width);
     }
     if mode == 3u && in.effects.w == 3.0 && i32(in.surface + 0.5) == 12 {
         if in.baked_layer >= 0.0 {
@@ -4404,7 +4436,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(color, in.effects.x);
 }
 "#,
-    include_str!("surface.wgsl")
+    include_str!("surface.wgsl"),
+    include_str!("../../../src/manifoldx/facade.wgsl")
 );
 
 /// sRGB to linear for a colour a person chose, matching the engine's material rule.
