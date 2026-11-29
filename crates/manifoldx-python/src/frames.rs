@@ -1167,6 +1167,36 @@ impl FrameLoop {
         Ok(result)
     }
 
+    fn read_scene<'py>(
+        &self,
+        py: Python<'py>,
+        columns: Vec<usize>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<Bound<'py, PyBytes>>)> {
+        let (ids, readouts) = {
+            let guard = self.owner.lock().unwrap();
+            let world = guard.as_ref().ok_or_else(|| {
+                PyRuntimeError::new_err("scene query requires the World owner")
+            })?;
+            let ids = world.select_members(&columns).map_err(map_world_error)?;
+            let readouts = columns.into_iter()
+                .map(|column| world.read_component(column, Some(&ids)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_world_error)?;
+            (ids, readouts)
+        };
+        let handles = handles_bytes(&ids);
+        let mut bytes = handles.len();
+        let rows = readouts.iter().map(|readout| {
+            bytes += readout.data.byte_len();
+            PyBytes::new(py, &column_bytes(&readout.data))
+        }).collect();
+        let mut counts = self.rows.lock().unwrap();
+        counts.rows += (ids.len() * readouts.len()) as u64;
+        counts.bytes += bytes as u64;
+        counts.calls += 1;
+        Ok((PyBytes::new(py, &handles), rows))
+    }
+
     #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(

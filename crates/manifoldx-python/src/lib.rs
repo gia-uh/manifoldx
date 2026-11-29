@@ -580,6 +580,19 @@ impl PyNativeWorld {
             .collect())
     }
 
+    fn live_mask<'py>(
+        &self,
+        py: Python<'py>,
+        handles: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let ids = decode_handles(py, handles)?;
+        let live: Vec<u8> = {
+            let world = self.lock()?;
+            ids.into_iter().map(|id| u8::from(world.live_identity(id.slot()) == Some(id))).collect()
+        };
+        Ok(PyBytes::new(py, &live))
+    }
+
     /// Publish `count` entities with `{component_name: 2-D array}` payloads.
     ///
     /// Each payload is C-contiguous with dtype `float32` or `uint32` and shape

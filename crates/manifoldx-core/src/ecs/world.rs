@@ -996,6 +996,24 @@ impl World {
         Ok(flags[0])
     }
 
+    /// Select live entities carrying every requested component, in slot order.
+    pub fn select_members(&self, components: &[usize]) -> Result<Vec<EntityId>, WorldError> {
+        if components.is_empty() {
+            return Ok(Vec::new());
+        }
+        let columns = components
+            .iter()
+            .map(|&index| {
+                self.columns
+                    .get(index)
+                    .ok_or(WorldError::UnknownComponentIndex { index })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ids = self.slots.alive_ids();
+        ids.retain(|id| columns.iter().all(|column| column.is_member(id.slot())));
+        Ok(ids)
+    }
+
     /// Owned readback of one component.
     ///
     /// `ids` selects and orders rows; `None` reads every live entity in

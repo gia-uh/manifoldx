@@ -800,24 +800,35 @@ class _NativeEngine:
             self.elapsed = self._time_base + clock.time
             self._world._running = False
             try:
-                entities, arrays = query_data({key: self._world.query(key).read() for key in columns})
-                originals = {name: rows.copy() for name, rows in arrays.items()}
+                handles = np.empty((0, 2), dtype="<u8")
+                originals = {}
+                if indices:
+                    identities, payloads = self._world._loop.read_scene(indices)
+                    handles = np.frombuffer(identities, dtype="<u8").reshape(-1, 2)
+                    originals = {
+                        name: np.frombuffer(payload, dtype={"f32": "<f4", "u32": "<u4"}[kind])
+                        .reshape(len(handles), width)
+                        for (name, kind, width), payload in zip(layouts, payloads, strict=True)
+                    }
+                arrays = {name: rows.copy() for name, rows in originals.items()}
                 origin = self._origin_vector()
-                callback(_NativeQuery(arrays, entities), clock.dt)
-                for key in columns:
-                    name = self._column_name(key)
-                    rows = arrays[name]
-                    changed = np.flatnonzero(np.any(rows != originals[name], axis=1))
-                    if not len(changed):
+                callback(_NativeQuery(arrays, handles[:, 0]), clock.dt)
+                live = None
+                for name, rows in arrays.items():
+                    changed = np.any(rows != originals[name], axis=1)
+                    if not changed.any():
                         continue
-                    changed_entities = [entities[i] for i in changed]
-                    live = set(self._live_entities(entity.slot for entity in changed_entities))
-                    keep = [i for i, entity in enumerate(changed_entities) if entity in live]
-                    if keep:
-                        updated = rows[changed[keep]]
-                        if name == "Transform":
-                            updated[:, :3] += origin - self._origin_vector()
-                        self._world.replace(key, [changed_entities[i] for i in keep], updated)
+                    if live is None:
+                        # A callback can destroy and replace a queried slot. Match
+                        # its generation before writing any row back.
+                        live = np.frombuffer(self._world._native.live_mask(handles), dtype=np.bool_)
+                    changed &= live
+                    if not changed.any():
+                        continue
+                    updated = rows[changed]
+                    if name == "Transform":
+                        updated[:, :3] += origin - self._origin_vector()
+                    self._world._native.update_rows(name, handles[changed], updated)
             finally:
                 self._world._running = True
 
