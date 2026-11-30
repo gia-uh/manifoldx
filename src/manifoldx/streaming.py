@@ -1178,8 +1178,10 @@ class QuadStreamer(_Uploads):
         A selected node is drawn once it is built and on the GPU; till then the nodes drawn under it stay.
         Above them, a node is drawn in place of its children until every one of them is covered, so each
         level shows as soon as it is whole, and its children are the ones to build next. A spot nothing
-        covers yet asks for the parents of its picked nodes, not the root: after a teleport the first
-        detail comes in one build, and no node drawn is much larger than the view."""
+        covers yet asks for its own selected nodes and for the level above them, and, while the camera has
+        nothing drawn at all, for the root: after a cold start or a teleport the island is covered by one
+        build, so a square never stays empty. Once the root is drawn, every other level gives way to it
+        until its own detail lands."""
         sel = self._selected
         inner = set()  # the ancestors of the selected nodes
         for n in selected:
@@ -1221,14 +1223,22 @@ class QuadStreamer(_Uploads):
                 wanted.extend(k for k in short if k in inner and not ready(k))
                 parked.extend(parts)
                 return [n], True
-            if (not parts and any(k in sel for k in self._children(n))
-                    and not any(u in self._drawn for u in self._ancestors(n))):
+            if not parts and any(k in sel for k in self._children(n)):
                 wanted.append(n)  # nothing drawn here: the level just above the picked nodes shows first
             return parts, False
 
         show = set()
         if selected:
             root = (self.levels, 0, 0)
+            if not ready(root):
+                covered = set()
+                for d in self._drawn:
+                    covered.add(d)
+                    covered.update(self._ancestors(d))
+                if any(n not in covered for n in selected):
+                    # One build covers the whole island: a cold start or a teleport never leaves a square
+                    # empty once that build lands, and it draws under the detail as that detail comes in.
+                    wanted.append(root)
             parts, _ = cover(root)
             show.update(parts)
         if wanted:

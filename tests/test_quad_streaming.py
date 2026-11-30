@@ -416,7 +416,8 @@ def test_each_level_shows_as_soon_as_it_is_whole():
         lv = covering(s, (0, 0))
         if lv and (not seen or seen[-1] != lv[0]):
             seen.append(lv[0])
-    assert seen == [3, 2, 1]  # the root, then each level under the camera as soon as it is whole
+    assert seen == [3, 1]  # the root, then the level above the cells once it is whole; the root covers
+    # what a missing level used to leave empty, so level 2 is skipped rather than shown alone
     assert all(L > 0 for L, _a, _b in s.drawn()) and (3, 0, 0) not in s.drawn()
     for _ in range(12):
         s.focus(100.0, 100.0, 1.0)
@@ -425,15 +426,45 @@ def test_each_level_shows_as_soon_as_it_is_whole():
     s.close()
 
 
-def test_a_bare_spot_asks_for_the_level_above_its_nodes_not_the_root():
+def test_a_bare_spot_asks_for_the_root_so_no_square_is_empty():
     s = faked(3)
     s.in_flight = 1000
-    s.focus(100.0, 100.0, 1.0)  # nothing drawn yet, as after a teleport
+    s.focus(100.0, 100.0, 1.0)  # nothing drawn yet, as after a cold start or a teleport
     asked = set(s._pool.jobs)
-    assert (3, 0, 0) not in asked and (1, 0, 0) in asked and (0, 0, 0) in asked
-    s._pool.finish(keep=lambda n: n[0] == 0)
+    assert (3, 0, 0) in asked and (1, 0, 0) in asked and (0, 0, 0) in asked
+    s._pool.finish(keep=lambda n: n[0] != 3)  # only the root lands
     s.focus(100.0, 100.0, 1.0)
-    assert covering(s, (0, 0)) == [1]  # the first thing under the camera is one level above its cells
+    assert s.drawn() == {(3, 0, 0)}  # the whole island from one build, never an empty square
+    s._pool.finish(keep=lambda n: n[0] == 0)  # the level above the cells lands, the cells wait
+    s.focus(100.0, 100.0, 1.0)
+    assert covering(s, (0, 0)) == [1]  # the root gives way once the detail above the camera is whole
+    s.close()
+
+
+def uncovered(s):
+    """The selected nodes with nothing drawn in or over them."""
+    drawn = set()
+    for d in s._drawn:
+        drawn.add(d)
+        drawn.update(s._ancestors(d))
+    return {n for n in s._selected if n not in drawn}
+
+
+def test_a_teleport_covers_the_new_place_with_the_root():
+    s = faked(6)
+    s.engine.camera.far = 3000.0  # the view is a few cells wide, so a jump leaves where it drew
+    s.in_flight = 1000
+    for _ in range(8):
+        s.focus(200.0, 200.0, 1.0)
+        s._pool.finish()
+    assert s.drawn() and not uncovered(s)
+    s.focus(12000.0, 12000.0, 1.0)  # far from what is drawn, inside the tree
+    show, wanted, _ = s._plan(s._selected, 12000.0, 12000.0, 1.0)
+    assert (6, 0, 0) in show or (6, 0, 0) in wanted  # the root is what covers the new place, one build
+    for _ in range(4):
+        s.focus(12000.0, 12000.0, 1.0)
+        s._pool.finish()
+    assert not uncovered(s)  # no picked node is left without a drawn node in or over it
     s.close()
 
 
@@ -534,7 +565,8 @@ def test_the_nodes_near_the_camera_show_long_before_the_rest():
             s._pool.finish(keep=lambda n: n != first)
         frames += 1
     assert s._quiet and shown is not None
-    assert shown < frames / 15  # near nodes and their siblings first: drawn long before the view is whole
+    assert shown < frames / 10  # near nodes and their siblings first: drawn long before the view is whole
+    # (the root takes one build slot at a cold start, and gives way to them)
     s.close()
 
 
@@ -584,7 +616,7 @@ def test_zooming_back_out_finds_the_coarse_nodes_built():
         counts[(L, a, b)] = counts.get((L, a, b), 0) + 1
         return tri()
 
-    for cache, root_builds in ((256, 1), (0, 2)):
+    for cache, root_builds in ((256, 1), (0, 3)):  # cache 0 also rebuilds the root while the ground is cold
         counts.clear()
         engine = mx.Engine("quad", width=64, height=600)
         engine.camera.far = 1e6
