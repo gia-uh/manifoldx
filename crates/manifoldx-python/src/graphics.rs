@@ -41,7 +41,7 @@ type ComputeInput = (
     Vec<ComputeColumn>,
 );
 
-type CameraInput = ([f32; 3], [f32; 3], [f32; 3], f32, f32, f32);
+type CameraInput = ([f32; 3], [f32; 3], [f32; 3], f32, f32, f32, f32);
 type LightInput = ([f32; 3], [f32; 3], f32);
 type SpotInput = ([f32; 3], [f32; 3], [f32; 3], f32, f32, f32, f32);
 type MaterialInput = (f32, f32, f32, Option<u32>);
@@ -485,7 +485,7 @@ fn skin_entity(
 }
 
 fn camera_from_input(args: CameraInput) -> PyResult<Camera> {
-    let (position, target, up, fov_y_degrees, near, far) = args;
+    let (position, target, up, fov_y_degrees, near, far, vertical_scale) = args;
     if position
         .iter()
         .chain(&target)
@@ -496,6 +496,8 @@ fn camera_from_input(args: CameraInput) -> PyResult<Camera> {
         || !far.is_finite()
         || near <= 0.0
         || near >= far
+        || !vertical_scale.is_finite()
+        || vertical_scale <= 0.0
     {
         return Err(PyValueError::new_err("invalid perspective camera"));
     }
@@ -506,6 +508,7 @@ fn camera_from_input(args: CameraInput) -> PyResult<Camera> {
         fov_y_degrees,
         near,
         far,
+        vertical_scale,
     })
 }
 
