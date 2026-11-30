@@ -1826,9 +1826,9 @@ class _NativeEngine:
             self._world._running = True
             self._time_base = self.elapsed
             try:
-                systems = [*self._world._systems, *application]
                 self._world._loop.run(
-                    1, 1 / step if step else 60, False, systems, None, freeze_clock=step == 0,
+                    1, 1 / step if step else 60, False, self._world._systems, None,
+                    freeze_clock=step == 0, scene_registrations=application,
                 )
             finally:
                 self._world._running = False

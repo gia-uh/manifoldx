@@ -468,6 +468,33 @@ def test_a_teleport_covers_the_new_place_with_the_root():
     s.close()
 
 
+
+def test_camera_outside_the_root_requests_only_local_detail():
+    s = faked(6)
+    s.engine.camera.far = 3000.0
+    s.in_flight = 1000
+    s.focus(12_900.0, 12_000.0, 1.0)  # 100 m past the root's east edge
+    root = (6, 0, 0)
+    assert s._pool.jobs and root not in s._pool.jobs
+    s.focus(12_700.0, 12_000.0, 1.0)
+    assert root in s._pool.jobs
+    s._pool.finish(keep=lambda node: node != root)
+    s.focus(12_700.0, 12_000.0, 1.0)
+    assert s.drawn() == {root}
+    s.focus(12_900.0, 12_000.0, 1.0)
+    assert root not in s.drawn()
+    s.close()
+
+
+def test_root_fallback_can_be_disabled_for_local_detail():
+    s = faked(6, root_fallback=False)
+    s.engine.camera.far = 3000.0
+    s.in_flight = 1000
+    s.focus(12_000.0, 12_000.0, 1.0)
+    assert s._pool.jobs and (6, 0, 0) not in s._pool.jobs
+    s.close()
+
+
 def test_one_missing_node_keeps_only_its_parent():
     s = faked(3)
     s.in_flight = 1000

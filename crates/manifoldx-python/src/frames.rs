@@ -1429,7 +1429,7 @@ impl FrameLoop {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, hz, paced, registrations, bridge, profile=false, freeze_clock=false))]
+    #[pyo3(signature = (frames, hz, paced, registrations, bridge, profile=false, freeze_clock=false, *, scene_registrations=Vec::new()))]
     fn run<'py>(
         &self,
         py: Python<'py>,
@@ -1440,6 +1440,7 @@ impl FrameLoop {
         bridge: Option<(Vec<usize>, Py<PyAny>)>,
         profile: bool,
         freeze_clock: bool,
+        scene_registrations: Vec<Registration>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1447,7 +1448,7 @@ impl FrameLoop {
         if !(1..=MAX_FRAMES).contains(&frames) || !hz.is_finite() || !(1.0..=1000.0).contains(&hz) {
             return Err(PyValueError::new_err("invalid frame count or rate"));
         }
-        if registrations.len() > MAX_SYSTEMS {
+        if registrations.len() + scene_registrations.len() > MAX_SYSTEMS {
             return Err(PyValueError::new_err("too many systems"));
         }
         if freeze_clock && (paced || frames != 1) {
@@ -1455,10 +1456,27 @@ impl FrameLoop {
                 "a frozen clock requires one unpaced frame",
             ));
         }
-        let registrations = registrations
-            .into_iter()
-            .map(|registration| prepare(py, registration))
-            .collect::<PyResult<Vec<_>>>()?;
+        let registrations =
+            registrations
+                .into_iter()
+                .map(|registration| prepare(py, registration))
+                .chain(scene_registrations.into_iter().map(
+                    |(name, hz, reads, writes, callback)| {
+                        if hz.is_some() || !callback.bind(py).is_callable() {
+                            return Err(PyValueError::new_err(
+                                "application systems must be synchronous callbacks",
+                            ));
+                        }
+                        Ok((
+                            name,
+                            hz,
+                            reads,
+                            writes,
+                            Participant::SceneCallback(callback),
+                        ))
+                    },
+                ))
+                .collect::<PyResult<Vec<_>>>()?;
         let (world, state) = self
             .begin(
                 &registrations,
