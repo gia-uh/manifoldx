@@ -505,7 +505,7 @@ class _Uploads:
                     **cell.info,
                     "vertex_buffer": vb,
                     "index_buffer": ib,
-                    "index_count": len(cell.geo["indices"]),
+                    "index_count": cell.geo["indices"].size,
                 },
             )
             up["done"] = True
@@ -1232,6 +1232,7 @@ class QuadStreamer(_Uploads):
             parts, _ = cover(root)
             show.update(parts)
         if wanted:
+            wanted = list(dict.fromkeys(wanted))  # a node can be reached twice; build and upload it once
             cam = self.engine.camera
             focal = self.engine.h / (2.0 * math.tan(math.radians(cam.fov) / 2.0))
             d = self._distances(wanted, x, z, height)

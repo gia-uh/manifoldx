@@ -666,3 +666,16 @@ def test_live_lists_open_streamers_only():
     assert s in streaming.live()
     s.close()
     assert s not in streaming.live()
+
+
+def test_the_plan_lists_a_node_once_when_two_paths_reach_it():
+    """A child of a ready parent that is also 'nothing drawn here' was asked for twice."""
+    s = faked(2)
+    s._ready = {(2, 0, 0): object()}  # the root is built; nothing is drawn yet
+    s._gpu = {}
+    s._drawn = {}
+    s._selected = {(0, 0, 0)}
+    _show, wanted, _parked = s._plan([(0, 0, 0)], 1.0, 1.0, 1.0)
+    assert wanted.count((1, 0, 0)) == 1  # reached as a short child and as the parent of the picked node
+    assert wanted.count((0, 0, 0)) == 1
+    s.close()
