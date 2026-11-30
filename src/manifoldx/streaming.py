@@ -868,6 +868,9 @@ class QuadStreamer(_Uploads):
     level of detail never pops. It needs a StandardMaterial made with faded=True; without a material the
     streamer makes one.
 
+    With `root_fallback=True`, a camera inside the root can use one coarse mesh while detail loads.
+    Set it to False to build local detail first even when the camera is inside a sparse tree's root.
+
         streamer = QuadStreamer(engine, cell=200.0, origin=(-2048, -1024), levels=13,
                                 exists=tree.exists, build=build_node, error=lambda L: 200.0 * 2**L / 16)
         streamer.focus(cam_x, cam_z, height=cam_y)   # world float64, once a frame
@@ -894,7 +897,7 @@ class QuadStreamer(_Uploads):
         cache: int = 256,
         crossfade: float | None = None,
         focus_radius: float | None = None,
-        *, request=False, seed=0, materials=None, convert=None,
+        *, request=False, seed=0, materials=None, convert=None, root_fallback=True,
     ):
         if crossfade and material is None:
             from manifoldx.resources import StandardMaterial
@@ -911,6 +914,7 @@ class QuadStreamer(_Uploads):
         self.cell, self.origin, self.levels = float(cell), (int(origin[0]), int(origin[1])), int(levels)
         self.exists, self.error, self.tau, self.merge = exists, error, float(tau), float(merge)
         self.refine_ms = refine_ms
+        self.root_fallback = root_fallback
         self.move = self.cell / 8 if move is None else float(move)
         self.focus_radius = 2 * self.cell if focus_radius is None else float(focus_radius)
         self._pass_at = None  # the camera the last pass started at
@@ -1178,10 +1182,9 @@ class QuadStreamer(_Uploads):
         A selected node is drawn once it is built and on the GPU; till then the nodes drawn under it stay.
         Above them, a node is drawn in place of its children until every one of them is covered, so each
         level shows as soon as it is whole, and its children are the ones to build next. A spot nothing
-        covers yet asks for its own selected nodes and for the level above them, and, while the camera has
-        nothing drawn at all, for the root: after a cold start or a teleport the island is covered by one
-        build, so a square never stays empty. Once the root is drawn, every other level gives way to it
-        until its own detail lands."""
+        covers yet asks for its own selected nodes and for the level above them. With root fallback enabled,
+        a camera inside the root can also ask for it: after a cold start or a teleport one build covers the
+        whole tree. Once the root is drawn, it covers gaps until their detail lands."""
         sel = self._selected
         inner = set()  # the ancestors of the selected nodes
         for n in selected:
@@ -1189,6 +1192,9 @@ class QuadStreamer(_Uploads):
                 if u in inner:
                     break
                 inner.add(u)
+        root = (self.levels, 0, 0)
+        x0, z0, side = self._box(root)
+        use_root = self.root_fallback and x0 <= x <= x0 + side and z0 <= z <= z0 + side
         below: dict | None = None  # node -> the drawn nodes under it, built on need
         wanted, parked = [], []
 
@@ -1219,7 +1225,7 @@ class QuadStreamer(_Uploads):
                     short.append(k)
             if not short:
                 return parts, True
-            if ready(n):
+            if ready(n) and (n != root or use_root):
                 wanted.extend(k for k in short if k in inner and not ready(k))
                 parked.extend(parts)
                 return [n], True
@@ -1229,8 +1235,7 @@ class QuadStreamer(_Uploads):
 
         show = set()
         if selected:
-            root = (self.levels, 0, 0)
-            if not ready(root):
+            if use_root and not ready(root):
                 covered = set()
                 for d in self._drawn:
                     covered.add(d)

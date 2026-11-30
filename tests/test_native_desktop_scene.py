@@ -6,6 +6,7 @@ import sys
 import textwrap
 from threading import current_thread
 
+import numpy as np
 import pytest
 
 
@@ -27,6 +28,48 @@ def test_background_task_callbacks_run_at_the_frame_boundary(monkeypatch):
         assert len(received) == 1
         (value, worker), callback_thread = received[0]
         assert value == 7 and worker is not owner and callback_thread is owner
+    finally:
+        engine.close()
+
+
+
+def test_native_scene_bulk_spawn_keeps_every_index_and_tint(monkeypatch):
+    pytest.importorskip("manifoldx._core_native")
+    from manifoldx import Engine, Transform
+    from manifoldx.components import Tint
+
+    monkeypatch.setenv("MANIFOLDX_CORE", "rust")
+    engine = Engine("Bulk spawn", width=64, height=48, max_entities=16)
+    positions = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=np.float32)
+    colors = np.eye(3, dtype=np.float32)
+    frames = []
+
+    @engine.system
+    def edit_batch(q, dt):
+        frames.append(dt)
+        if len(frames) == 1:
+            batch = engine.spawn(Transform(pos=positions), Tint(rgb=colors), n=3)
+            assert len(set(batch.indices)) == 3
+            assert batch.index == batch.indices[0]
+            engine.state.batch = batch
+            transforms = engine.world.query("Transform").read()
+            rows = transforms.numpy().copy()
+            rows[:, :3] = positions + 10
+            assert [entity.slot for entity in transforms.entities] == list(batch.indices)
+            engine.world.replace("Transform", transforms.entities, rows)
+        else:
+            batch = engine.state.batch
+            np.testing.assert_array_equal(
+                engine.world.query("Transform").read().numpy()[:, :3], positions + 10,
+            )
+            np.testing.assert_array_equal(engine.world.query(Tint).read().numpy(), colors)
+            batch.destroy()
+            assert not engine.world.query(Tint).read().entities
+
+    try:
+        engine.render_frame(dt=1 / 60)
+        engine.render_frame(dt=1 / 60)
+        assert len(frames) == 2
     finally:
         engine.close()
 
