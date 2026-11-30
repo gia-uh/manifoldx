@@ -22,6 +22,10 @@ pub struct Camera {
     pub near: f32,
     /// Far clip distance, greater than `near`.
     pub far: f32,
+    /// World heights on screen are multiplied by this around `y = 0`, as the
+    /// Python camera's `vertical_scale` does for a relief map. One draws the
+    /// world as it is.
+    pub vertical_scale: f32,
 }
 
 impl Camera {
@@ -34,6 +38,7 @@ impl Camera {
             fov_y_degrees: 60.0,
             near: 0.1,
             far: 100.0,
+            vertical_scale: 1.0,
         }
     }
 
@@ -77,7 +82,7 @@ impl Camera {
 
         let (tx, ty, tz) = (ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx);
 
-        Mat4([
+        let mut view = Mat4([
             rx,
             ry,
             rz,
@@ -94,7 +99,14 @@ impl Camera {
             0.0,
             0.0,
             1.0,
-        ])
+        ]);
+        if self.vertical_scale != 1.0 {
+            // The world's y column, as the Python camera's `view[:, 1] *= k`.
+            for row in 0..4 {
+                view.0[row * 4 + 1] *= self.vertical_scale;
+            }
+        }
+        view
     }
 
     /// The reversed-depth perspective projection matrix.
@@ -148,5 +160,22 @@ mod tests {
         let camera = Camera::new([0.0, 0.0, 5.0], [0.0; 3]);
         let clip = camera.view_projection(1.0).transform_point([0.0, 0.0, 6.0]);
         assert!(clip[3] < 0.0);
+    }
+
+    #[test]
+    fn vertical_scale_stretches_world_heights_around_zero() {
+        let plain = Camera::new([0.0, 0.0, 5.0], [0.0; 3]);
+        let mut stretched = plain;
+        stretched.vertical_scale = 3.0;
+        let point = [0.0, 1.0, 0.0];
+        let (flat, tall) = (
+            plain.view().transform_point(point),
+            stretched.view().transform_point(point),
+        );
+        assert!((tall[1] - 3.0 * flat[1]).abs() < 1e-5);
+        assert!((tall[0] - flat[0]).abs() < 1e-5 && (tall[2] - flat[2]).abs() < 1e-5);
+        // The eye stays at the origin: the scale is in the world, not the camera.
+        let eye = stretched.view().transform_point(stretched.position);
+        assert!(eye[0].abs() < 1e-5 && eye[1].abs() < 1e-5 && eye[2].abs() < 1e-5);
     }
 }

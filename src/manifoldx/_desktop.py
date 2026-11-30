@@ -62,8 +62,6 @@ def _color(value):
 
 
 def _camera_input(camera):
-    if camera.vertical_scale != 1:
-        raise NotImplementedError("vertical scale is unavailable in the native renderer")
     # The public Camera fields take any three-value sequence (a tuple or list,
     # as the Python renderer accepts); normalise here, the one place the native
     # renderer reads them.
@@ -71,7 +69,7 @@ def _camera_input(camera):
         np.asarray(camera.position, dtype=np.float32).tolist(),
         np.asarray(camera.target, dtype=np.float32).tolist(),
         np.asarray(camera.up, dtype=np.float32).tolist(),
-        camera.fov, camera.near, camera.far,
+        camera.fov, camera.near, camera.far, float(camera.vertical_scale),
     )
 
 

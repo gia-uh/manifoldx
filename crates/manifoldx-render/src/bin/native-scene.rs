@@ -190,6 +190,7 @@ fn run(mut options: Options) -> Result<(), String> {
         fov_y_degrees: 55.0,
         near: 0.1,
         far: 100.0,
+        vertical_scale: 1.0,
     };
 
     let state_a = if options.no_draw {
@@ -477,6 +478,7 @@ fn run_normal_check(options: &Options, started: Instant) -> Result<(), String> {
         fov_y_degrees: 55.0,
         near: 0.1,
         far: 100.0,
+        vertical_scale: 1.0,
     };
 
     let image = renderer
