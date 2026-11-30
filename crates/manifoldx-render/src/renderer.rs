@@ -3450,10 +3450,12 @@ impl NativeRenderer {
         } = options;
         let mut groups = BTreeMap::<_, DrawGroup>::new();
         for instance in &batch.instances {
-            let mesh = self
-                .meshes
-                .get(&instance.geometry_id)
-                .ok_or(RenderError::UnknownGeometry(instance.geometry_id))?;
+            // A streamed node's geometry is retired when its cell leaves the cache, and the
+            // world's Mesh row for it can still be in this frame's snapshot: a row with no
+            // geometry draws nothing, as it does in the Python renderer.
+            let Some(mesh) = self.meshes.get(&instance.geometry_id) else {
+                continue;
+            };
             if mesh.axis && (shadow || ids.is_some()) {
                 continue;
             }
