@@ -1565,6 +1565,7 @@ def fade_shader(source: str) -> str:
 
 
 DETAIL_ASPHALT = 10  # surface id (vcolor.w) of asphalt for a StandardMaterial with detail=True
+SURFACE_TERRAIN = 13  # four terrain weights in the facade column, four colours + four normal/roughness layers
 SURFACE_BAKED = 12  # surface id of a vertex coloured by a baked image (StandardMaterial with baked=)
 
 
@@ -1648,6 +1649,25 @@ def baked_shader(source: str) -> str:
         "    }\n"
         + out[end:]
     )
+    if "in.vfacade" in out:
+        # Keep the ordinary baked path, including buildings, in the same pipeline.
+        helper = files("manifoldx").joinpath("terrain.wgsl").read_text(encoding="utf-8")
+        out = out.replace(BAKED_WGSL, BAKED_WGSL + helper, 1)
+        out = out.replace("let N = normalize(in.world_normal);", "var N = normalize(in.world_normal);")
+        start = out.index("    let F0 = mix(vec3<f32>(0.04), vertex_albedo")
+        head, lighting = out[:start], out[start:]
+        head += """    let tile_dx = dpdx(sp_w.xz) * 0.25;
+    let tile_dy = dpdy(sp_w.xz) * 0.25;
+    var tile_rough = material.roughness;
+    if i32(in.vcolor.w + 0.5) == 13 {
+        let tile = terrain_sample(baked_tex, baked_sampler, in.vcolor.xyz * material.albedo, N,
+            tile_rough, in.vfacade, sp_w.xz, tile_dx, tile_dy, distance(globals.camera_pos, in.world_pos));
+        vertex_albedo = tile.color;
+        tile_rough = tile.roughness;
+        N = tile.normal;
+    }
+"""
+        out = head + lighting.replace("material.roughness", "tile_rough")
     if "vertex_albedo_s" not in out or "baked_tex" not in out:
         raise ValueError("baked needs a vertex-colour StandardMaterial shader")
     return out
@@ -1775,7 +1795,8 @@ def detail_shader(source: str) -> str:
     head, sep, tail = source.partition("    let F0 = mix(vec3<f32>(0.04), vertex_albedo, material.metallic);\n")
     if not sep:
         raise ValueError("detail needs a vertex-colour StandardMaterial shader")
-    tail = tail.replace("vertex_albedo", "detail_albedo").replace("material.roughness", "detail_rough")
+    roughness = "tile_rough" if "var tile_rough =" in head else "material.roughness"
+    tail = tail.replace("vertex_albedo", "detail_albedo").replace(roughness, "detail_rough")
     head = (
         head.replace(
             "    _pad_ibl:        vec2<f32>,     // offset 232\n",
@@ -1800,7 +1821,7 @@ def detail_shader(source: str) -> str:
         + "    let dt = detail_surface(vertex_albedo, i32(in.vcolor.w + 0.5), sp_w.xz, dt_fw,\n"
         "                            distance(globals.camera_pos, in.world_pos));\n"
         "    let detail_albedo = dt.xyz;\n"
-        "    let detail_rough = clamp(material.roughness + dt.w, 0.04, 1.0);\n"
+        f"    let detail_rough = clamp({roughness} + dt.w, 0.04, 1.0);\n"
         "    let F0 = mix(vec3<f32>(0.04), detail_albedo, material.metallic);\n"
         + tail
     )
