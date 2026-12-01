@@ -1565,6 +1565,7 @@ def fade_shader(source: str) -> str:
 
 
 DETAIL_ASPHALT = 10  # surface id (vcolor.w) of asphalt for a StandardMaterial with detail=True
+SURFACE_WATER = 14  # shore water using the ninth layer of the terrain array
 SURFACE_TERRAIN = 13  # four terrain weights in the facade column, four colours + four normal/roughness layers
 SURFACE_BAKED = 12  # surface id of a vertex coloured by a baked image (StandardMaterial with baked=)
 
@@ -1658,6 +1659,16 @@ def baked_shader(source: str) -> str:
         head, lighting = out[:start], out[start:]
         head += """    let tile_dx = dpdx(sp_w.xz) * 0.25;
     let tile_dy = dpdy(sp_w.xz) * 0.25;
+    if i32(in.vcolor.w + 0.5) == 14 && textureNumLayers(baked_tex) >= 9u {
+        let view = globals.camera_pos - in.world_pos;
+        var water = shore_water(baked_tex, baked_sampler, in.vcolor.xyz * material.albedo, in.vfacade, sp_w.xz,
+            max(length(tile_dx), length(tile_dy)), view, globals.time, normalize(-globals.sun_direction));
+        if globals.fog_enabled != 0u {
+            water = mix(water, globals.fog_color, clamp((length(view) - globals.fog_start) /
+                max(globals.fog_end - globals.fog_start, 1.0), 0.0, 1.0));
+        }
+        return vec4<f32>(water, material.opacity);
+    }
     var tile_rough = material.roughness;
     if i32(in.vcolor.w + 0.5) == 13 {
         let tile = terrain_sample(baked_tex, baked_sampler, in.vcolor.xyz * material.albedo, N,

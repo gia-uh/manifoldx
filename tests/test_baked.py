@@ -193,3 +193,19 @@ def test_terrain_blends_two_tiles_across_one_face():
     eng._draw_frame()
     left, right = _colours(canvas)
     assert left[0] > left[2] > left[1] and right[2] > right[0] > right[1]
+
+
+def test_water_draws_its_reflection_instead_of_the_bed_colour():
+    from manifoldx.resources import SURFACE_WATER
+
+    eng, canvas = _offscreen()
+    square = _square(SURFACE_WATER, (0.9, 0.02, 0.01))
+    square["facade"] = np.tile(np.float32([0.8, 0.6, 20, 1]), (4, 1))
+    arr = texture_array(eng, layers=9, size=4)
+    flat = np.tile(np.uint8([188, 188, 188, 128]), (4, 4, 1))
+    write_layer(eng, arr, 8, layer_mips(flat))
+    mat = StandardMaterial("#ffffff", vertex_colors=True, baked=arr, faded=True)
+    eng.spawn(Mesh(square), Material(mat), Transform(), Fade(value=1.0))
+    eng._draw_frame()
+    left, right = _colours(canvas)
+    assert left[2] > left[0] and right[2] > right[0]

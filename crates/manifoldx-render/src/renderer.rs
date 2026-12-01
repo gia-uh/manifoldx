@@ -4366,6 +4366,16 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             roughness = clamp(roughness + details.w, 0.04, 1.0);
         }
     }
+    if mode == 3u && in.effects.w == 3.0 && i32(in.surface + 0.5) == 14 && textureNumLayers(baked_texture) >= 9u {
+        let view = camera.position.xyz - in.world_position;
+        var water = shore_water(baked_texture, baked_sampler, albedo, in.facade, pattern_pos.xz,
+            max(length(tile_dx), length(tile_dy)), view, camera.animation.x, safe_normalize(-camera.sun.direction.xyz));
+        if camera.fog_color.a > 0.0 {
+            water = mix(water, camera.fog_color.rgb, clamp((length(view) - camera.fog_range.x) /
+                max(camera.fog_range.y - camera.fog_range.x, 1.0), 0.0, 1.0));
+        }
+        return vec4<f32>(water, in.effects.x);
+    }
     if mode == 3u && in.effects.w == 3.0 && i32(in.surface + 0.5) == 13 {
         let tile = terrain_sample(baked_texture, baked_sampler, albedo, n, roughness, in.facade,
             pattern_pos.xz, tile_dx, tile_dy, distance(camera.position.xyz, in.world_position));
