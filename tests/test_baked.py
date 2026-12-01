@@ -190,5 +190,6 @@ def test_terrain_blends_two_tiles_across_one_face():
         write_layer(eng, arr, layer, layer_mips(np.tile(np.uint8(rgba), (4, 4, 1))))
     mat = StandardMaterial("#ffffff", roughness=1.0, vertex_colors=True, baked=arr, faded=True)
     eng.spawn(Mesh(square), Material(mat), Transform(), Fade(value=1.0))
+    eng._draw_frame()
     left, right = _colours(canvas)
     assert left[0] > left[2] > left[1] and right[2] > right[0] > right[1]
