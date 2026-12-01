@@ -4314,6 +4314,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         pattern_pos.xz, pattern_normal.y >= pattern_normal.x && pattern_normal.y >= pattern_normal.z);
     let pattern_width = length(fwidth(pattern_uv));
     let facade_width = fwidth(in.facade.xy);
+    let tile_dx = dpdx(pattern_pos.xz) * 0.25;
+    let tile_dy = dpdy(pattern_pos.xz) * 0.25;
     let detail_x = length(dpdx(pattern_pos.xz));
     let detail_y = length(dpdy(pattern_pos.xz));
     let detail_width = vec2<f32>(sqrt(detail_x * detail_y), max(detail_x, detail_y));
@@ -4321,7 +4323,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         discard;
     }
     let mode = u32(in.style.w);
-    let n = safe_normalize(in.normal);
+    var n = safe_normalize(in.normal);
     if mode == 0u {
         let direction = normalize(vec3<f32>(0.35, 0.8, 0.55));
         let light = 0.28 + 0.72 * max(dot(n, direction), 0.0);
@@ -4364,7 +4366,27 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             roughness = clamp(roughness + details.w, 0.04, 1.0);
         }
     }
-    if mode == 3u && in.effects.w > 0.0 {
+    var wet_tint = vec3<f32>(0.0);
+    var wet_share = 0.0;
+    if mode == 3u && in.effects.w == 3.0 && i32(in.surface + 0.5) == 14 && textureNumLayers(baked_texture) >= 9u {
+        let view = camera.position.xyz - in.world_position;
+        var water = shore_water(baked_texture, baked_sampler, albedo, in.facade, pattern_pos.xz,
+            max(length(tile_dx), length(tile_dy)), view, camera.animation.x, safe_normalize(-camera.sun.direction.xyz));
+        if camera.fog_color.a > 0.0 {
+            water = mix(water, camera.fog_color.rgb, clamp((length(view) - camera.fog_range.x) /
+                max(camera.fog_range.y - camera.fog_range.x, 1.0), 0.0, 1.0));
+        }
+        wet_share = smoothstep(0.0, mix(0.85, 1.65, in.facade.w), in.facade.z);
+        if wet_share >= 1.0 { return vec4<f32>(water, in.effects.x); }
+        wet_tint = water;
+    }
+    if mode == 3u && in.effects.w == 3.0 && i32(in.surface + 0.5) == 13 {
+        let tile = terrain_sample(baked_texture, baked_sampler, albedo, n, roughness, in.facade,
+            pattern_pos.xz, tile_dx, tile_dy, distance(camera.position.xyz, in.world_position));
+        albedo = tile.color;
+        n = tile.normal;
+        roughness = tile.roughness;
+    } else if mode == 3u && in.effects.w > 0.0 && i32(in.surface + 0.5) != 14 {
         albedo = facade_albedo(albedo, in.facade, facade_width);
     }
     if mode == 3u && in.effects.w == 3.0 && i32(in.surface + 0.5) == 12 {
@@ -4435,11 +4457,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             (camera.fog_range.y - camera.fog_range.x), 0.0, 1.0);
         color = mix(color, camera.fog_color.rgb, amount);
     }
-    return vec4<f32>(color, in.effects.x);
+    return vec4<f32>(mix(color, wet_tint, wet_share), in.effects.x);
 }
 "#,
     include_str!("surface.wgsl"),
-    include_str!("../../../src/manifoldx/facade.wgsl")
+    include_str!("../../../src/manifoldx/facade.wgsl"),
+    include_str!("../../../src/manifoldx/terrain.wgsl")
 );
 
 /// sRGB to linear for a colour a person chose, matching the engine's material rule.
