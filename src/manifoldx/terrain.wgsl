@@ -44,7 +44,9 @@ fn shore_water(tex: texture_2d_array<f32>, smp: sampler, bed: vec3<f32>, water: 
                p: vec2<f32>, footprint: f32, view: vec3<f32>, time: f32, sunlight: vec3<f32>) -> vec3<f32> {
     let coast = clamp(water.w, 0.0, 1.0);
     let offshore = max(water.z, 0.0);
-    let flow = water.xy / max(length(water.xy), 0.001);
+    // An interpolated current may approach zero between opposite bank tangents.
+    // Preserve its magnitude there so the wave phase remains continuous.
+    let flow = water.xy / max(length(water.xy), 1.0);
     // Crossfade two advected phases. Each resets only when its contribution is zero;
     // eight seconds divides the animation clock period exactly for every flow direction.
     let scroll = fract(time * 0.125);

@@ -205,7 +205,13 @@ def test_water_draws_its_reflection_instead_of_the_bed_colour():
     flat = np.tile(np.uint8([188, 188, 188, 128]), (4, 4, 1))
     write_layer(eng, arr, 8, layer_mips(flat))
     mat = StandardMaterial("#ffffff", vertex_colors=True, baked=arr, faded=True)
-    eng.spawn(Mesh(square), Material(mat), Transform(), Fade(value=1.0))
+    eng._draw_frame()
+    background, _ = _colours(canvas)
+    h = eng.spawn(Mesh(square), Material(mat), Transform(), Fade(value=1.0))
     eng._draw_frame()
     left, right = _colours(canvas)
     assert left[2] > left[0] and right[2] > right[0]
+    eng.store._components["Fade"][h.index] = 0.0
+    eng._draw_frame()
+    hidden, _ = _colours(canvas)
+    assert np.array_equal(hidden, background)

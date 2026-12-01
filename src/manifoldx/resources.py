@@ -1556,9 +1556,9 @@ def fade_shader(source: str) -> str:
             1,
         )
         .replace(
-            "    let N = normalize(in.world_normal);\n",
-            "    if (fade_dropped(in.position.xy, in.fade)) {\n        discard;\n    }\n"
-            "    let N = normalize(in.world_normal);\n",
+            "fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n",
+            "fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n"
+            "    if (fade_dropped(in.position.xy, in.fade)) {\n        discard;\n    }\n",
             1,
         )
     )
@@ -1659,6 +1659,8 @@ def baked_shader(source: str) -> str:
         head, lighting = out[:start], out[start:]
         head += """    let tile_dx = dpdx(sp_w.xz) * 0.25;
     let tile_dy = dpdy(sp_w.xz) * 0.25;
+    var wet_tint = vec3<f32>(0.0);
+    var wet_share = 0.0;
     if i32(in.vcolor.w + 0.5) == 14 && textureNumLayers(baked_tex) >= 9u {
         let view = globals.camera_pos - in.world_pos;
         var water = shore_water(baked_tex, baked_sampler, in.vcolor.xyz * material.albedo, in.vfacade, sp_w.xz,
@@ -1667,7 +1669,10 @@ def baked_shader(source: str) -> str:
             water = mix(water, globals.fog_color, clamp((length(view) - globals.fog_start) /
                 max(globals.fog_end - globals.fog_start, 1.0), 0.0, 1.0));
         }
-        return vec4<f32>(water, material.opacity);
+        wet_share = smoothstep(0.0, mix(0.85, 1.65, in.vfacade.w), in.vfacade.z);
+        if wet_share >= 1.0 { return vec4<f32>(water, material.opacity); }
+        wet_tint = water;
+        vertex_albedo = in.vcolor.xyz * material.albedo;
     }
     var tile_rough = material.roughness;
     if i32(in.vcolor.w + 0.5) == 13 {
@@ -1678,6 +1683,8 @@ def baked_shader(source: str) -> str:
         N = tile.normal;
     }
 """
+        lighting = lighting.replace("return vec4<f32>(color, material.opacity);",
+                                    "return vec4<f32>(mix(color, wet_tint, wet_share), material.opacity);")
         out = head + lighting.replace("material.roughness", "tile_rough")
     if "vertex_albedo_s" not in out or "baked_tex" not in out:
         raise ValueError("baked needs a vertex-colour StandardMaterial shader")
