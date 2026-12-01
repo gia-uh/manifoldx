@@ -175,3 +175,20 @@ def test_the_streamer_gives_each_drawn_node_with_an_image_a_layer_and_takes_it_b
     settle(2600.0)
     assert sorted(layers().values()) == [-1.0, -1.0, -1.0, 0.0] and written == [0, 0]
     s.close()
+
+
+def test_terrain_blends_two_tiles_across_one_face():
+    from manifoldx.resources import SURFACE_TERRAIN
+
+    eng, canvas = _offscreen()
+    square = _square(SURFACE_TERRAIN, (0.42, 0.42, 0.42))
+    x = square["positions"][:, 0]
+    square["facade"] = np.column_stack((1 - x, x, x * 0, x * 0)).astype(np.float32)
+    arr = texture_array(eng, layers=8, size=4)
+    for layer, rgba in [(0, (210, 0, 0, 255)), (1, (0, 0, 210, 255)),
+                        (4, (188, 188, 255, 255)), (5, (188, 188, 255, 255))]:
+        write_layer(eng, arr, layer, layer_mips(np.tile(np.uint8(rgba), (4, 4, 1))))
+    mat = StandardMaterial("#ffffff", roughness=1.0, vertex_colors=True, baked=arr, faded=True)
+    eng.spawn(Mesh(square), Material(mat), Transform(), Fade(value=1.0))
+    left, right = _colours(canvas)
+    assert left[0] > left[2] > left[1] and right[2] > right[0] > right[1]
