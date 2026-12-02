@@ -830,3 +830,24 @@ in OpenGL convention, flat at 128, 128, 255. `roughness_map(materials)` asks for
 a grayscale map, white rough and black smooth, with a value per material.
 `emission_map(lit)` makes the lit parts white on black. `edit(change, keep)`
 changes one thing and keeps the canvas and the other outlines pixel for pixel.
+
+## A moulding that changes section
+
+An eave, cable or ribbon can follow an open 3-D polyline. Give
+`sweep_profile` the stations in metres and the vertices of a simple 2-D
+cross-section, in either winding. The section travels with the tangent.
+The initial `axis` sets its first coordinate direction. An S-bend keeps
+that direction continuous through its inflection. Width and depth can change
+independently at each station. Caps use the existing perimeter vertices.
+
+```python {run}
+from manifoldx.modeling.primitives import sweep_profile
+
+moulding = sweep_profile(
+    [(0, 0, 0), (0, 1, 0), (.3, 1.8, .2)],
+    [(-1, -1), (1, -1), (1, 1), (-1, 1)],
+    scale=[(.04, .02), (.04, .02), (.016, .009)],
+    axis=(1, 0, 0),
+)
+print(len(moulding.positions), len(moulding.faces))
+```
