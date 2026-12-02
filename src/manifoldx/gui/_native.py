@@ -43,7 +43,8 @@ class _NativeGui:
         used_images = set()
         self.getter_calls = 0
 
-        def add(widget, parent):
+        # Pass recursion explicitly so each frame's GUI tree is freed by reference counting.
+        def add(widget, parent, visit):
             style = widget.effective_style()
             anchor = tuple(_ANCHOR[axis] for axis in AXES[widget.anchor]) if parent is None else (0, 0)
             offset = widget.offset if parent is None else (0, 0)
@@ -94,12 +95,12 @@ class _NativeGui:
             ))
             if isinstance(widget, Panel):
                 for child in widget.children:
-                    add(child, index)
+                    visit(child, index, visit)
 
         for panel in engine.gui:
-            add(panel, None)
+            add(panel, None, add)
         if getattr(engine, "_debug_hud", False):
-            add(self._hud(engine), None)
+            add(self._hud(engine), None, add)
         self._images = {key: handle for key, handle in self._images.items() if key in used_images}
         engine._graphics.gui_tree(
             declarations, (engine.w * supersample, engine.h * supersample),
