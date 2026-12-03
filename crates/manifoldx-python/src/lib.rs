@@ -17,6 +17,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
+mod contact;
 mod frames;
 mod graphics;
 mod gui;
@@ -957,6 +958,8 @@ impl PyNativeWorld {
 fn _core_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bootstrap, m)?)?;
     m.add_class::<PyEntitySlots>()?;
+    m.add_class::<contact::PyContactTile>()?;
+    m.add_class::<contact::PyContactSnapshot>()?;
     m.add_class::<PyNativeWorld>()?;
     m.add_class::<runtime::PyNativeRuntime>()?;
     graphics::register(m)?;
