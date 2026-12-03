@@ -14,22 +14,22 @@ use manifoldx_render::manual::ManualData;
 use manifoldx_render::rect::RectRow;
 use manifoldx_render::renderer::{FixtureRenderFault, ViewOptions, ViewOrder, ViewRead};
 use manifoldx_render::shadow::ShadowOptions;
-use manifoldx_render::skin::{validate_matrices, JointMatrices};
+use manifoldx_render::skin::{JointMatrices, validate_matrices};
 use manifoldx_render::sprite::SpriteData;
 use manifoldx_render::volume::VolumeMaterialData;
 use manifoldx_render::{
-    resolve_source, Camera, DirectionalLight, MeshData, NativeRenderer, PointLight, PostOptions,
-    RenderError, RenderStats, RendererOptions, Shading, Sky, SpotLight, StandardEffects,
-    DEFAULT_MAX_INSTANCES,
+    Camera, DEFAULT_MAX_INSTANCES, DirectionalLight, MeshData, NativeRenderer, PointLight,
+    PostOptions, RenderError, RenderStats, RendererOptions, Shading, Sky, SpotLight,
+    StandardEffects, resolve_source,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
+use crate::PyNativeWorld;
 use crate::gui::{Declaration, GuiState, Hit};
 use crate::stream_cells::{CellBatch, CellCommit, CellDraw, CellKey, StreamCells};
-use crate::vehicles::{tile_inputs, SampleOutput, TileInput};
-use crate::PyNativeWorld;
+use crate::vehicles::{SampleOutput, TileInput, tile_inputs};
 
 type PresentedPixels = (u32, u32, bool, Vec<u8>);
 type ComputeColumn = (Option<usize>, String, u32, bool);
@@ -124,6 +124,124 @@ enum Upload {
     Axis(u32, [[f32; 3]; 2]),
 }
 
+// Only independent mesh staging runs here. Visible cell transitions retain the
+// scene queue's ordering and can reference a mesh after its staging receipt.
+const STAGE_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const STAGE_QUEUE_COMMANDS: usize = 128;
+const STAGE_MESH_SLOTS: usize = 16384;
+const RETIRE_FRAME_COMMANDS: usize = 32;
+const RETIRE_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(1);
+const STAGE_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const STAGE_FRAME_COMMANDS: usize = 24;
+const STAGE_CHUNK_BYTES: usize = 256 * 1024;
+const STAGE_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+
+enum MeshStage {
+    Begin(u32, [[f32; 3]; 2], u64, u64),
+    Write(u32, bool, Vec<u8>),
+    Ready(u32),
+}
+
+impl MeshStage {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Begin(id, ..) | Self::Write(id, ..) | Self::Ready(id) => *id,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Write(_, _, bytes) => bytes.len(),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct MeshStaging {
+    queue: VecDeque<MeshStage>,
+    bytes: usize,
+    ready: BTreeSet<u32>,
+    live: BTreeSet<u32>,
+    retiring: BTreeSet<u32>,
+}
+
+impl MeshStaging {
+    fn has_room(&self, bytes: usize) -> bool {
+        self.queue.len() < STAGE_QUEUE_COMMANDS && self.bytes + bytes <= STAGE_QUEUE_BYTES
+    }
+
+    fn push(&mut self, command: MeshStage) {
+        self.bytes += command.bytes();
+        self.queue.push_back(command);
+    }
+
+    fn cancel(&mut self, id: u32) {
+        self.ready.remove(&id);
+        self.queue.retain(|command| {
+            if command.id() != id {
+                return true;
+            }
+            self.bytes -= command.bytes();
+            false
+        });
+    }
+
+    fn retire(&mut self, id: u32) -> bool {
+        if !self.live.contains(&id) {
+            return false;
+        }
+        self.cancel(id);
+        self.retiring.insert(id);
+        true
+    }
+
+    fn apply_retirements(&mut self, renderer: &mut NativeRenderer) {
+        let started = std::time::Instant::now();
+        for count in 0..RETIRE_FRAME_COMMANDS {
+            if count > 0 && started.elapsed() >= RETIRE_FRAME_TIME {
+                break;
+            }
+            let Some(id) = self.retiring.pop_first() else {
+                break;
+            };
+            let _retire = frame_probe::span(Site::Retire);
+            renderer.retire_stream_mesh(id);
+            self.live.remove(&id);
+        }
+    }
+
+    fn apply(&mut self, renderer: &mut NativeRenderer) -> Result<(), RenderError> {
+        let started = std::time::Instant::now();
+        let mut bytes = 0;
+        for count in 0..STAGE_FRAME_COMMANDS {
+            let Some(front) = self.queue.front() else {
+                break;
+            };
+            if (count > 0 && started.elapsed() >= STAGE_FRAME_TIME)
+                || bytes + front.bytes() > STAGE_FRAME_BYTES
+            {
+                break;
+            }
+            let command = self.queue.pop_front().unwrap();
+            bytes += command.bytes();
+            self.bytes -= command.bytes();
+            match command {
+                MeshStage::Begin(id, bounds, vertices, indices) => {
+                    renderer.begin_stream_mesh(id, bounds, vertices, indices)?;
+                }
+                MeshStage::Write(id, vertex, data) => {
+                    renderer.write_stream_mesh(id, vertex, &data)?
+                }
+                MeshStage::Ready(id) => {
+                    self.ready.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Scene {
     camera: Camera,
     background: [f32; 3],
@@ -144,6 +262,7 @@ pub(crate) struct Scene {
     benders: Vec<[f64; 4]>,
     clips: HashMap<u32, usize>,
     uploads: VecDeque<Upload>,
+    mesh_staging: MeshStaging,
     offscreen: Option<NativeRenderer>,
     view_materials: BTreeSet<u32>,
     view_material_revision: Option<(u64, u64)>,
@@ -180,6 +299,7 @@ impl Scene {
             benders: Vec::new(),
             clips: HashMap::new(),
             uploads: VecDeque::new(),
+            mesh_staging: MeshStaging::default(),
             offscreen: None,
             view_materials: BTreeSet::new(),
             view_material_revision: None,
@@ -212,6 +332,7 @@ impl Scene {
         renderer.set_layers(self.layers.clone());
         renderer.set_animation(self.time, self.origin, &self.benders);
         renderer.set_lines(self.lines.clone());
+        self.mesh_staging.apply(renderer)?;
         while let Some(upload) = self.uploads.pop_front() {
             match upload {
                 Upload::StreamBegin(id, bounds, vertices, indices) => {
@@ -250,7 +371,9 @@ impl Scene {
                 }
                 Upload::StreamRetire(id) => {
                     let _retire = frame_probe::span(Site::Retire);
-                    renderer.retire_stream_mesh(id);
+                    if !self.mesh_staging.retire(id) {
+                        renderer.retire_stream_mesh(id);
+                    }
                 }
                 Upload::Terrain(size) => self.stream_cells.configure(size)?,
                 Upload::RetireScene(meshes, materials) => {
@@ -336,6 +459,7 @@ impl Scene {
                 )?,
             }
         }
+        self.mesh_staging.apply_retirements(renderer);
         self.find_unused_view_materials(world)?;
         Ok(self.camera)
     }
@@ -1024,6 +1148,55 @@ impl NativeGraphics {
         )
     }
 
+    fn try_stage_mesh_begin(
+        &self,
+        id: u32,
+        bounds: [[f32; 3]; 2],
+        vertices: u64,
+        indices: u64,
+    ) -> bool {
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        let staging = &mut scene.mesh_staging;
+        if staging.live.len() >= STAGE_MESH_SLOTS || !staging.has_room(0) {
+            return false;
+        }
+        staging.live.insert(id);
+        staging.push(MeshStage::Begin(id, bounds, vertices, indices));
+        true
+    }
+
+    fn try_stage_mesh_write(&self, id: u32, vertex: bool, data: &Bound<'_, PyBytes>) -> bool {
+        let bytes = data.as_bytes();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        if bytes.len() > STAGE_CHUNK_BYTES || !scene.mesh_staging.has_room(bytes.len()) {
+            return false;
+        }
+        scene
+            .mesh_staging
+            .push(MeshStage::Write(id, vertex, bytes.to_vec()));
+        true
+    }
+
+    fn try_stage_mesh_finish(&self, id: u32) -> bool {
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        if !scene.mesh_staging.has_room(0) {
+            return false;
+        }
+        scene.mesh_staging.push(MeshStage::Ready(id));
+        true
+    }
+
+    fn take_staged_meshes(&self, ids: Vec<u32>) -> bool {
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        if !ids.iter().all(|id| scene.mesh_staging.ready.contains(id)) {
+            return false;
+        }
+        for id in ids {
+            scene.mesh_staging.ready.remove(&id);
+        }
+        true
+    }
+
     fn stream_begin(&self, id: u32, bounds: [[f32; 3]; 2], vertices: u64, indices: u64) {
         frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
@@ -1116,10 +1289,9 @@ impl NativeGraphics {
     }
 
     fn stream_retire(&self, id: u32) {
-        frame_probe::lock(&self.scene, Site::SceneLock)
-            .unwrap()
-            .uploads
-            .push_back(Upload::StreamRetire(id));
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        scene.mesh_staging.cancel(id);
+        scene.uploads.push_back(Upload::StreamRetire(id));
     }
 
     fn joint_poses(&self, poses: Vec<PoseInput>) -> PyResult<()> {

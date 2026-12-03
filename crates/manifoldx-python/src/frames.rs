@@ -1,11 +1,12 @@
 //! Fused frame ownership. The GIL is acquired only by explicit participants.
 use super::*;
-use manifoldx_core::clock::{conflicts, Cadence, FrameClock};
+use manifoldx_core::clock::{Cadence, FrameClock, conflicts};
 use manifoldx_core::ecs::{Compare, ComponentReadout, ComponentSchema, Scalar, Selection};
 use manifoldx_core::frame_probe::{self, Site};
 use manifoldx_core::kernel::Program;
-use manifoldx_core::runtime::{apply, Admission, Command, Control, Staged, MAX_COMMAND_BYTES};
+use manifoldx_core::runtime::{Admission, Command, Control, MAX_COMMAND_BYTES, Staged, apply};
 use manifoldx_render::{
+    FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
     desktop::{self, DesktopApplication, DesktopInfo, DesktopOptions, PresentedFrame},
     resident::{PositionSpec, ResidentKernel},
     wgpu,
@@ -15,12 +16,11 @@ use manifoldx_render::{
         keyboard::{Key, ModifiersState, NamedKey},
         window::Window,
     },
-    FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
 use pyo3::types::{PyTracebackMethods, PyTuple};
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1281,7 +1281,7 @@ impl FrameLoop {
             _ => {
                 return Err(PyValueError::new_err(
                     "present must be fifo, mailbox or immediate",
-                ))
+                ));
             }
         };
         let registrations = registrations
@@ -1725,23 +1725,36 @@ impl WindowFrames<'_> {
         }
         let events = std::mem::take(&mut self.events);
         let entry = frame_probe::span(Site::Begin);
+        let attach = frame_probe::span(Site::BeginAttach);
+        let mut detach = None;
         let updates = Python::attach(|py| {
+            drop(attach);
             let elapsed = self.clock.time();
-            let result = if self.realtime {
-                begin.call1(
-                    py,
-                    (size, dpi, elapsed, events, owner_slot, self.clock.dt()),
-                )?
-            } else {
-                begin.call1(py, (size, dpi, elapsed, events, owner_slot))?
+            let result = {
+                let _callback = frame_probe::span(Site::BeginCallback);
+                if self.realtime {
+                    begin.call1(
+                        py,
+                        (size, dpi, elapsed, events, owner_slot, self.clock.dt()),
+                    )
+                } else {
+                    begin.call1(py, (size, dpi, elapsed, events, owner_slot))
+                }
             };
-            result
-                .extract::<Option<Vec<Registration>>>(py)
-                .and_then(|rows| {
-                    rows.map(|rows| rows.into_iter().map(|row| prepare(py, row)).collect())
-                        .transpose()
+            let updates = {
+                let _registration = frame_probe::span(Site::BeginRegistration);
+                result.and_then(|rows| {
+                    rows.extract::<Option<Vec<Registration>>>(py)
+                        .and_then(|rows| {
+                            rows.map(|rows| rows.into_iter().map(|row| prepare(py, row)).collect())
+                                .transpose()
+                        })
                 })
+            };
+            detach = Some(frame_probe::span(Site::BeginDetach));
+            updates
         });
+        drop(detach);
         drop(entry);
         if owner_slot {
             self.world = self.owner.owner.lock().unwrap().take();

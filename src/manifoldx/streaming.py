@@ -214,6 +214,8 @@ def _pack_mesh(data, side, *, native):
         geo["baked_uv"] = geo["positions"][:, [0, 2]] / np.float32(side)  # the node's square, seen from above
         levels = layer_mips(data.albedo)
     if native:
+        pos = geo["positions"]
+        geo["stream_bounds"] = [pos.min(axis=0).tolist(), pos.max(axis=0).tolist()]
         vbytes, info = _pack_native_vertices(geo), None
     else:
         vbytes, info = pack_vertices(geo)
@@ -524,25 +526,30 @@ class _Uploads:
         while up["part"] < len(cell.parts) and spent < room:
             part = up["part"]
             mesh, _ = cell.parts[part]
+            lengths = [len(mesh.vbytes), len(mesh.ibytes)]
             if part == len(up["ids"]):
                 identity = next(self.engine._mesh_ids)
-                pos = mesh.geo["positions"]
-                bounds = [pos.min(axis=0).tolist(), pos.max(axis=0).tolist()]
-                self._native.stream_begin(identity, bounds, len(mesh.vbytes), len(mesh.ibytes))
+                bounds = mesh.geo["stream_bounds"]
+                if not self._native.try_stage_mesh_begin(identity, bounds, *lengths):
+                    break
                 up["ids"].append(identity)
-            lengths = [len(mesh.vbytes), len(mesh.ibytes)]
+            identity = up["ids"][part]
             for k, data in enumerate((mesh.vbytes, mesh.ibytes)):
-                at = up["at"][k]
-                size = min(len(data) - at, room - spent)
-                if size:
-                    self._native.stream_write(up["ids"][part], k == 0, data[at:at + size])
+                while up["at"][k] < lengths[k] and spent < room:
+                    at = up["at"][k]
+                    size = min(lengths[k] - at, room - spent, 256 * 1024)
+                    if not self._native.try_stage_mesh_write(identity, k == 0, data[at:at + size]):
+                        break
                     up["at"][k] += size
                     spent += size
-            if up["at"] == lengths:
-                up["part"] += 1
-                up["at"] = [0, 0]
-                mesh.vbytes = mesh.ibytes = None
-        if up["part"] == len(cell.parts):
+                if up["at"][k] < lengths[k]:
+                    break
+            if up["at"] != lengths or not self._native.try_stage_mesh_finish(identity):
+                break
+            up["part"] += 1
+            up["at"] = [0, 0]
+            mesh.vbytes = mesh.ibytes = None
+        if up["part"] == len(cell.parts) and self._native.take_staged_meshes(up["ids"]):
             up["done"] = True
             self._landed += 1
             self._note("landed", key)
