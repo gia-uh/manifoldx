@@ -134,3 +134,119 @@ def test_native_quad_holds_coarse_coverage_until_all_children_are_visible(monkey
     finally:
         quad.close()
         engine.close()
+
+
+def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
+    import numpy as np
+
+    from manifoldx import Transform
+    from manifoldx.resources import StandardMaterial, cube
+
+    native = pytest.importorskip("manifoldx._core_native")
+    if not hasattr(native, "_NativeGraphics"):
+        pytest.skip("native renderer is unavailable")
+    monkeypatch.setenv("MANIFOLDX_CORE", "rust")
+    engine = Engine("Stream instances", width=64, height=64)
+    graphics = engine._graphics
+    key = (1, 0, 0, 0)
+
+    def capture():
+        return graphics.capture(engine.world._native, 64, 64, None, None)
+
+    def submit(version, n):
+        transforms = Transform(pos=(0, 0, 0)).get_data(n).ravel().tolist()
+        return graphics.stream_instances(key, version, mesh, material, (50000.25, 0, 0),
+                                         transforms, 1, [0.2, 0.6, 0.1] * n)
+
+    try:
+        engine.set_origin(50000, 0)
+        # Capture uses the declared native scene camera.
+        engine.camera.set_pose((0, 2, 6), (0, 0, 0))
+        mesh = engine._mesh(cube(1, 1, 1))
+        material = engine._material(StandardMaterial("#ffffff", vertex_colors=True, tinted=True))
+        assert submit(1, 2)
+        assert graphics.stream_result(1) is None
+        engine.render_frame(dt=1 / 60)
+        assert graphics.stream_result(1) is True
+        old = engine.world.query("Transform").read()
+        assert len(old.entities) == 2
+        np.testing.assert_array_equal(old.numpy()[:, 0], [.25, .25])
+        assert engine.last_frame["instances"] == 2
+        assert submit(2, 3)
+        assert graphics.stream_cancel(key, 2)
+        assert graphics.stream_result(2) is None
+        assert submit(3, 1)
+        engine.set_origin(50001, 0)
+        engine.camera.layers = {0}
+        engine.render_frame(dt=1 / 60)
+        assert graphics.stream_result(3) is True
+        current = engine.world.query("Transform").read()
+        assert set(old.entities).isdisjoint(current.entities)
+        np.testing.assert_array_equal(current.numpy()[:, 0], [-.75])
+        assert engine.last_frame["instances"] == 0
+        engine.camera.layers = {1}
+        engine.render_frame(dt=1 / 60)
+        assert engine.last_frame["instances"] == 1
+
+        # A stale removal cannot retire the new version.
+        graphics.stream_hide(key, 1)
+        assert capture()["streamed_cells"] == 1
+        assert graphics.stream_remove(key, 3)
+        assert graphics.stream_result(3) is None
+        assert capture()["streamed_cells"] == 0
+        assert graphics.stream_result(3) is True
+        assert not engine.world.query("Transform").read().entities
+    finally:
+        engine.close()
+
+
+def test_native_removals_share_visibility_slots_and_frame_budget(scene):
+    graphics, world = scene
+    for version in range(1, 257):
+        assert submit(graphics, version)
+    assert not graphics.stream_remove((2, 0, 1, 0), 1)
+    graphics.stream_discard_results(list(range(1, 257)))
+    for _ in range(256):
+        count = graphics.capture(world, 64, 64, None, None)["streamed_cells"]
+        if count == 256:
+            break
+    assert count == 256
+    for version in range(1, 257):
+        assert graphics.stream_remove((1 + version % 2, 0, version, 0), version)
+    assert not submit(graphics, 257)
+    current = graphics.capture(world, 64, 64, None, None)["streamed_cells"]
+    assert 0 < 256 - current <= 16
+    assert graphics.stream_result(1) is True
+    assert submit(graphics, 257)
+    stats = graphics.stream_visibility_stats()
+    assert stats[0] == stats[2] == 256
+
+
+def test_native_replacing_and_hiding_rows_charges_the_shared_row_budget(monkeypatch):
+    native = pytest.importorskip("manifoldx._core_native")
+    if not hasattr(native, "_NativeGraphics"):
+        pytest.skip("native renderer is unavailable")
+    monkeypatch.setenv("MANIFOLDX_CORE", "rust")
+    engine = Engine("Stream row budget", width=64, height=64, max_entities=8192)
+    graphics, world = engine._graphics, engine.world._native
+    key = (1, 0, 0, 0)
+
+    def capture():
+        return graphics.capture(world, 64, 64, None, None)["streamed_cells"]
+
+    try:
+        assert submit(graphics, 1, key=key, count=2048)
+        assert capture() == 1
+        assert graphics.stream_result(1)
+        assert submit(graphics, 2, key=key, count=2048)
+        assert graphics.stream_remove(key, 2)
+        assert submit(graphics, 3, count=2049)
+        assert capture() == 1
+        assert graphics.stream_result(2)  # 2048 new rows and 2048 old rows
+        assert capture() == 0  # 2048 retired rows leave too little room for version 3
+        assert graphics.stream_result(2)
+        assert graphics.stream_result(3) is None
+        assert capture() == 1
+        assert graphics.stream_result(3)
+    finally:
+        engine.close()

@@ -17,6 +17,7 @@ pub(crate) struct CellCommit {
     pub meshes: Vec<CellDraw>,
     pub origin: [f64; 3],
     pub rows: Vec<CellBatch>,
+    pub instance_mesh: Option<(u32, u32)>,
     pub tiles: Vec<Tile>,
 }
 
@@ -87,6 +88,13 @@ impl StreamCells {
         self.cells.len()
     }
 
+    pub fn entity_count(&self, key: CellKey, version: Option<u64>) -> u64 {
+        self.cells
+            .get(&key)
+            .filter(|cell| version.is_none_or(|version| cell.version == version))
+            .map_or(0, |cell| cell.entities.len() as u64)
+    }
+
     pub fn commit(
         &mut self,
         world: &mut World,
@@ -100,6 +108,7 @@ impl StreamCells {
             meshes,
             origin: pos,
             rows,
+            instance_mesh,
             tiles,
         } = commit;
         let old = self.cells.get(&key);
@@ -133,8 +142,13 @@ impl StreamCells {
             }
             batches.push((1, data));
         }
+        if let Some((mesh, material)) = instance_mesh {
+            if !renderer.has_stream_mesh(mesh, material) {
+                return Err(resource("unavailable instance mesh or material"));
+            }
+        }
         for (count, columns) in rows {
-            let mut data = Vec::with_capacity(columns.len());
+            let mut data = Vec::with_capacity(columns.len() + 2);
             for (name, floats, integers) in columns {
                 if matches!(name.as_str(), "Mesh" | "Material") {
                     return Err(resource("scene geometry belongs to the streamed mesh list"));
@@ -146,7 +160,35 @@ impl StreamCells {
                     (None, Some(values)) => ColumnData::U32(values),
                     _ => return Err(resource("invalid streamed ECS column data")),
                 };
+                let column = match column {
+                    ColumnData::F32(mut values)
+                        if instance_mesh.is_some() && name == "Transform" =>
+                    {
+                        for row in values.chunks_exact_mut(10) {
+                            for (value, offset) in row.iter_mut().zip(p) {
+                                *value += offset;
+                            }
+                        }
+                        if !values.iter().all(|value| value.is_finite()) {
+                            return Err(resource("invalid streamed instance position"));
+                        }
+                        ColumnData::F32(values)
+                    }
+                    column => column,
+                };
                 data.push(payload(world, &name, column)?);
+            }
+            if let Some((mesh, material)) = instance_mesh {
+                data.push(payload(
+                    world,
+                    "Mesh",
+                    ColumnData::U32(vec![mesh; count as usize]),
+                )?);
+                data.push(payload(
+                    world,
+                    "Material",
+                    ColumnData::U32(vec![material; count as usize]),
+                )?);
             }
             batches.push((count, data));
         }
