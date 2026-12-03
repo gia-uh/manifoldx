@@ -2,6 +2,7 @@
 use super::*;
 use manifoldx_core::clock::{conflicts, Cadence, FrameClock};
 use manifoldx_core::ecs::{Compare, ComponentReadout, ComponentSchema, Scalar, Selection};
+use manifoldx_core::frame_probe::{self, Site};
 use manifoldx_core::kernel::Program;
 use manifoldx_core::runtime::{apply, Admission, Command, Control, Staged, MAX_COMMAND_BYTES};
 use manifoldx_render::{
@@ -372,6 +373,7 @@ fn nanos(duration: Duration) -> u64 {
 
 fn call(callback: &Py<PyAny>, snapshot: Snapshot, access: &Access, state: &CallState) -> Completed {
     let start = Instant::now();
+    let _entry = frame_probe::span(Site::Scheduler);
     let batch = Python::attach(|py| {
         let snapshot = Bound::new(
             py,
@@ -466,7 +468,7 @@ struct CallState {
 struct Worker {
     sender: Option<SyncSender<Job>>,
     receiver: Receiver<Completed>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Option<u64>>>,
     pending: Option<Revision>,
 }
 
@@ -474,6 +476,7 @@ impl Worker {
     fn new(callback: Py<PyAny>, access: Access, state: CallState) -> std::io::Result<Self> {
         let (sender, jobs) = mpsc::sync_channel::<Job>(1);
         let (results, receiver) = mpsc::sync_channel(1);
+        let probe = frame_probe::active();
         let thread = thread::Builder::new().spawn(move || {
             while let Ok(job) = jobs.recv() {
                 let result = call(&callback, job.snapshot, &access, &state);
@@ -482,7 +485,9 @@ impl Worker {
                 }
             }
             // Drop Python references while attached on this worker, never on the frame lane.
+            let start = probe.then(Instant::now);
             Python::attach(|py| callback.drop_ref(py));
+            start.map(|start| nanos(start.elapsed()))
         })?;
         Ok(Self {
             sender: Some(sender),
@@ -518,7 +523,9 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.sender.take();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if let Ok(Some(ns)) = frame_probe::join(thread) {
+                frame_probe::record(Site::WorkerCallbackRelease, ns);
+            }
         }
     }
 }
@@ -690,6 +697,7 @@ impl Bridge {
             .map(|(_, readout)| readout_bytes(readout))
             .sum();
         let start = Instant::now();
+        let _entry = frame_probe::span(Site::Bridge);
         Python::attach(|py| {
             let result = (|| -> PyResult<_> {
                 let snapshot = Bound::new(
@@ -859,6 +867,7 @@ impl Loop {
                 // The application owns the World for this callback. Return it
                 // before any other system, even when Python raises.
                 *self.owner.lock().unwrap() = world.take();
+                let entry = frame_probe::span(Site::Scheduler);
                 let result = Python::attach(|py| {
                     let clock = (clock.tick(), clock.time(), clock.dt());
                     callback
@@ -872,6 +881,7 @@ impl Loop {
                             format!("{traceback}{error}")
                         })
                 });
+                drop(entry);
                 *world = self.owner.lock().unwrap().take();
                 result.map_err(|error| format!("{}: {error}", system.name))?;
                 system.ran = true;
@@ -979,7 +989,9 @@ impl Loop {
         for system in &mut self.systems {
             if let Work::Async(_, worker) = &mut system.work {
                 if let Some(thread) = worker.thread.take() {
-                    let _ = thread.join();
+                    if let Ok(Some(ns)) = frame_probe::join(thread) {
+                        frame_probe::record(Site::WorkerCallbackRelease, ns);
+                    }
                 }
                 drop(worker.receiver.try_recv());
             }
@@ -1174,11 +1186,12 @@ impl FrameLoop {
     ) -> PyResult<(Bound<'py, PyBytes>, Vec<Bound<'py, PyBytes>>)> {
         let (ids, readouts) = {
             let guard = self.owner.lock().unwrap();
-            let world = guard.as_ref().ok_or_else(|| {
-                PyRuntimeError::new_err("scene query requires the World owner")
-            })?;
+            let world = guard
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("scene query requires the World owner"))?;
             let ids = world.select_members(&columns).map_err(map_world_error)?;
-            let readouts = columns.into_iter()
+            let readouts = columns
+                .into_iter()
                 .map(|column| world.read_component(column, Some(&ids)))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_world_error)?;
@@ -1186,10 +1199,13 @@ impl FrameLoop {
         };
         let handles = handles_bytes(&ids);
         let mut bytes = handles.len();
-        let rows = readouts.iter().map(|readout| {
-            bytes += readout.data.byte_len();
-            PyBytes::new(py, &column_bytes(&readout.data))
-        }).collect();
+        let rows = readouts
+            .iter()
+            .map(|readout| {
+                bytes += readout.data.byte_len();
+                PyBytes::new(py, &column_bytes(&readout.data))
+            })
+            .collect();
         let mut counts = self.rows.lock().unwrap();
         counts.rows += (ids.len() * readouts.len()) as u64;
         counts.bytes += bytes as u64;
@@ -1318,11 +1334,23 @@ impl FrameLoop {
                 .map(|(width, height)| PhysicalSize::new(width, height)),
             presented: Some(graphics.presented()),
         };
+        let probe_limit = if std::env::var_os("MANIFOLDX_FRAME_PROBE").is_some() {
+            Some(
+                frame_limit
+                    .ok_or_else(|| PyValueError::new_err("frame probe requires a frame limit"))?,
+            )
+        } else {
+            None
+        };
+        let session = probe_limit.map(|limit| frame_probe::Session::start(limit as usize));
         let (presented, gpu_ns, gpu_state, diagnostic) = py.detach(|| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 desktop::run_desktop(options, &mut frames)
             }));
-            frames.finish();
+            {
+                let _teardown = frame_probe::span(Site::Teardown);
+                frames.finish();
+            }
             let (presented, gpu_ns, gpu_state) = result
                 .map_err(|_| PyRuntimeError::new_err("native desktop frame loop panicked"))?
                 .map_err(graphics::render_error)?;
@@ -1345,7 +1373,7 @@ impl FrameLoop {
         result.set_item("bridge_calls", frames.report.bridge_calls)?;
         result.set_item("system_commands", frames.report.system_commands)?;
         result.set_item("snapshot_bytes", frames.report.snapshot_bytes)?;
-        if let Some((info, adapter)) = frames.display {
+        if let Some((info, adapter)) = &frames.display {
             let monitors: Vec<_> = info
                 .monitors
                 .iter()
@@ -1399,6 +1427,14 @@ impl FrameLoop {
             })
             .collect::<PyResult<_>>()?;
         result.set_item("samples", samples)?;
+        result.set_item(
+            "display_timing",
+            (
+                "unavailable",
+                "wgpu surface API exposes no display timestamp",
+            ),
+        )?;
+
         if let Some(resident) = &frames.resident {
             let stats = &resident.stats;
             let gpu = PyDict::new(py);
@@ -1424,6 +1460,26 @@ impl FrameLoop {
                 gpu.set_item("diagnostic_bytes", 0)?;
             }
             result.set_item("resident", gpu)?;
+        }
+        {
+            let _release = frame_probe::span(Site::CallbackRelease);
+            drop(frames);
+        }
+        if let Some(session) = session {
+            let probe = session.finish();
+            let summary = PyDict::new(py);
+            let sites: Vec<_> = Site::ALL.iter().map(|site| format!("{site:?}")).collect();
+            let counts = |rows: frame_probe::Counts| rows.map(|row| (row.calls, row.wall_ns));
+            summary.set_item("sites", sites)?;
+            summary.set_item("startup", counts(probe.startup))?;
+            summary.set_item("tail", counts(probe.tail))?;
+            let rows: Vec<_> = probe
+                .frames
+                .into_iter()
+                .map(|(sequence, row)| (sequence, counts(row)))
+                .collect();
+            summary.set_item("frames", rows)?;
+            result.set_item("frame_probe", summary)?;
         }
         Ok(result)
     }
@@ -1668,6 +1724,7 @@ impl WindowFrames<'_> {
             *self.owner.owner.lock().unwrap() = self.world.take();
         }
         let events = std::mem::take(&mut self.events);
+        let entry = frame_probe::span(Site::Begin);
         let updates = Python::attach(|py| {
             let elapsed = self.clock.time();
             let result = if self.realtime {
@@ -1685,6 +1742,7 @@ impl WindowFrames<'_> {
                         .transpose()
                 })
         });
+        drop(entry);
         if owner_slot {
             self.world = self.owner.owner.lock().unwrap().take();
         }
@@ -1743,7 +1801,10 @@ impl WindowFrames<'_> {
                 runner.profile,
             )
             .map_err(|error| RenderError::Window(error.to_string()))?;
-            runner.systems.truncate(original);
+            {
+                let _release = frame_probe::span(Site::CallbackRelease);
+                runner.systems.truncate(original);
+            }
             runner.systems.extend(extra.systems);
         }
         Ok(())
@@ -1760,6 +1821,7 @@ impl WindowFrames<'_> {
     }
 
     fn update(&mut self, size: [u32; 2], dpi: f64) -> Result<bool, RenderError> {
+        let _update = frame_probe::span(Site::Update);
         let started = Instant::now();
         if self.realtime {
             if let Some(previous) = self.last_update.replace(started) {
@@ -1804,6 +1866,7 @@ impl WindowFrames<'_> {
             }
         }
         if let Some((_, after)) = &self.application {
+            let _entry = frame_probe::span(Site::Prepare);
             Python::attach(|py| after.call0(py))
                 .map_err(|error| RenderError::Window(error.to_string()))?;
         }
@@ -1857,8 +1920,11 @@ impl DesktopApplication for WindowFrames<'_> {
         _: &wgpu::Adapter,
     ) -> Result<bool, RenderError> {
         self.display = Some((info.clone(), renderer.adapter().to_json()));
+        let entry = frame_probe::span(Site::Startup);
         let active = Python::attach(|py| self.startup.call0(py)?.extract::<bool>(py))
             .map_err(|error| RenderError::Window(error.to_string()))?;
+        drop(entry);
+        frame_probe::started();
         if !active {
             return Ok(false);
         }
@@ -1922,10 +1988,11 @@ impl DesktopApplication for WindowFrames<'_> {
             return Ok(None);
         }
         let world = self.world.as_mut().expect("desktop start owns the World");
+        let _render = frame_probe::span(Site::Render);
         let render_start = Instant::now();
         let dispatch = graphics::compute_overrides(&self.scene)?;
         let camera = {
-            let mut scene = self.scene.lock().unwrap();
+            let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
             scene.run_compute(renderer, world, self.clock.dt() as f32, &dispatch)?;
             scene.apply(renderer, world)?
         };
@@ -2049,6 +2116,7 @@ impl DesktopApplication for WindowFrames<'_> {
             self.events.push((name, key, data, button, modifiers));
         } else if matches!(name, "focus_lost" | "key_down" | "key_up") {
             let key = (name != "focus_lost").then_some(key);
+            let _entry = frame_probe::span(Site::Input);
             Python::attach(|py| self.keyboard.call1(py, (key, name == "key_down")))
                 .map_err(|error| RenderError::Window(error.to_string()))?;
         }
@@ -2066,6 +2134,7 @@ impl DesktopApplication for WindowFrames<'_> {
             }
         }
         if self.frame_limit.is_some() {
+            frame_probe::presented(frame.sequence);
             self.frames.push(frame);
         }
         Ok(())
