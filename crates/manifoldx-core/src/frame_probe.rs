@@ -27,10 +27,14 @@ pub enum Site {
     WorkerCallbackRelease,
     PublishRejected,
     Hide,
+    BeginAttach,
+    BeginCallback,
+    BeginRegistration,
+    BeginDetach,
 }
 
 impl Site {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 23] = [
         Self::Startup,
         Self::Input,
         Self::Update,
@@ -50,6 +54,10 @@ impl Site {
         Self::WorkerCallbackRelease,
         Self::PublishRejected,
         Self::Hide,
+        Self::BeginAttach,
+        Self::BeginCallback,
+        Self::BeginRegistration,
+        Self::BeginDetach,
     ];
 }
 
