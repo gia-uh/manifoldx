@@ -1455,18 +1455,15 @@ impl NativeRenderer {
         Ok(())
     }
 
-    pub fn retire_scene(&mut self, meshes: &[u32], materials: &[u32]) {
-        for &mesh in meshes {
-            self.retire_stream_mesh(mesh);
+    pub fn retire_material(&mut self, id: u32) {
+        self.surface_materials.remove(&id);
+        self.materials.remove(&id);
+        self.manual.remove(&id);
+        self.fragments.remove(&id);
+        self.invalid_materials.remove(&id);
+        for frame in self.manual_frames.values_mut() {
+            frame.groups.remove(&id);
         }
-        for material in materials {
-            self.surface_materials.remove(material);
-            self.materials.remove(material);
-            self.manual.remove(material);
-            self.fragments.remove(material);
-            self.invalid_materials.remove(material);
-        }
-        self.manual_frames.clear();
     }
 
     pub fn stream_counts(&self) -> [usize; 2] {

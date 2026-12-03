@@ -153,7 +153,7 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
     def capture():
         return graphics.capture(engine.world._native, 64, 64, None, None)
 
-    def submit(version, n):
+    def submit_instances(version, n):
         transforms = Transform(pos=(0, 0, 0)).get_data(n).ravel().tolist()
         return graphics.stream_instances(key, version, mesh, material, (50000.25, 0, 0),
                                          transforms, 1, [0.2, 0.6, 0.1] * n)
@@ -164,7 +164,7 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
         engine.camera.set_pose((0, 2, 6), (0, 0, 0))
         mesh = engine._mesh(cube(1, 1, 1))
         material = engine._material(StandardMaterial("#ffffff", vertex_colors=True, tinted=True))
-        assert submit(1, 2)
+        assert submit_instances(1, 2)
         assert graphics.stream_result(1) is None
         engine.render_frame(dt=1 / 60)
         assert graphics.stream_result(1) is True
@@ -172,10 +172,10 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
         assert len(old.entities) == 2
         np.testing.assert_array_equal(old.numpy()[:, 0], [.25, .25])
         assert engine.last_frame["instances"] == 2
-        assert submit(2, 3)
+        assert submit_instances(2, 3)
         assert graphics.stream_cancel(key, 2)
         assert graphics.stream_result(2) is None
-        assert submit(3, 1)
+        assert submit_instances(3, 1)
         engine.set_origin(50001, 0)
         engine.camera.layers = {0}
         engine.render_frame(dt=1 / 60)
@@ -191,11 +191,20 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
         # A stale removal cannot retire the new version.
         graphics.stream_hide(key, 1)
         assert capture()["streamed_cells"] == 1
+        for version in range(10, 27):
+            assert submit(graphics, version)
         assert graphics.stream_remove(key, 3)
+        graphics.retire_scene([mesh], [material])
+        engine.render_frame(dt=1 / 60)
         assert graphics.stream_result(3) is None
-        assert capture()["streamed_cells"] == 0
-        assert graphics.stream_result(3) is True
-        assert not engine.world.query("Transform").read().entities
+        assert engine.last_frame["instances"] == 1
+        for _ in range(18):
+            engine.render_frame(dt=1 / 60)
+            if graphics.stream_result(3):
+                break
+        else:
+            pytest.fail("the hide receipt never arrived")
+        assert engine.last_frame["instances"] == 0
     finally:
         engine.close()
 
@@ -250,3 +259,75 @@ def test_native_replacing_and_hiding_rows_charges_the_shared_row_budget(monkeypa
         assert graphics.stream_result(3)
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("queued", [0, 17, 130])
+def test_native_gui_image_presents_during_visibility_backlog(monkeypatch, queued):
+    import numpy as np
+
+    from manifoldx.gui import Image, Panel
+
+    native = pytest.importorskip("manifoldx._core_native")
+    if not hasattr(native, "_NativeGraphics"):
+        pytest.skip("native renderer is unavailable")
+    monkeypatch.setenv("MANIFOLDX_CORE", "rust")
+    # Use the normal Engine GUI sync and native capture path.
+    engine = Engine("GUI visibility backlog", width=64, height=64, max_entities=512)
+    try:
+        graphics = engine._graphics
+        blank = np.asarray(engine.render_frame(supersample=1)).copy()
+        for version in range(1, queued + 1):
+            assert submit(graphics, version)
+        icon = ('<svg width="16" height="16" xmlns="http://www.w3.org/2000/svg">'
+                '<rect width="16" height="16" fill="red"/></svg>')
+        engine.gui.append(Panel([Image(icon)]))
+        frame = np.asarray(engine.render_frame(supersample=1))
+        assert np.any((frame[..., 0] > 200) & (frame[..., 1] < 30))
+        assert np.any(frame != blank)
+        if queued:
+            assert graphics.stream_result(1) is True
+            assert graphics.stream_result(17) is None
+    finally:
+        engine.close()
+
+
+def test_native_bulk_retirement_shares_budget_and_cancels_staging(scene):
+    graphics, world = scene
+    bounds = [[0., 0., 0.], [1., 1., 1.]]
+
+    def count():
+        return graphics.capture(world, 64, 64, None, None)["stream_resources"][0]
+
+    ids = list(range(1000, 1128))
+    for mesh in ids:
+        assert graphics.try_stage_mesh_begin(mesh, bounds, 68, 12)
+    for _ in range(128):
+        if count() == len(ids):
+            break
+    else:
+        pytest.fail("staged allocations did not drain")
+
+    # Mix the staged single-mesh path, the legacy FIFO path and bulk retirement.
+    graphics.stream_begin(2000, bounds, 68, 12)
+    assert count() == 129
+    graphics.stream_retire(ids[0])
+    graphics.stream_retire(2000)
+    assert graphics.try_stage_mesh_begin(3000, bounds, 68, 12)
+    assert graphics.try_stage_mesh_finish(3000)
+    graphics.retire_scene([*ids[1:], 3000], [])
+    assert submit(graphics, 1)
+    previous = 129
+    for _ in range(130):
+        current = count()
+        assert 0 < previous - current <= 32
+        assert not graphics.take_staged_meshes([3000])
+        if current == 0:
+            break
+        assert graphics.stream_result(1) is None
+        previous = current
+    assert current == 0
+    receipt = graphics.stream_result(1)
+    if receipt is None:
+        assert count() == 0
+        receipt = graphics.stream_result(1)
+    assert receipt is True
