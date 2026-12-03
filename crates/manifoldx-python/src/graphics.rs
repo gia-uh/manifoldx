@@ -90,8 +90,7 @@ type PostInput = (
 enum Upload {
     StreamBegin(u32, [[f32; 3]; 2], u64, u64),
     StreamWrite(u32, bool, Vec<u8>),
-    StreamCommit(CellCommit, bool),
-    StreamDiscardResults(Vec<u64>),
+    StreamCommit(CellCommit, bool, usize),
     StreamHide(CellKey, u64),
     StreamFade(CellKey, usize, f32),
     StreamRetire(u32),
@@ -135,6 +134,15 @@ const STAGE_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const STAGE_FRAME_COMMANDS: usize = 24;
 const STAGE_CHUNK_BYTES: usize = 256 * 1024;
 const STAGE_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+
+// Charge whole commits at the scene barrier. The first commit may exceed a
+// frame target so a large atomic cell can always make progress.
+const VISIBILITY_FRAME_COMMANDS: usize = 16;
+const VISIBILITY_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const VISIBILITY_FRAME_ROWS: u64 = 4096;
+const VISIBILITY_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+const VISIBILITY_QUEUE_SLOTS: usize = 256;
+const VISIBILITY_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 
 enum MeshStage {
     Begin(u32, [[f32; 3]; 2], u64, u64),
@@ -270,6 +278,8 @@ pub(crate) struct Scene {
     view_reads: HashMap<u64, ViewRead>,
     next_read: u64,
     stream_cells: StreamCells,
+    visibility_pending: usize,
+    visibility_bytes: usize,
     stream_results: HashMap<u64, Result<(), String>>,
     fixture_fault: Option<FixtureRenderFault>,
     compute: Option<FrameCompute>,
@@ -307,6 +317,8 @@ impl Scene {
             view_reads: HashMap::new(),
             next_read: 0,
             stream_cells: StreamCells::default(),
+            visibility_pending: 0,
+            visibility_bytes: 0,
             stream_results: HashMap::new(),
             fixture_fault: None,
             compute: None,
@@ -333,7 +345,26 @@ impl Scene {
         renderer.set_animation(self.time, self.origin, &self.benders);
         renderer.set_lines(self.lines.clone());
         self.mesh_staging.apply(renderer)?;
-        while let Some(upload) = self.uploads.pop_front() {
+        let (mut commands, mut bytes, mut rows) = (0, 0, 0);
+        let mut started = None;
+        while let Some(front) = self.uploads.front() {
+            if let Upload::StreamCommit(commit, _, size) = front {
+                let start = started.get_or_insert_with(std::time::Instant::now);
+                if commands > 0
+                    && (commands >= VISIBILITY_FRAME_COMMANDS
+                        || bytes + size > VISIBILITY_FRAME_BYTES
+                        || rows + commit.entity_count() > VISIBILITY_FRAME_ROWS
+                        || start.elapsed() >= VISIBILITY_FRAME_TIME)
+                {
+                    break;
+                }
+                commands += 1;
+                bytes += size;
+                rows += commit.entity_count();
+            }
+            // Keep the remaining FIFO intact: later hides, texture writes and
+            // retirements can depend on publication of this exact version.
+            let upload = self.uploads.pop_front().unwrap();
             match upload {
                 Upload::StreamBegin(id, bounds, vertices, indices) => {
                     renderer.begin_stream_mesh(id, bounds, vertices, indices)?
@@ -341,7 +372,9 @@ impl Scene {
                 Upload::StreamWrite(id, vertex, bytes) => {
                     renderer.write_stream_mesh(id, vertex, &bytes)?
                 }
-                Upload::StreamCommit(commit, receipt) => {
+                Upload::StreamCommit(commit, receipt, size) => {
+                    self.visibility_pending -= 1;
+                    self.visibility_bytes -= size;
                     let _publication = frame_probe::span(Site::Publish);
                     let version = commit.version;
                     let result = self
@@ -355,11 +388,6 @@ impl Scene {
                             .insert(version, result.map_err(|error| error.to_string()));
                     } else {
                         result?;
-                    }
-                }
-                Upload::StreamDiscardResults(versions) => {
-                    for version in versions {
-                        self.stream_results.remove(&version);
                     }
                 }
                 Upload::StreamHide(key, version) => {
@@ -1230,7 +1258,7 @@ impl NativeGraphics {
         rows: Vec<CellBatch>,
         tiles: Vec<TileInput>,
         receipt: bool,
-    ) {
+    ) -> PyResult<bool> {
         let commit = CellCommit {
             key,
             version,
@@ -1239,10 +1267,24 @@ impl NativeGraphics {
             rows,
             tiles: tile_inputs(tiles),
         };
-        frame_probe::lock(&self.scene, Site::SceneLock)
-            .unwrap()
+        let size = commit.heap_bytes();
+        if size > VISIBILITY_QUEUE_BYTES {
+            return Err(PyValueError::new_err(
+                "streamed cell exceeds the visibility queue byte limit",
+            ));
+        }
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        if scene.visibility_pending + scene.stream_results.len() >= VISIBILITY_QUEUE_SLOTS
+            || scene.visibility_bytes + size > VISIBILITY_QUEUE_BYTES
+        {
+            return Ok(false);
+        }
+        scene.visibility_pending += 1;
+        scene.visibility_bytes += size;
+        scene
             .uploads
-            .push_back(Upload::StreamCommit(commit, receipt));
+            .push_back(Upload::StreamCommit(commit, receipt, size));
+        Ok(true)
     }
 
     fn stream_result(&self, version: u64) -> PyResult<Option<bool>> {
@@ -1255,17 +1297,35 @@ impl NativeGraphics {
     }
 
     fn stream_discard_results(&self, versions: Vec<u64>) {
-        frame_probe::lock(&self.scene, Site::SceneLock)
-            .unwrap()
-            .uploads
-            .push_back(Upload::StreamDiscardResults(versions));
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        let versions: BTreeSet<_> = versions.into_iter().collect();
+        for version in &versions {
+            scene.stream_results.remove(version);
+        }
+        for upload in &mut scene.uploads {
+            if let Upload::StreamCommit(commit, receipt, _) = upload {
+                if versions.contains(&commit.version) {
+                    *receipt = false;
+                }
+            }
+        }
     }
 
     fn stream_hide(&self, key: CellKey, version: u64) {
-        frame_probe::lock(&self.scene, Site::SceneLock)
-            .unwrap()
-            .uploads
-            .push_back(Upload::StreamHide(key, version));
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        if let Some(index) = scene.uploads.iter().position(|upload| {
+            matches!(upload, Upload::StreamCommit(commit, _, _)
+                if commit.key == key && commit.version == version)
+        }) {
+            // A version that never became visible needs no World edit.
+            let Some(Upload::StreamCommit(_, _, size)) = scene.uploads.remove(index) else {
+                unreachable!()
+            };
+            scene.visibility_pending -= 1;
+            scene.visibility_bytes -= size;
+        } else {
+            scene.uploads.push_back(Upload::StreamHide(key, version));
+        }
     }
 
     fn stream_fade(&self, key: CellKey, part: usize, value: f32) {

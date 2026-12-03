@@ -446,7 +446,7 @@ class _Uploads:
         if previous is not None:
             cell, gpu, old_draw = previous
             new_draw = self._drawn.get(key)
-            if new_draw is not old_draw:
+            if new_draw is not None and new_draw is not old_draw:
                 self._free_layers.extend(new_draw.layers)
             self._ready[key], self._gpu[key], self._drawn[key] = cell, gpu, old_draw
         elif key in self._drawn:
@@ -626,7 +626,15 @@ class _Uploads:
                                 float(layer) if self._baked is not None else None))
             draw = _NativeDraw(identity, version, tuple(layers), len(updates))
             rows, tiles = ((), ()) if cell is None else (cell.rows, cell.tiles)
-            self._native.stream_commit(identity, version, updates, pos, rows, tiles, True)
+            try:
+                accepted = self._native.stream_commit(identity, version, updates, pos, rows, tiles, True)
+            except ValueError as exc:
+                self._free_layers.extend(layers)
+                self._invalidate_result(c, exc)
+                return
+            if not accepted:
+                self._free_layers.extend(layers)
+                return False
             self._results[c] = self._drawn[c] = draw
             self._stats["uploaded"] += 1
             self._note("drawn", c)
@@ -655,7 +663,10 @@ class _Uploads:
             self._destroy(c, handle)
             previous = self._held_versions.get(c)
             if previous is not None:
-                self._retire_held_version(c, release_layers=previous[2] is not handle)
+                old_draw = previous[2]
+                if old_draw is not handle:
+                    self._destroy(c, old_draw)
+                self._retire_held_version(c, release_layers=False)
 
     def _take_layer(self, cell) -> int:
         """A free layer of the baked array holding cell's image, or -1: no image, or every layer taken (the
@@ -796,7 +807,8 @@ class Streamer(_Uploads):
                 and c in self._ready
                 and self._on_gpu(c)
             ):
-                self._draw(c, (c[0] * self.cell, 0.0, c[1] * self.cell))
+                if self._draw(c, (c[0] * self.cell, 0.0, c[1] * self.cell)) is False:
+                    break
                 budget -= 1
 
     def invalidate(self, i: int, j: int) -> None:
@@ -1162,11 +1174,22 @@ class QuadStreamer(_Uploads):
             else:
                 room -= self._upload(n, room)
 
-        for n in [n for n in self._drawn if n not in show]:
+        ordered = sorted(show - set(self._drawn), key=lambda n: self._distance(n, x, z, height))
+
+        if self._native is not None:
+            # A staged mesh is ready to submit, but only a receipt establishes
+            # coverage. Keep the currently visible fallback across frame cuts.
+            visible, _, _ = self._plan(selected, x, z, height, visible_only=True)
+            show_with_fallback = show | visible
+            keep.update(visible)
+        else:
+            show_with_fallback = show
+        for n in [n for n in self._drawn if n not in show_with_fallback]:
             self._undraw(n)
-        for n in sorted(show - set(self._drawn), key=lambda n: self._distance(n, x, z, height)):
+        for n in ordered:
             x0, z0, _ = self._box(n)
-            self._draw(n, (x0, 0.0, z0))
+            if self._draw(n, (x0, 0.0, z0)) is False:
+                break
 
         # The built nodes in use move to the end of _ready; past `cache` others, the least recently used go.
         for n in keep:
@@ -1179,7 +1202,9 @@ class QuadStreamer(_Uploads):
             self._stats["dropped"] += 1
             self._note("dropped", n)
         # Quiet: the refinement settled, nothing builds, and every selected node is drawn.
-        self._shown_for, self._shown_landed, self._waiting = selected, landed, bool(wanted)
+        publishing = self._native is not None and (bool(self._results) or not show <= self._drawn.keys())
+        self._shown_for = None if publishing else selected
+        self._shown_landed, self._waiting = landed, bool(wanted) or publishing
         self._quiet = not (self._queue or self._pass_started or self._pending or self._waiting)
 
     def cancel(self) -> None:
@@ -1226,7 +1251,7 @@ class QuadStreamer(_Uploads):
         self._fading.clear()
         super().close()
 
-    def _plan(self, selected, x, z, height) -> tuple[set, list, list]:
+    def _plan(self, selected, x, z, height, *, visible_only=False) -> tuple[set, list, list]:
         """What to draw for the selected nodes, the nodes to build for it, most error on screen first, and
         the built nodes waiting under a node drawn in their place, to keep till their siblings land.
 
@@ -1238,10 +1263,10 @@ class QuadStreamer(_Uploads):
         whole tree. Once the root is drawn, it covers gaps until their detail lands."""
         native_plan = getattr(self._cut_selector, "plan_coverage", None)
         if native_plan is None:
-            show, wanted, parked = self._plan_coverage_python(selected, x, z)
+            show, wanted, parked = self._plan_coverage_python(selected, x, z, visible_only=visible_only)
         else:
-            show, wanted, parked = self._plan_coverage_native(native_plan, selected, x, z)
-        if wanted:
+            show, wanted, parked = self._plan_coverage_native(native_plan, selected, x, z, visible_only=visible_only)
+        if wanted and not visible_only:
             cam = self.engine.camera
             focal = self.engine.h / (2.0 * math.tan(math.radians(cam.fov) / 2.0))
             d = self._distances(wanted, x, z, height)
@@ -1249,14 +1274,15 @@ class QuadStreamer(_Uploads):
             wanted = [wanted[k] for k in np.lexsort((-err, self._tiers(wanted, x, z, height)))]
         return show, wanted, parked
 
-    def _plan_coverage_native(self, plan, selected, x, z):
+    def _plan_coverage_native(self, plan, selected, x, z, *, visible_only):
         if not selected:
             return set(), [], []
-        drawable = [node for node in self._ready if self._on_gpu(node)]
-        show, wanted, parked = plan(selected, drawable, list(self._drawn), x, z, self.root_fallback)
+        drawn = [node for node in self._drawn if not visible_only or node not in self._results]
+        drawable = drawn if visible_only else [node for node in self._ready if self._on_gpu(node)]
+        show, wanted, parked = plan(selected, drawable, drawn, x, z, self.root_fallback)
         return set(show), wanted, parked
 
-    def _plan_coverage_python(self, selected, x, z):
+    def _plan_coverage_python(self, selected, x, z, *, visible_only=False):
         sel = self._selected
         inner = set()  # the ancestors of the selected nodes
         for n in selected:
@@ -1270,7 +1296,12 @@ class QuadStreamer(_Uploads):
         below: dict | None = None  # node -> the drawn nodes under it, built on need
         wanted, parked = [], []
 
+        def visible(n):
+            return n in self._drawn and n not in self._results
+
         def ready(n):
+            if visible_only:
+                return visible(n)
             return n in self._ready and self._on_gpu(n)
 
         # Pass recursion explicitly so the working sets are released when planning ends.
@@ -1284,6 +1315,8 @@ class QuadStreamer(_Uploads):
                 if below is None:
                     below = {}
                     for d in self._drawn:
+                        if visible_only and not visible(d):
+                            continue
                         for u in self._ancestors(d):
                             below.setdefault(u, []).append(d)
                 kept = below.get(n, [])
@@ -1311,6 +1344,8 @@ class QuadStreamer(_Uploads):
             if use_root and not ready(root):
                 covered = set()
                 for d in self._drawn:
+                    if visible_only and not visible(d):
+                        continue
                     covered.add(d)
                     covered.update(self._ancestors(d))
                 if any(n not in covered for n in selected):
@@ -1359,12 +1394,13 @@ class QuadStreamer(_Uploads):
             self._note("drawn", c)
             self._fading[c] = (handle, 2 * perf_counter() - started - self.crossfade, False)
             return
-        super()._draw(c, pos)
-        if self._drawn[c] is not None:
+        if super()._draw(c, pos) is False:
+            return False
+        if self._drawn.get(c) is not None:
             self._fading[c] = (self._drawn[c], perf_counter(), False)
 
     def _undraw(self, c):
-        if self._closed or not self.crossfade or self._drawn.get(c) is None:
+        if self._closed or not self.crossfade or self._drawn.get(c) is None or c in self._results:
             self._fading.pop(c, None)
             return super()._undraw(c)
         handle = self._drawn.pop(c)
@@ -1387,6 +1423,9 @@ class QuadStreamer(_Uploads):
         """Step every fade; a node faded out is destroyed and stays built, for the cache to keep or free."""
         now = perf_counter()
         for c, (handle, started, out) in list(self._fading.items()):
+            if c in self._results:
+                self._fading[c] = (handle, now, out)
+                continue
             t = min((now - started) / self.crossfade, 1.0)
             if t < 1.0:
                 self._set_fade(handle, -(1.0 - t) if out else t)

@@ -20,6 +20,43 @@ pub(crate) struct CellCommit {
     pub tiles: Vec<Tile>,
 }
 
+impl CellCommit {
+    pub fn entity_count(&self) -> u64 {
+        self.meshes.len() as u64
+            + self
+                .rows
+                .iter()
+                .map(|(count, _)| u64::from(*count))
+                .sum::<u64>()
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        fn storage<T>(values: &Vec<T>) -> usize {
+            values.capacity() * std::mem::size_of::<T>()
+        }
+
+        let mut bytes = storage(&self.meshes) + storage(&self.rows) + storage(&self.tiles);
+        for (_, columns) in &self.rows {
+            bytes += storage(columns);
+            for (name, floats, integers) in columns {
+                bytes += name.capacity();
+                bytes += floats.as_ref().map_or(0, storage);
+                bytes += integers.as_ref().map_or(0, storage);
+            }
+        }
+        for tile in &self.tiles {
+            bytes +=
+                storage(&tile.heightfields) + storage(&tile.triangles) + storage(&tile.obstacles);
+            bytes += tile
+                .heightfields
+                .iter()
+                .map(|grid| storage(&grid.heights))
+                .sum::<usize>();
+        }
+        bytes
+    }
+}
+
 struct Cell {
     version: u64,
     entities: Vec<EntityId>,
