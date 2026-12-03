@@ -1850,7 +1850,12 @@ class _NativeEngine:
             red, green, blue = np.moveaxis(rgb.astype(np.int32), -1, 0)
             return _block_mode(red | (green << 8) | (blue << 16), supersample)
         if supersample == 1:
-            return rgb.copy()
+            # A strided three-channel copy takes NumPy's generic element loop.
+            # Copy the planes separately and keep the same owned, packed RGB.
+            packed = np.empty_like(rgb, order="C")
+            for channel in range(3):
+                packed[..., channel] = rgb[..., channel]
+            return packed
         return np.round(
             rgb.reshape(self.h, supersample, self.w, supersample, 3).mean(axis=(1, 3))
         ).astype(np.uint8)

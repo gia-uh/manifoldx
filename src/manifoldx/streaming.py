@@ -1201,7 +1201,8 @@ class QuadStreamer(_Uploads):
         def ready(n):
             return n in self._ready and self._on_gpu(n)
 
-        def cover(n):
+        # Pass recursion explicitly so the working sets are released when planning ends.
+        def cover(n, visit):
             """The nodes that draw n's square now, and whether they cover all of what is picked in it."""
             nonlocal below
             if n in sel:
@@ -1219,7 +1220,7 @@ class QuadStreamer(_Uploads):
                 return [], True  # nothing in it is picked: beyond the far plane
             parts, short = [], []
             for k in self._children(n):
-                p, whole = cover(k)
+                p, whole = visit(k, visit)
                 parts += p
                 if not whole:
                     short.append(k)
@@ -1244,7 +1245,7 @@ class QuadStreamer(_Uploads):
                     # One build covers the whole island: a cold start or a teleport never leaves a square
                     # empty once that build lands, and it draws under the detail as that detail comes in.
                     wanted.append(root)
-            parts, _ = cover(root)
+            parts, _ = cover(root, cover)
             show.update(parts)
         if wanted:
             wanted = list(dict.fromkeys(wanted))  # a node can be reached twice; build and upload it once

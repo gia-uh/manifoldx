@@ -217,6 +217,11 @@ impl Shared {
 #[derive(Clone)]
 pub struct Control(Arc<Shared>);
 impl Control {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        crate::frame_probe::lock(&self.0.state, crate::frame_probe::Site::ControlLock)
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn new(world: &World, capacity: usize, max_rows: usize) -> Self {
         Self::with_vehicle_support(world, capacity, max_rows, false)
     }
@@ -244,7 +249,7 @@ impl Control {
         }))
     }
     pub fn start(&self) -> Result<(), &'static str> {
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         if s.phase != Phase::Ready {
             return Err("runtime is single-shot or stopped");
         }
@@ -252,7 +257,7 @@ impl Control {
         Ok(())
     }
     pub fn complete(&self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state();
         Self::finish(&mut state);
         self.0.wake.notify_all();
     }
@@ -267,7 +272,7 @@ impl Control {
         mut apply_command: impl FnMut(Command) -> Result<Option<ComponentReadout>, String>,
     ) -> bool {
         let commands = {
-            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state();
             if s.stop {
                 return false;
             }
@@ -317,7 +322,7 @@ impl Control {
 
     /// Reserve shared queue capacity before touching an input buffer.
     pub fn reserve(&self) -> Result<Credit, Admission> {
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         if s.stop || s.phase == Phase::Stopped {
             return Err(Admission::Stopped);
         }
@@ -337,15 +342,10 @@ impl Control {
     }
 
     pub fn record_frame(&self) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats
-            .frames += 1;
+        self.state().stats.frames += 1;
     }
     pub fn wait_until(&self, deadline: Instant) {
-        let s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.state();
         let _ = self.0.wake.wait_timeout_while(
             s,
             deadline.saturating_duration_since(Instant::now()),
@@ -357,7 +357,7 @@ impl Control {
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         s.stats.bytes_in += bytes as u64;
         if s.stop || s.phase == Phase::Stopped {
             return Admission::Stopped;
@@ -376,7 +376,7 @@ impl Control {
         Admission::Admitted(sequence)
     }
     pub fn take(&self) -> Option<Outcome> {
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         let outcome = s.outcomes.pop_front()?;
         if let Ok(Some(read)) = &outcome.result {
             s.stats.bytes_out += (read.ids.len() * 17 + read.data.byte_len()) as u64;
@@ -384,17 +384,17 @@ impl Control {
         Some(outcome)
     }
     pub fn phase(&self) -> Phase {
-        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).phase
+        self.state().phase
     }
     pub fn stats(&self) -> Stats {
-        let s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.state();
         let mut result = s.stats.clone();
         result.backlog = s.queue.len() + s.staged;
         result.outcomes = s.outcomes.len();
         result
     }
     pub fn stop(&self) {
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         s.stop = true;
         if s.phase == Phase::Ready {
             Self::finish(&mut s);
@@ -444,7 +444,7 @@ impl Credit {
         }
         let bytes = self.control.0.command_bytes(&command)?;
         let control = self.control.clone();
-        let mut state = control.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = control.state();
         let sequence = self.accept(&mut state, bytes)?;
         drop(state);
         Ok(Staged {
@@ -458,7 +458,7 @@ impl Credit {
     pub fn submit(mut self, command: Command) -> Result<u64, Admission> {
         let bytes = self.control.0.command_bytes(&command)?;
         let control = self.control.clone();
-        let mut state = control.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = control.state();
         let sequence = self.accept(&mut state, bytes)?;
         state.staged -= 1;
         state.queue.push_back((sequence, command));
@@ -469,12 +469,7 @@ impl Credit {
 impl Drop for Credit {
     fn drop(&mut self) {
         if self.active {
-            self.control
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .staged -= 1;
+            self.control.state().staged -= 1;
         }
     }
 }
@@ -512,12 +507,7 @@ impl Staged {
     }
 
     fn settle(&mut self, frame: u64, result: Result<Option<ComponentReadout>, String>) {
-        let mut s = self
-            .control
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut s = self.control.state();
         s.staged -= 1;
         Control::record_outcome(&mut s, self.sequence, frame, result);
         self.settled = true;
@@ -527,12 +517,7 @@ impl Staged {
 impl Drop for Staged {
     fn drop(&mut self) {
         if !self.settled {
-            let mut s = self
-                .control
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut s = self.control.state();
             s.staged -= 1;
             s.stats.cancelled += 1;
             let frame = s.stats.frames;
@@ -723,12 +708,7 @@ impl Runtime {
         let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.execute(frames, dt, pace)
         }));
-        let mut s = self
-            .control
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut s = self.control.state();
         if execution.is_err() && s.stats.first_error.is_none() {
             s.stats.first_error = Some("native runtime panicked".into());
         }
@@ -824,12 +804,7 @@ impl Runtime {
             let native_ns = vehicle_ns + publish_ns + nanos(linear_start.elapsed());
             let rows = linear_rows + usize::from(is_vehicle);
             let frame_ns = nanos(begin.elapsed());
-            let mut s = self
-                .control
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut s = self.control.state();
             s.stats.frames += 1;
             s.stats.native_steps += 1;
             s.stats.rows_integrated += rows as u64;
