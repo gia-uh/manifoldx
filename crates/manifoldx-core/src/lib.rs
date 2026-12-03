@@ -10,6 +10,7 @@
 //! nothing downstream can mistake it for a working native runtime.
 
 pub mod clock;
+pub mod contact;
 pub mod ecs;
 pub mod frame_probe;
 pub mod kernel;
