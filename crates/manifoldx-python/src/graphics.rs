@@ -9,6 +9,7 @@ use manifoldx_render::desktop::PresentedCapture;
 use manifoldx_render::environment::EnvironmentData;
 use manifoldx_render::fragment::FragmentData;
 use manifoldx_render::frame_compute::{ComputeBinding, ComputeProgram, FrameCompute};
+use manifoldx_render::gui_paint::Source;
 use manifoldx_render::lines::{LineLayer, LineOptions, LineRow};
 use manifoldx_render::manual::ManualData;
 use manifoldx_render::rect::RectRow;
@@ -95,7 +96,7 @@ enum Upload {
     StreamFade(CellKey, usize, f32),
     StreamRetire(u32),
     Terrain(f64),
-    RetireScene(Vec<u32>, Vec<u32>),
+    RetireScene(VecDeque<u32>, VecDeque<u32>),
     Mesh(u32, MeshData, Vec<[f32; 2]>, VertexInput),
     Material(u32, [f32; 3], Shading, StandardEffects, bool),
     Surface(u32, Box<[[f32; 5]; 9]>, bool),
@@ -171,7 +172,6 @@ struct MeshStaging {
     bytes: usize,
     ready: BTreeSet<u32>,
     live: BTreeSet<u32>,
-    retiring: BTreeSet<u32>,
 }
 
 impl MeshStaging {
@@ -193,30 +193,6 @@ impl MeshStaging {
             self.bytes -= command.bytes();
             false
         });
-    }
-
-    fn retire(&mut self, id: u32) -> bool {
-        if !self.live.contains(&id) {
-            return false;
-        }
-        self.cancel(id);
-        self.retiring.insert(id);
-        true
-    }
-
-    fn apply_retirements(&mut self, renderer: &mut NativeRenderer) {
-        let started = std::time::Instant::now();
-        for count in 0..RETIRE_FRAME_COMMANDS {
-            if count > 0 && started.elapsed() >= RETIRE_FRAME_TIME {
-                break;
-            }
-            let Some(id) = self.retiring.pop_first() else {
-                break;
-            };
-            let _retire = frame_probe::span(Site::Retire);
-            renderer.retire_stream_mesh(id);
-            self.live.remove(&id);
-        }
     }
 
     fn apply(&mut self, renderer: &mut NativeRenderer) -> Result<(), RenderError> {
@@ -376,13 +352,14 @@ impl Scene {
         renderer.set_environment(self.environment);
         renderer.set_fog(self.fog);
         renderer.set_rects(self.rects.clone(), self.rect_before_post);
-        renderer.set_gui(self.gui.frame.clone(), self.gui.before_post);
         renderer.set_layers(self.layers.clone());
         renderer.set_animation(self.time, self.origin, &self.benders);
         renderer.set_lines(self.lines.clone());
         self.mesh_staging.apply(renderer)?;
         let (mut commands, mut bytes, mut rows) = (0, 0, 0);
         let mut started = None;
+        let mut retirements = 0;
+        let mut retirement_started = None;
         while let Some(front) = self.uploads.front() {
             let cost = match front {
                 Upload::StreamCommit(commit, _, size) => Some((
@@ -408,6 +385,39 @@ impl Scene {
                 commands += 1;
                 bytes += size;
                 rows += edit_rows;
+            }
+            // Keep a partial retirement at the head so later commands
+            // cannot overtake it, including commands that reuse an ID.
+            if matches!(front, Upload::StreamRetire(_) | Upload::RetireScene(..)) {
+                let start = retirement_started.get_or_insert_with(std::time::Instant::now);
+                let can_retire = |count| {
+                    count < RETIRE_FRAME_COMMANDS
+                        && (count == 0 || start.elapsed() < RETIRE_FRAME_TIME)
+                };
+                if !can_retire(retirements) {
+                    break;
+                }
+                if let Some(Upload::RetireScene(meshes, materials)) = self.uploads.front_mut() {
+                    while can_retire(retirements) {
+                        let _retire = frame_probe::span(Site::Retire);
+                        if let Some(id) = meshes.pop_front() {
+                            renderer.retire_stream_mesh(id);
+                            self.mesh_staging.live.remove(&id);
+                        } else if let Some(id) = materials.pop_front() {
+                            renderer.retire_material(id);
+                            self.view_materials.remove(&id);
+                        } else {
+                            break;
+                        }
+                        retirements += 1;
+                    }
+                    if !meshes.is_empty() || !materials.is_empty() {
+                        break;
+                    }
+                    self.uploads.pop_front();
+                    continue;
+                }
+                retirements += 1;
             }
             // Keep the remaining FIFO intact: later hides, texture writes and
             // retirements can depend on publication of this exact version.
@@ -455,18 +465,11 @@ impl Scene {
                 }
                 Upload::StreamRetire(id) => {
                     let _retire = frame_probe::span(Site::Retire);
-                    if !self.mesh_staging.retire(id) {
-                        renderer.retire_stream_mesh(id);
-                    }
+                    renderer.retire_stream_mesh(id);
+                    self.mesh_staging.live.remove(&id);
                 }
                 Upload::Terrain(size) => self.stream_cells.configure(size)?,
-                Upload::RetireScene(meshes, materials) => {
-                    let _retire = frame_probe::span(Site::Retire);
-                    renderer.retire_scene(&meshes, &materials);
-                    for id in materials {
-                        self.view_materials.remove(&id);
-                    }
-                }
+                Upload::RetireScene(..) => unreachable!("bulk retirements drain at the queue head"),
                 Upload::Axis(id, points) => renderer.upload_axis(id, points)?,
                 Upload::Volume(id, dims, bytes) => renderer.upload_volume(id, dims, &bytes)?,
                 Upload::VolumeMaterial(id, data) => renderer.upload_volume_material(id, data)?,
@@ -543,9 +546,53 @@ impl Scene {
                 )?,
             }
         }
-        self.mesh_staging.apply_retirements(renderer);
+        self.prepare_gui_textures(renderer)?;
+        renderer.set_gui(self.gui.frame.clone(), self.gui.before_post);
         self.find_unused_view_materials(world)?;
         Ok(self.camera)
+    }
+
+    fn prepare_gui_textures(&mut self, renderer: &mut NativeRenderer) -> Result<(), RenderError> {
+        if self.uploads.is_empty() {
+            return Ok(());
+        }
+        let images: BTreeSet<_> = self
+            .gui
+            .frame
+            .quads
+            .iter()
+            .filter_map(|quad| match quad.source {
+                Source::Image(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+
+        // The current GUI frame is submitted independently of scene visibility.
+        // Pull forward only creation of the textures it references. These
+        // uploads have fresh IDs and do not depend on prior scene commands.
+        let mut index = 0;
+        while !images.is_empty() && index < self.uploads.len() {
+            let needed = match &self.uploads[index] {
+                Upload::Albedo(id, ..) => images.contains(id),
+                Upload::View(options, _) => images.contains(&options.texture_id),
+                _ => false,
+            };
+            if !needed {
+                index += 1;
+                continue;
+            }
+            match self.uploads.remove(index).unwrap() {
+                Upload::Albedo(id, width, height, levels) => renderer.upload_albedo(
+                    id,
+                    width,
+                    height,
+                    &levels.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                )?,
+                Upload::View(options, live) => renderer.create_view(options, live)?,
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
     }
 
     fn track_view_material(&mut self, id: u32, samples_view: bool) {
@@ -1232,10 +1279,13 @@ impl NativeGraphics {
     }
 
     fn retire_scene(&self, meshes: Vec<u32>, materials: Vec<u32>) {
-        frame_probe::lock(&self.scene, Site::SceneLock)
-            .unwrap()
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        for &id in &meshes {
+            scene.mesh_staging.cancel(id);
+        }
+        scene
             .uploads
-            .push_back(Upload::RetireScene(meshes, materials));
+            .push_back(Upload::RetireScene(meshes.into(), materials.into()));
     }
 
     fn take_unused_view_materials(&self) -> Vec<u32> {
