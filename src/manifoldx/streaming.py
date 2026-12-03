@@ -1132,9 +1132,9 @@ class QuadStreamer(_Uploads):
 
         ordered = sorted(show - set(self._drawn), key=lambda n: self._distance(n, x, z, height))
 
-        if self._native is not None:
-            # A staged mesh is ready to submit, but only a receipt establishes
-            # coverage. Keep the currently visible fallback across frame cuts.
+        if self._native is not None and not self._drawn.keys() <= show:
+            # Keep receipt-backed coverage for nodes the next cut would remove.
+            # When the next cut retains every drawn node, there is nothing to protect.
             visible, _, _ = self._plan(selected, x, z, height, visible_only=True)
             show_with_fallback = show | visible
             keep.update(visible)
