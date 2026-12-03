@@ -29,10 +29,14 @@ pub enum Site {
     NativeGuiClick,
     PublishRejected,
     Hide,
+    BeginAttach,
+    BeginCallback,
+    BeginRegistration,
+    BeginDetach,
 }
 
 impl Site {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 25] = [
         Self::Startup,
         Self::Input,
         Self::Update,
@@ -54,6 +58,10 @@ impl Site {
         Self::NativeGuiClick,
         Self::PublishRejected,
         Self::Hide,
+        Self::BeginAttach,
+        Self::BeginCallback,
+        Self::BeginRegistration,
+        Self::BeginDetach,
     ];
 }
 

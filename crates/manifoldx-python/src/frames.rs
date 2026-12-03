@@ -9,6 +9,7 @@ use manifoldx_core::runtime::{
     apply, Admission, Command, Control, Runtime, Staged, VehicleController, MAX_COMMAND_BYTES,
 };
 use manifoldx_render::{
+    FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
     desktop::{self, DesktopApplication, DesktopInfo, DesktopOptions, PresentedFrame},
     gui::Pointer,
     resident::{PositionSpec, ResidentKernel},
@@ -19,14 +20,13 @@ use manifoldx_render::{
         keyboard::{Key, ModifiersState, NamedKey},
         window::Window,
     },
-    FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
 use manifoldx_sdk::{FrameInput, FrameOutput, FramePolicyFn, FRAME_POLICY_NAME};
 use pyo3::types::{PyCapsule, PyTracebackMethods, PyTuple};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1292,7 +1292,7 @@ impl FrameLoop {
             _ => {
                 return Err(PyValueError::new_err(
                     "present must be fifo, mailbox or immediate",
-                ))
+                ));
             }
         };
         let registrations = registrations
@@ -2116,23 +2116,36 @@ impl WindowFrames<'_> {
         }
         let events = std::mem::take(&mut self.events);
         let entry = frame_probe::span(Site::Begin);
+        let attach = frame_probe::span(Site::BeginAttach);
+        let mut detach = None;
         let updates = crate::attach_python(|py| {
+            drop(attach);
             let elapsed = self.clock.time();
-            let result = if self.realtime {
-                begin.call1(
-                    py,
-                    (size, dpi, elapsed, events, owner_slot, self.clock.dt()),
-                )?
-            } else {
-                begin.call1(py, (size, dpi, elapsed, events, owner_slot))?
+            let result = {
+                let _callback = frame_probe::span(Site::BeginCallback);
+                if self.realtime {
+                    begin.call1(
+                        py,
+                        (size, dpi, elapsed, events, owner_slot, self.clock.dt()),
+                    )
+                } else {
+                    begin.call1(py, (size, dpi, elapsed, events, owner_slot))
+                }
             };
-            result
-                .extract::<Option<Vec<Registration>>>(py)
-                .and_then(|rows| {
-                    rows.map(|rows| rows.into_iter().map(|row| prepare(py, row)).collect())
-                        .transpose()
+            let updates = {
+                let _registration = frame_probe::span(Site::BeginRegistration);
+                result.and_then(|rows| {
+                    rows.extract::<Option<Vec<Registration>>>(py)
+                        .and_then(|rows| {
+                            rows.map(|rows| rows.into_iter().map(|row| prepare(py, row)).collect())
+                                .transpose()
+                        })
                 })
+            };
+            detach = Some(frame_probe::span(Site::BeginDetach));
+            updates
         });
+        drop(detach);
         drop(entry);
         if owner_slot {
             self.world = self.owner.owner.lock().unwrap().take();
