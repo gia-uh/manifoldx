@@ -1,4 +1,5 @@
 //! Python scene declarations for the native graphics owner.
+use manifoldx_core::frame_probe::{self, Site};
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -220,10 +221,14 @@ impl Scene {
                     renderer.write_stream_mesh(id, vertex, &bytes)?
                 }
                 Upload::StreamCommit(commit, receipt) => {
+                    let _publication = frame_probe::span(Site::Publish);
                     let version = commit.version;
                     let result = self
                         .stream_cells
                         .commit(world, renderer, commit, self.origin);
+                    if result.is_err() {
+                        frame_probe::record(Site::PublishRejected, 0);
+                    }
                     if receipt {
                         self.stream_results
                             .insert(version, result.map_err(|error| error.to_string()));
@@ -236,13 +241,20 @@ impl Scene {
                         self.stream_results.remove(&version);
                     }
                 }
-                Upload::StreamHide(key, version) => self.stream_cells.hide(world, key, version)?,
+                Upload::StreamHide(key, version) => {
+                    let _hide = frame_probe::span(Site::Hide);
+                    self.stream_cells.hide(world, key, version)?;
+                }
                 Upload::StreamFade(key, part, value) => {
                     self.stream_cells.fade(world, key, part, value)?
                 }
-                Upload::StreamRetire(id) => renderer.retire_stream_mesh(id),
+                Upload::StreamRetire(id) => {
+                    let _retire = frame_probe::span(Site::Retire);
+                    renderer.retire_stream_mesh(id);
+                }
                 Upload::Terrain(size) => self.stream_cells.configure(size)?,
                 Upload::RetireScene(meshes, materials) => {
+                    let _retire = frame_probe::span(Site::Retire);
                     renderer.retire_scene(&meshes, &materials);
                     for id in materials {
                         self.view_materials.remove(&id);
@@ -428,12 +440,15 @@ impl Scene {
 }
 
 pub(crate) fn compute_overrides(scene: &Mutex<Scene>) -> Result<HashMap<u32, u32>, RenderError> {
-    if scene.lock().unwrap().compute_callbacks.is_empty() {
+    if frame_probe::lock(scene, Site::SceneLock)
+        .unwrap()
+        .compute_callbacks
+        .is_empty()
+    {
         return Ok(HashMap::new());
     }
     Python::attach(|py| {
-        let callbacks: Vec<_> = scene
-            .lock()
+        let callbacks: Vec<_> = frame_probe::lock(scene, Site::SceneLock)
             .unwrap()
             .compute_callbacks
             .iter()
@@ -442,6 +457,7 @@ pub(crate) fn compute_overrides(scene: &Mutex<Scene>) -> Result<HashMap<u32, u32
         callbacks
             .into_iter()
             .map(|(key, callback)| {
+                let _entry = frame_probe::span(Site::Compute);
                 let threads: i64 = callback.call0(py)?.extract(py)?;
                 let threads = u32::try_from(threads.max(0)).map_err(|_| {
                     PyValueError::new_err("Compute callable dispatch exceeds u32 threads")
@@ -545,7 +561,10 @@ impl NativeGraphics {
     }
 
     fn close(&self, py: Python<'_>) {
-        let old = std::mem::replace(&mut *self.scene.lock().unwrap(), Scene::new());
+        let old = std::mem::replace(
+            &mut *frame_probe::lock(&self.scene, Site::SceneLock).unwrap(),
+            Scene::new(),
+        );
         py.detach(move || drop(old));
     }
 
@@ -570,14 +589,17 @@ impl NativeGraphics {
     }
 
     fn camera(&self, args: CameraInput) -> PyResult<()> {
-        self.scene.lock().unwrap().camera = camera_from_input(args)?;
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .camera = camera_from_input(args)?;
         Ok(())
     }
 
     #[pyo3(signature = (layers))]
     fn layers(&self, layers: Option<Vec<i32>>) {
-        self.scene.lock().unwrap().layers =
-            layers.map(|layers| Arc::new(layers.into_iter().collect()));
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .layers = layers.map(|layers| Arc::new(layers.into_iter().collect()));
     }
 
     fn fixture_render_fault(&self, name: &str) -> PyResult<()> {
@@ -587,7 +609,9 @@ impl NativeGraphics {
             "stale-offscreen-target" => FixtureRenderFault::StaleOffscreenTarget,
             _ => return Err(PyValueError::new_err("unknown render fixture fault")),
         };
-        self.scene.lock().unwrap().fixture_fault = Some(fault);
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .fixture_fault = Some(fault);
         Ok(())
     }
 
@@ -615,8 +639,7 @@ impl NativeGraphics {
             fog: true,
             order,
         };
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::View(options, true));
@@ -644,8 +667,7 @@ impl NativeGraphics {
             fog,
             order: ViewOrder::BeforeMain,
         };
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::View(options, live));
@@ -668,28 +690,29 @@ impl NativeGraphics {
             live,
             refresh,
         );
-        self.scene.lock().unwrap().uploads.push_back(command);
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .uploads
+            .push_back(command);
         Ok(())
     }
 
     fn drop_view(&self, id: u32) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::ViewDrop(id));
     }
 
     fn release_view(&self, id: u32) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::ViewRelease(id));
     }
 
     fn read_view(&self, id: u32) -> u64 {
-        let mut scene = self.scene.lock().unwrap();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         let ticket = scene.next_read;
         scene.next_read += 1;
         let result = ViewRead::default();
@@ -703,7 +726,7 @@ impl NativeGraphics {
         py: Python<'py>,
         ticket: u64,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let mut scene = self.scene.lock().unwrap();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         let value = scene
             .view_reads
             .get(&ticket)
@@ -727,7 +750,7 @@ impl NativeGraphics {
         sun: Option<LightInput>,
         spot: Option<SpotInput>,
     ) {
-        let mut scene = self.scene.lock().unwrap();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         scene.sun = sun.map(|(direction, color, intensity)| DirectionalLight {
             direction,
             color,
@@ -763,7 +786,7 @@ impl NativeGraphics {
         {
             return Err(PyValueError::new_err("invalid scene animation settings"));
         }
-        let mut scene = self.scene.lock().unwrap();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         scene.time = time;
         scene.origin = origin;
         scene.benders = benders;
@@ -780,7 +803,7 @@ impl NativeGraphics {
         if !bias.is_finite() || !feather.is_finite() || bias < 0.0 || feather < 0.0 {
             return Err(PyValueError::new_err("invalid line settings"));
         }
-        let mut scene = self.scene.lock().unwrap();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         let previous: HashMap<_, _> = scene
             .lines
             .iter()
@@ -815,7 +838,10 @@ impl NativeGraphics {
     }
 
     fn gui_font(&self, key: String, data: &Bound<'_, PyBytes>) -> PyResult<()> {
-        self.scene.lock().unwrap().gui.font(key, data.as_bytes())
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .gui
+            .font(key, data.as_bytes())
     }
 
     fn gui_tree(
@@ -825,39 +851,52 @@ impl NativeGraphics {
         scale: f32,
         exact: bool,
     ) -> PyResult<()> {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .gui
             .update(rows, viewport, scale, exact)
     }
 
     fn gui_pointer(&self, pointer: u64, phase: &str, point: [f32; 2]) -> PyResult<(bool, Hit)> {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .gui
             .pointer(pointer, phase, point)
     }
 
     fn gui_focus(&self) -> Option<u64> {
-        self.scene.lock().unwrap().gui.focus()
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .gui
+            .focus()
     }
 
     fn gui_reset(&self) {
-        self.scene.lock().unwrap().gui.reset();
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .gui
+            .reset();
     }
 
     fn gui_boxes(&self) -> Vec<([f32; 4], [f32; 4])> {
-        self.scene.lock().unwrap().gui.boxes()
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .gui
+            .boxes()
     }
 
     fn fixture_gui_omit_capture(&self, enabled: bool) {
-        self.scene.lock().unwrap().gui.fixture_omit_capture(enabled);
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .gui
+            .fixture_omit_capture(enabled);
     }
 
     fn fixture_gui_before_post(&self, enabled: bool) {
-        self.scene.lock().unwrap().gui.before_post = enabled;
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .gui
+            .before_post = enabled;
     }
 
     fn fixture_rects(&self, rows: Vec<RectRow>, before_post: bool) -> PyResult<()> {
@@ -869,7 +908,7 @@ impl NativeGraphics {
         {
             return Err(PyValueError::new_err("invalid Rect instance rows"));
         }
-        let mut scene = self.scene.lock().unwrap();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         scene.rects = rows.into();
         scene.rect_before_post = before_post;
         Ok(())
@@ -907,7 +946,9 @@ impl NativeGraphics {
                 .validate()
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
-        self.scene.lock().unwrap().shadows = options;
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .shadows = options;
         Ok(())
     }
 
@@ -938,7 +979,9 @@ impl NativeGraphics {
         } else {
             None
         };
-        self.scene.lock().unwrap().post = post;
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .post = post;
         Ok(())
     }
 
@@ -959,38 +1002,37 @@ impl NativeGraphics {
         };
         mesh.validate()
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        self.scene.lock().unwrap().uploads.push_back(Upload::Mesh(
-            id,
-            mesh,
-            uvs,
-            attributes.unwrap_or_default(),
-        ));
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .uploads
+            .push_back(Upload::Mesh(id, mesh, uvs, attributes.unwrap_or_default()));
         Ok(())
     }
 
     fn retire_scene(&self, meshes: Vec<u32>, materials: Vec<u32>) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::RetireScene(meshes, materials));
     }
 
     fn take_unused_view_materials(&self) -> Vec<u32> {
-        std::mem::take(&mut self.scene.lock().unwrap().unused_view_materials)
+        std::mem::take(
+            &mut frame_probe::lock(&self.scene, Site::SceneLock)
+                .unwrap()
+                .unused_view_materials,
+        )
     }
 
     fn stream_begin(&self, id: u32, bounds: [[f32; 3]; 2], vertices: u64, indices: u64) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::StreamBegin(id, bounds, vertices, indices));
     }
 
     fn stream_write(&self, id: u32, vertex: bool, data: &Bound<'_, PyBytes>) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::StreamWrite(id, vertex, data.as_bytes().to_vec()));
@@ -1015,16 +1057,14 @@ impl NativeGraphics {
             rows,
             tiles: tile_inputs(tiles),
         };
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::StreamCommit(commit, receipt));
     }
 
     fn stream_result(&self, version: u64) -> PyResult<Option<bool>> {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .stream_results
             .remove(&version)
@@ -1033,39 +1073,38 @@ impl NativeGraphics {
     }
 
     fn stream_discard_results(&self, versions: Vec<u64>) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::StreamDiscardResults(versions));
     }
 
     fn stream_hide(&self, key: CellKey, version: u64) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::StreamHide(key, version));
     }
 
     fn stream_fade(&self, key: CellKey, part: usize, value: f32) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::StreamFade(key, part, value));
     }
 
     fn stream_terrain(&self, size: f64) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Terrain(size));
     }
 
     fn stream_sample(&self, x: f64, z: f64, near: f64) -> Option<SampleOutput> {
-        let sample = self.scene.lock().unwrap().stream_cells.sample(x, z, near)?;
+        let sample = frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .stream_cells
+            .sample(x, z, near)?;
         Some((
             sample.height,
             sample.normal,
@@ -1077,8 +1116,7 @@ impl NativeGraphics {
     }
 
     fn stream_retire(&self, id: u32) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::StreamRetire(id));
@@ -1089,8 +1127,7 @@ impl NativeGraphics {
             validate_matrices(matrices)
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
         }
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Poses(poses));
@@ -1108,7 +1145,7 @@ impl NativeGraphics {
             validate_matrices(matrices)
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
         }
-        let mut scene = self.scene.lock().unwrap();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         let id = if let Some(id) = into {
             if scene.clips.get(&id) != Some(&poses.len()) {
                 return Err(PyValueError::new_err(
@@ -1127,7 +1164,7 @@ impl NativeGraphics {
     }
 
     fn pose_frames(&self, frames: Vec<FrameInput>) -> PyResult<()> {
-        let mut scene = self.scene.lock().unwrap();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         for (_, clip, position) in &frames {
             let count = scene
                 .clips
@@ -1211,8 +1248,7 @@ impl NativeGraphics {
         effects
             .validate()
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Material(id, color, shading, effects, view_albedo));
@@ -1220,7 +1256,7 @@ impl NativeGraphics {
     }
 
     fn fog(&self, fog: Option<([f32; 2], [f32; 3])>) {
-        self.scene.lock().unwrap().fog = fog;
+        frame_probe::lock(&self.scene, Site::SceneLock).unwrap().fog = fog;
     }
 
     fn environment(&self, environment: Option<(f32, bool)>) -> PyResult<()> {
@@ -1229,32 +1265,31 @@ impl NativeGraphics {
                 "environment intensity must be finite",
             ));
         }
-        self.scene.lock().unwrap().environment = environment;
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .environment = environment;
         Ok(())
     }
 
     fn axis(&self, id: u32, points: [[f32; 3]; 2]) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Axis(id, points));
     }
 
     fn surface_patterns(&self, id: u32, patterns: [[f32; 5]; 9], detail: bool) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Surface(id, Box::new(patterns), detail));
     }
 
     fn volume(&self, id: u32, dims: [u32; 3], bytes: &Bound<'_, PyBytes>) {
-        self.scene.lock().unwrap().uploads.push_back(Upload::Volume(
-            id,
-            dims,
-            bytes.as_bytes().to_vec(),
-        ));
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .uploads
+            .push_back(Upload::Volume(id, dims, bytes.as_bytes().to_vec()));
     }
 
     fn volume_material(
@@ -1272,8 +1307,7 @@ impl NativeGraphics {
             color: color.as_bytes().to_vec(),
             opacity,
         };
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::VolumeMaterial(id, data));
@@ -1285,16 +1319,14 @@ impl NativeGraphics {
             values,
             rgba: Vec::new(),
         };
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Label(id, data));
     }
 
     fn label_tile(&self, layer: u32, rgba: &Bound<'_, PyBytes>) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::LabelTile(layer, rgba.as_bytes().to_vec()));
@@ -1306,8 +1338,7 @@ impl NativeGraphics {
             values,
             rgba: rgba.as_bytes().to_vec(),
         };
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Sprite(id, data));
@@ -1332,8 +1363,7 @@ impl NativeGraphics {
             blend,
             axis,
         };
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Manual(id, data, samples_view));
@@ -1355,8 +1385,7 @@ impl NativeGraphics {
                 .map(|tex| tex.as_bytes(py).to_vec())
                 .collect(),
         };
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Fragment(id, data));
@@ -1380,8 +1409,7 @@ impl NativeGraphics {
         };
         data.validate()
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Environment(data));
@@ -1389,8 +1417,7 @@ impl NativeGraphics {
     }
 
     fn baked_array(&self, id: u32, size: u32, layers: u32) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::BakedArray(id, size, layers));
@@ -1401,16 +1428,14 @@ impl NativeGraphics {
             .iter()
             .map(|level| level.as_bytes(py).to_vec())
             .collect();
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::BakedLayer(id, layer, levels));
     }
 
     fn texture_patch(&self, id: u32, origin: [u32; 3], size: [u32; 2], data: &Bound<'_, PyBytes>) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::TexturePatch(
@@ -1422,8 +1447,7 @@ impl NativeGraphics {
     }
 
     fn texture_release(&self, id: u32) {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::TextureRelease(id));
@@ -1434,8 +1458,7 @@ impl NativeGraphics {
             .iter()
             .map(|level| level.as_bytes(py).to_vec())
             .collect();
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .uploads
             .push_back(Upload::Albedo(id, width, height, levels));
@@ -1453,7 +1476,7 @@ impl NativeGraphics {
                 write,
             })
             .collect();
-        let mut scene = self.scene.lock().unwrap();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         scene.compute_pending.push_back(ComputeProgram {
             key,
             source,
@@ -1468,8 +1491,7 @@ impl NativeGraphics {
     }
 
     fn compute_transfers(&self) -> [usize; 3] {
-        self.scene
-            .lock()
+        frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .compute
             .as_ref()
@@ -1478,7 +1500,7 @@ impl NativeGraphics {
 
     fn compute_timings(&self, py: Python<'_>) -> PyResult<Vec<Option<u64>>> {
         py.detach(|| {
-            let scene = self.scene.lock().unwrap();
+            let scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
             match (&scene.compute, &scene.offscreen) {
                 (Some(compute), Some(renderer)) => compute.timings(renderer).map_err(render_error),
                 _ => Ok(Vec::new()),
@@ -1503,15 +1525,14 @@ impl NativeGraphics {
         };
         let output = py.detach(|| {
             let mut world = world.lock()?;
-            self.scene
-                .lock()
+            frame_probe::lock(&self.scene, Site::SceneLock)
                 .unwrap()
                 .capture(&mut world, width, height, labels.as_ref(), dt, &dispatch)
                 .map_err(render_error)
         })?;
         let result = stats_dict(py, &output.stats)?;
         result.set_item("rgba", PyBytes::new(py, &output.rgba))?;
-        let scene = self.scene.lock().unwrap();
+        let scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         let renderer = scene
             .offscreen
             .as_ref()

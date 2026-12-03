@@ -11,6 +11,7 @@
 
 pub mod clock;
 pub mod ecs;
+pub mod frame_probe;
 pub mod kernel;
 pub mod runtime;
 pub mod vehicles;
