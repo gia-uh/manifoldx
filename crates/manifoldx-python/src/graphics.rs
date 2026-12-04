@@ -1587,6 +1587,7 @@ impl NativeGraphics {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (key, version, mesh, material, pos, transforms, layer, tint, initial_fade=None))]
     fn stream_instances(
         &self,
         key: CellKey,
@@ -1597,12 +1598,14 @@ impl NativeGraphics {
         transforms: Vec<f32>,
         layer: f32,
         tint: Option<Vec<f32>>,
+        initial_fade: Option<f32>,
     ) -> PyResult<bool> {
         let count = transforms.len() / 10;
         if count == 0
             || count as u64 > VISIBILITY_FRAME_ROWS
             || !transforms.len().is_multiple_of(10)
             || !layer.is_finite()
+            || initial_fade.is_some_and(|fade| !(-1.0..=1.0).contains(&fade))
             || tint
                 .as_ref()
                 .is_some_and(|values| values.len() != count * 3)
@@ -1613,6 +1616,9 @@ impl NativeGraphics {
             ("Transform".into(), Some(transforms), None),
             ("Layer".into(), Some(vec![layer; count]), None),
         ];
+        if let Some(fade) = initial_fade {
+            columns.push(("Fade".into(), Some(vec![fade; count]), None));
+        }
         if let Some(tint) = tint {
             columns.push(("Tint".into(), Some(tint), None));
         }

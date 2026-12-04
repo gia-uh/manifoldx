@@ -152,6 +152,7 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
     import numpy as np
 
     from manifoldx import Transform
+    from manifoldx.components import Fade
     from manifoldx.resources import StandardMaterial, cube
 
     native = pytest.importorskip("manifoldx._core_native")
@@ -165,10 +166,10 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
     def capture():
         return graphics.capture(engine.world._native, 64, 64, None, None)
 
-    def submit_instances(version, n):
+    def submit_instances(version, n, **kwargs):
         transforms = Transform(pos=(0, 0, 0)).get_data(n).ravel().tolist()
         return graphics.stream_instances(key, version, mesh, material, (50000.25, 0, 0),
-                                         transforms, 1, [0.2, 0.6, 0.1] * n)
+                                         transforms, 1, [0.2, 0.6, 0.1] * n, **kwargs)
 
     try:
         engine.set_origin(50000, 0)
@@ -176,12 +177,14 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
         engine.camera.set_pose((0, 2, 6), (0, 0, 0))
         mesh = engine._mesh(cube(1, 1, 1))
         material = engine._material(StandardMaterial("#ffffff", vertex_colors=True, tinted=True))
-        assert submit_instances(1, 2)
+        engine._register_component(Fade)
+        assert submit_instances(1, 2, initial_fade=0.0)
         assert graphics.stream_result(1) is None
         engine.render_frame(dt=1 / 60)
         assert graphics.stream_result(1) is True
         old = engine.world.query("Transform").read()
         assert len(old.entities) == 2
+        np.testing.assert_array_equal(engine.world.query("Fade").read().numpy().ravel(), [0, 0])
         np.testing.assert_array_equal(old.numpy()[:, 0], [.25, .25])
         assert engine.last_frame["instances"] == 2
         assert submit_instances(2, 3)
