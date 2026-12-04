@@ -117,22 +117,37 @@ class _NativeGui:
         self._widgets = widgets
         self.getter_total += self.getter_calls
 
+    def page_fragment(self, panels, viewport):
+        """Prepare immutable rows and retain their widget and texture handles."""
+        gui = self._engine.gui
+        scale = gui.effective_scale(viewport[1]) if gui.design_height else gui.scale * self.dpi
+        return self._describe(panels, scale, 1, False, native_actions=True)
+
     def prepare_page(self, id, panels):
         """Compile the same widgets used by a Python GUI into a native page."""
         engine = self._engine
         style = (engine.gui.design_height, engine.gui.scale)
-        scale = engine.gui.effective_scale(engine.h) if style[0] else style[1] * self.dpi
-        rows, widgets, images = self._describe(panels, scale, 1, False, native_actions=True)
+        rows, widgets, images = self.page_fragment(panels, (engine.w, engine.h))
         engine._graphics.gui_page(id, rows, *style)
         self._retain_page(id, widgets, images)
 
     def publish_page(self, feed, id, panels, viewport):
         """Publish updated declarations from the application's GUI producer."""
-        engine = self._engine
-        style = (engine.gui.design_height, engine.gui.scale)
-        scale = engine.gui.effective_scale(viewport[1]) if style[0] else style[1] * self.dpi
-        rows, widgets, images = self._describe(panels, scale, 1, False, native_actions=True)
-        accepted = feed.publish(id, rows, *style)
+        return self.publish_page_fragments(feed, id, (self.page_fragment(panels, viewport),))
+
+    def publish_page_fragments(self, feed, id, fragments):
+        if len(fragments) == 1:
+            (rows, widgets, images), = fragments
+        else:
+            rows, widgets, images = [], {}, {}
+            for fragment, bindings, textures in fragments:
+                offset = len(rows)
+                rows.extend((identifier, None if parent is None else parent + offset, *rest)
+                            for identifier, parent, *rest in fragment)
+                widgets.update(bindings)
+                images.update(textures)
+        gui = self._engine.gui
+        accepted = feed.publish(id, rows, gui.design_height, gui.scale)
         if accepted:
             self._retain_page(id, widgets, images)
         active = dict(images)

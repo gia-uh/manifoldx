@@ -30,6 +30,7 @@ pub enum Site {
     NativeCut,
     NativeLines,
     NativeOrigin,
+    NativeGuiPage,
     PublishRejected,
     Hide,
     BeginAttach,
@@ -39,7 +40,7 @@ pub enum Site {
 }
 
 impl Site {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Startup,
         Self::Input,
         Self::Update,
@@ -62,6 +63,7 @@ impl Site {
         Self::NativeCut,
         Self::NativeLines,
         Self::NativeOrigin,
+        Self::NativeGuiPage,
         Self::PublishRejected,
         Self::Hide,
         Self::BeginAttach,

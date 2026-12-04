@@ -2563,6 +2563,7 @@ impl WindowFrames<'_> {
                 Ok(())
             };
             if updated {
+                frame_probe::record(Site::NativeGuiPage, 0);
                 self.gui_feed.as_ref().unwrap().complete();
             }
             shown.map_err(|error| RenderError::Window(error.into()))?;
