@@ -14,7 +14,7 @@ import time
 import numpy as np
 
 TITLE = "Native vehicle controller fixture"
-FRAMES = 900
+FRAMES = 2400 if os.environ.get("MANIFOLDX_FIXTURE_GUI") else 900
 GATE = Path(__file__).with_name("native-desktop.py")
 EXAMPLE = GATE.parents[2] / "examples" / "native_vehicles.py"
 
@@ -99,8 +99,8 @@ def exercise(output, positive):
                 keyboard.key_w(True)
                 if os.environ.get("MANIFOLDX_FIXTURE_GUI"):
                     keyboard.click(160, 120)
-                    time.sleep(0.06)
-                    keyboard.click(160, 120)
+                    time.sleep(0.12)
+                    keyboard.click(165, 125)
             finally:
                 keyboard.close()
             assert process.wait(timeout=30) == 0
@@ -123,7 +123,10 @@ def exercise(output, positive):
         from itertools import groupby
 
         solids = (sample["gui_quads"][0] for sample in report["samples"])
-        assert [count for count, _ in groupby(solids)] == [2, 3, 2]
+        sequence = [count for count, _ in groupby(solids)]
+        clicks = probe["sites"].index("NativeGuiClick")
+        assert sum(counts[clicks][0] for _, counts in probe["frames"]) == 2, sequence
+        assert sequence == [2, 3, 2], sequence
     print(f"{FRAMES} presents, {int(positive)} Python attachments per frame")
 
 

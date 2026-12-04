@@ -2486,6 +2486,7 @@ impl DesktopApplication for WindowFrames<'_> {
                 (false, None)
             };
             if let Some(id) = click {
+                frame_probe::record(Site::NativeGuiClick, 0);
                 policy.input.gui_click_present = 1;
                 policy.input.gui_click = id;
             }
