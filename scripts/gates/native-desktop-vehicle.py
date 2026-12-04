@@ -82,6 +82,14 @@ def worker(output, positive):
             policy = load_policy(pages=(1, 2, 10, 20))
         else:
             policy = load_policy()
+    cut = None
+    if os.environ.get("MANIFOLDX_FIXTURE_TERRAIN"):
+        assert policy is not None
+        cut = native._CutSelector(1, 512, -512, -512,
+                                  [0, 1, 1 << 32, (1 << 32) | 1, 0],
+                                  [0, 4, 5], [0.0, 1024.0], 5.0)
+        engine.host_terrain_selector(cut, native_rules=(2.0, 1.2, 0.5))
+        assert cut.hosted_selection() is None
     feedback = native._DesktopFeedback()
     assert feedback.latest(None) is None
     bindings = dict(
@@ -93,7 +101,7 @@ def worker(output, positive):
     )
     if positive:
         report = run_desktop(engine._graphics, options, registrations, engine._start, None, None,
-                             diagnostics, frame_policy=policy, **bindings)
+                             diagnostics, frame_policy=policy, cut_feed=engine._hosted_cut_feed, **bindings)
     else:
         os.environ["MANIFOLDX_DESKTOP_FRAMES"] = str(FRAMES)
         os.environ["MANIFOLDX_GPU_TIMINGS"] = "0"
@@ -102,12 +110,16 @@ def worker(output, positive):
         report = engine.desktop_report
     if gui_feed is not None:
         assert gui_feed.publish(1, rows, None, 1)
+    cut_nodes = None
+    if cut is not None:
+        selected, _ = cut.hosted_selection()
+        cut_nodes = np.frombuffer(selected, dtype=np.uint32).reshape(-1, 3).tolist()
     state = runtime.snapshot()
     sample = feedback.latest(None)
     assert feedback.latest(sample[0]) is None
     body, wheel = engine.world.query("Transform").read().numpy().tolist()
     output.write_text(json.dumps({"desktop": report, "state": state, "transform": body[:3],
-                                  "wheel": wheel, "observation": sample}, default=str))
+                                  "wheel": wheel, "observation": sample, "cut": cut_nodes}, default=str))
     runtime.close()
     engine.close()
 
@@ -162,6 +174,10 @@ def exercise(output, positive):
     attach = probe["sites"].index("PythonAttach")
     assert [seq for seq, _ in probe["frames"]] == list(range(1, FRAMES + 1))
     assert all(counts[attach][0] == int(positive) for _, counts in probe["frames"])
+    if os.environ.get("MANIFOLDX_FIXTURE_TERRAIN"):
+        cut = probe["sites"].index("NativeCut")
+        assert all(counts[cut][0] == 1 for _, counts in probe["frames"])
+        assert data["cut"] == [[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]]
     if os.environ.get("MANIFOLDX_FIXTURE_GUI"):
         from itertools import groupby
 
