@@ -1008,6 +1008,14 @@ class QuadStreamer(_Uploads):
             self._kids[node] = kids
         return kids
 
+    _focus_view = None
+
+    def _projection(self):
+        if self._focus_view is not None:
+            return self._focus_view
+        camera = self.engine.camera
+        return camera.fov, camera.far, (self.engine.w, self.engine.h), camera.target - camera.position
+
     def _select(self, x, z, height) -> list:
         """The nodes to draw this frame, nearest first: the kept cut, refined within `refine_ms`.
 
@@ -1016,13 +1024,17 @@ class QuadStreamer(_Uploads):
         into its children, and four siblings merge into their parent once its error is under tau / merge.
         Without a budget, passes run until one changes nothing, which is the full walk's answer: a
         parent's error is at least twice its child's, so a fixed point of these two rules is the walk's."""
-        cam = self.engine.camera
-        here = (x, z, height, cam.fov, cam.far, self.engine.h, self.tau)
+        fov, far, (_, viewport), _ = self._projection()
+        here = (x, z, height, fov, far, viewport, self.tau)
         selector = self._cut_selector
         if selector is not None:
             try:
                 if getattr(self.engine, "_desktop_ran", False) and getattr(self.engine, "_hosted_cut", None) is selector:
-                    cut, pass_started = selector.select_hosted(*here, self.merge, budget_ms=self.refine_ms)
+                    if getattr(self.engine, "_desktop_native_only", False):
+                        result = selector.hosted_selection()
+                        cut, pass_started = (selector.nodes(), True) if result is None else result
+                    else:
+                        cut, pass_started = selector.select_hosted(*here, self.merge, budget_ms=self.refine_ms)
                 else:
                     cut = selector.select(*here, self.merge, budget_ms=self.refine_ms)
                     pass_started = selector.pass_started
@@ -1117,16 +1129,17 @@ class QuadStreamer(_Uploads):
         for up in range(1, self.levels - L + 1):
             yield (L + up, a >> up, b >> up)
 
-    def focus(self, x: float, z: float, height: float = 0.0) -> None:
+    def focus(self, x: float, z: float, height: float = 0.0, *, view=None) -> None:
         """Move the camera to world position (x, height, z) and stream for it. Call it once a frame.
 
         A camera that has not moved, with every selected node drawn and nothing building, costs
         nothing: the last frame's answer stands."""
+        self._focus_view = view
         got = self._tick()
         if self._fading:
             self._fade()
-        cam = self.engine.camera
-        still = (float(x), float(z), float(height), cam.fov, cam.far, self.engine.h, self.tau)
+        fov, far, (_, viewport), _ = self._projection()
+        still = (float(x), float(z), float(height), fov, far, viewport, self.tau)
         last = self._still
         if (self._quiet and not got and not self._fading and last is not None and last[3:] == still[3:]
                 and max(abs(last[0] - still[0]), abs(last[1] - still[1]), abs(last[2] - still[2])) < self.cell * 1e-3):
@@ -1271,8 +1284,8 @@ class QuadStreamer(_Uploads):
         else:
             show, wanted, parked = self._plan_coverage_native(native_plan, selected, x, z, visible_only=visible_only)
         if wanted and not visible_only:
-            cam = self.engine.camera
-            focal = self.engine.h / (2.0 * math.tan(math.radians(cam.fov) / 2.0))
+            fov, _, (_, viewport), _ = self._projection()
+            focal = viewport / (2.0 * math.tan(math.radians(fov) / 2.0))
             d = self._distances(wanted, x, z, height)
             err = np.array([self.error(n[0]) for n in wanted]) * focal / d
             wanted = [wanted[k] for k in np.lexsort((-err, self._tiers(wanted, x, z, height)))]
@@ -1372,12 +1385,11 @@ class QuadStreamer(_Uploads):
         """Whether each node's square reaches into the camera's view, seen from above: within the horizontal
         field of view round the way the camera looks, or under it (within `height` metres of the point below
         it, which a camera looking down sees). A camera looking straight down sees every way."""
-        cam = self.engine.camera
-        fx, fz = float(cam.target[0] - cam.position[0]), float(cam.target[2] - cam.position[2])
+        fov, _, (width, viewport), (fx, fy, fz) = self._projection()
         flat = math.hypot(fx, fz)
-        if flat < 1e-6 * max(float(np.linalg.norm(cam.target - cam.position)), 1e-9):
+        if flat < 1e-6 * max(math.hypot(fx, fy, fz), 1e-9):
             return np.ones(len(nodes), bool)
-        half = math.atan(math.tan(math.radians(cam.fov) / 2.0) * self.engine.w / max(self.engine.h, 1))
+        half = math.atan(math.tan(math.radians(fov) / 2.0) * width / max(viewport, 1))
         x0, z0, side = self._boxes(nodes)
         vx, vz = x0 + side / 2 - x, z0 + side / 2 - z
         dist = np.hypot(vx, vz)

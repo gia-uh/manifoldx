@@ -4,7 +4,7 @@
 //! capsule name. No Rust type with a Rust layout crosses: the engine owns the
 //! output buffers and the game only calls the sinks it is handed.
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{c_void, CStr};
 
 /// The capsule a game exports for a cell builder. The engine checks this name
 /// before it calls the pointer; a mismatch fails at registration, not in a frame.
@@ -136,7 +136,7 @@ where
 }
 
 /// A desktop application exports a policy for the owner thread under this name.
-pub const FRAME_POLICY_NAME: &CStr = c"manifoldx.frame_policy.v6";
+pub const FRAME_POLICY_NAME: &CStr = c"manifoldx.frame_policy.v7";
 
 /// Optional surface and roof under one camera sample. Bit 0 marks a known
 /// ground height, bit 1 a known roof. The caller supplies both vertical hints.
@@ -210,6 +210,9 @@ pub struct FrameOutput {
     /// An application-defined action and finite numeric arguments.
     pub action_kind: u32,
     pub action_data: [f64; 4],
+    /// Optional application-defined view tag and finite view values for producers.
+    pub view_tag: u32,
+    pub view_data: [f64; 5],
 }
 
 /// Uses the opaque context of the capsule. The context and executable must

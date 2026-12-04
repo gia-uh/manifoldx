@@ -1875,7 +1875,7 @@ impl NativeFramePolicy {
         }
         let pointer = capsule
             .pointer_checked(Some(FRAME_POLICY_NAME))
-            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v6"))?;
+            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v7"))?;
         let context = capsule.context()? as usize;
         Ok(Self {
             function: unsafe {
@@ -1971,6 +1971,7 @@ impl NativeFramePolicy {
             || output.set_gui_page > 1
             || output.set_terrain_focus > 1
             || (output.action_id != 0 && !output.action_data.iter().all(|arg| arg.is_finite()))
+            || (output.view_tag != 0 && !output.view_data.iter().all(|arg| arg.is_finite()))
         {
             return Err(RenderError::Window(format!(
                 "invalid native frame policy output (status {status})"
@@ -2193,10 +2194,24 @@ type FrameObservation = (
 );
 
 type ApplicationAction = (u64, u32, [f64; 4]);
+type ViewObservation = (
+    u64,
+    [f64; 3],
+    [f64; 3],
+    [u32; 2],
+    [f64; 2],
+    Option<[f64; 5]>,
+    Option<(u32, [f64; 5])>,
+);
+
+struct FeedbackSample {
+    frame: FrameObservation,
+    view: ViewObservation,
+}
 
 #[derive(Default)]
 struct FeedbackState {
-    sample: Mutex<Option<FrameObservation>>,
+    sample: Mutex<Option<FeedbackSample>>,
     action: Mutex<Option<ApplicationAction>>,
     acknowledgement: AtomicU64,
 }
@@ -2237,7 +2252,19 @@ impl DesktopFeedback {
                 .sample
                 .lock()
                 .ok()
-                .and_then(|sample| *sample)
+                .and_then(|sample| sample.as_ref().map(|sample| sample.frame))
+                .filter(|sample| after.is_none_or(|tick| sample.0 > tick))
+        })
+    }
+
+    /// Frame, world eye and target, viewport, origin, terrain focus and application view.
+    fn latest_view(&self, py: Python<'_>, after: Option<u64>) -> Option<ViewObservation> {
+        py.detach(|| {
+            self.state
+                .sample
+                .lock()
+                .ok()
+                .and_then(|sample| sample.as_ref().map(|sample| sample.view))
                 .filter(|sample| after.is_none_or(|tick| sample.0 > tick))
         })
     }
@@ -2421,7 +2448,7 @@ impl WindowFrames<'_> {
         }
     }
 
-    fn observe(&self, size: [u32; 2]) {
+    fn observe(&self, size: [u32; 2], policy: Option<&FrameOutput>) {
         let Some(feedback) = &self.feedback else {
             return;
         };
@@ -2442,7 +2469,17 @@ impl WindowFrames<'_> {
                 .vehicle
                 .as_ref()
                 .and_then(|vehicle| vehicle.pending_relocation);
-            *sample = Some((self.clock.tick(), eye, target, size, motion, relocation));
+            let sequence = self.clock.tick();
+            let focus = policy
+                .filter(|output| output.set_terrain_focus != 0)
+                .map(|output| output.terrain_focus);
+            let view = policy
+                .filter(|output| output.view_tag != 0)
+                .map(|output| (output.view_tag, output.view_data));
+            *sample = Some(FeedbackSample {
+                frame: (sequence, eye, target, size, motion, relocation),
+                view: (sequence, eye, target, size, [ox, oz], focus, view),
+            });
         }
     }
 
@@ -2609,7 +2646,7 @@ impl WindowFrames<'_> {
             })?;
             feedback.publish_action(output);
         }
-        self.observe(size);
+        self.observe(size, policy.as_ref());
         self.report.events.clear();
         let update_ns = nanos(started.elapsed());
         let (systems, over_budget) = if self.debug {
