@@ -833,7 +833,13 @@ class Streamer(_Uploads):
 
     def drawn(self) -> set[tuple[int, int]]:
         """The cells drawn now, empty cells (build returned None) included."""
-        return set(self._drawn)
+        return self._drawn.keys() - self._fade_staged
+
+    def close(self):
+        if self._fade_receipt is not None:
+            self._native.stream_discard_results([self._fade_receipt])
+            self._finish_native_fade()
+        super().close()
 
     @property
     def settled(self) -> bool:
@@ -949,6 +955,9 @@ class QuadStreamer(_Uploads):
         self.in_flight, self.cache = 2 * self.builders, int(cache)
         self._todo: list = []  # the nodes to build next, most error on screen last
         self.crossfade = float(crossfade) if crossfade else None
+        self._native_crossfade = bool(self.crossfade and hasattr(self._native, "stream_transition"))
+        self._fade_staged = set()
+        self._fade_receipt = None
         self._fading: dict = {}  # node -> (handle, started, out): drawn while it fades in, or out once undrawn
         self.cell, self.origin, self.levels = float(cell), (int(origin[0]), int(origin[1])), int(levels)
         self.exists, self.error, self.tau, self.merge = exists, error, float(tau), float(merge)
@@ -1138,7 +1147,13 @@ class QuadStreamer(_Uploads):
         nothing: the last frame's answer stands."""
         self._focus_view = view
         got = self._tick()
-        if self._fading:
+        if self._fade_receipt is not None:
+            if self._native.stream_result(self._fade_receipt) is None:
+                return
+            self._finish_native_fade()
+            self._shown_for = None
+            self._quiet = False
+        elif self._fading:
             self._fade()
         fov, far, (_, viewport), _ = self._projection(include_far=True)
         still = (float(x), float(z), float(height), fov, far, viewport, self.tau)
@@ -1203,12 +1218,16 @@ class QuadStreamer(_Uploads):
             keep.update(visible)
         else:
             show_with_fallback = show
-        for n in [n for n in self._drawn if n not in show_with_fallback]:
-            self._undraw(n)
-        for n in ordered:
-            x0, z0, _ = self._box(n)
-            if self._draw(n, (x0, 0.0, z0)) is False:
-                break
+        native_cut_waiting = False
+        if self._native_crossfade:
+            native_cut_waiting = not self._publish_native_cut(show, show_with_fallback, ordered)
+        else:
+            for n in [n for n in self._drawn if n not in show_with_fallback]:
+                self._undraw(n)
+            for n in ordered:
+                x0, z0, _ = self._box(n)
+                if self._draw(n, (x0, 0.0, z0)) is False:
+                    break
 
         # The built nodes in use move to the end of _ready; past `cache` others, the least recently used go.
         for n in keep:
@@ -1222,6 +1241,7 @@ class QuadStreamer(_Uploads):
             self._note("dropped", n)
         # Quiet: the refinement settled, nothing builds, and every selected node is drawn.
         publishing = self._native is not None and (bool(self._results) or not show <= self._drawn.keys())
+        publishing = publishing or native_cut_waiting or self._fade_receipt is not None
         self._shown_for = None if publishing else selected
         self._shown_landed, self._waiting = landed, bool(wanted) or publishing
         self._quiet = not (self._queue or self._pass_started or self._pending or self._waiting)
@@ -1405,6 +1425,50 @@ class QuadStreamer(_Uploads):
         reach = np.arcsin(np.clip(r / np.maximum(dist, 1e-9), 0.0, 1.0))
         return (dist <= r) | (dist - r <= height) | (angle <= half + reach)
 
+    def _finish_native_fade(self):
+        self._fade_receipt = None
+        for node, (handle, _, _) in self._fading.items():
+            self._destroy(node, handle)
+        self._fading.clear()
+
+    def _publish_native_cut(self, show, fallback, ordered):
+        """Keep old coverage until all incoming cells are resident."""
+        for node in self._fade_staged - show:
+            self._undraw(node)
+        self._fade_staged.intersection_update(show)
+        for node in ordered:
+            x, z, _ = self._box(node)
+            if super()._draw(node, (x, 0.0, z)) is False:
+                return False
+            if node in self._drawn:
+                self._fade_staged.add(node)
+        if self._results or not show <= self._drawn.keys():
+            return False
+
+        outgoing = self._drawn.keys() - fallback
+        incoming = self._fade_staged & show
+
+        def members(nodes):
+            return [(draw.key, draw.version) for node in sorted(nodes)
+                    if (draw := self._drawn[node]) is not None and draw.parts]
+
+        fade_in, fade_out = members(incoming), members(outgoing)
+        if fade_in or fade_out:
+            receipt = next(self.engine._cell_versions)
+            if not self._native.stream_transition(receipt, fade_in, fade_out, self.crossfade):
+                return False
+            self._fade_receipt = receipt
+        self._fade_staged.difference_update(incoming)
+        for node in outgoing:
+            handle = self._drawn.pop(node)
+            self._note("undrawn", node)
+            if handle is not None:
+                if self._fade_receipt is None:
+                    self._destroy(node, handle)
+                else:
+                    self._fading[node] = (handle, 0.0, True)
+        return True
+
     @_deferred.deferred_in_pipeline(find=_streamer_engine)
     def _draw(self, c, pos):
         if not self.crossfade:
@@ -1422,7 +1486,7 @@ class QuadStreamer(_Uploads):
             self._fading[c] = (self._drawn[c], perf_counter(), False)
 
     def _undraw(self, c):
-        if self._closed or not self.crossfade or self._drawn.get(c) is None or c in self._results:
+        if self._native_crossfade or self._closed or not self.crossfade or self._drawn.get(c) is None or c in self._results:
             self._fading.pop(c, None)
             return super()._undraw(c)
         handle = self._drawn.pop(c)
@@ -1465,7 +1529,7 @@ class QuadStreamer(_Uploads):
     @property
     def settled(self) -> bool:
         """Nothing building or uploading, and every node the camera needs is drawn."""
-        return self._quiet and not self._fading
+        return self._quiet and not self._fading and self._fade_receipt is None
 
     def stats(self) -> dict:
         """held (built or building), drawn nodes by level, built, dropped, and the longest frame in ms."""

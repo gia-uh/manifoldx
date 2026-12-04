@@ -184,7 +184,7 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
         assert graphics.stream_result(1) is True
         old = engine.world.query("Transform").read()
         assert len(old.entities) == 2
-        np.testing.assert_array_equal(engine.world.query("Fade").read().numpy().ravel(), [0, 0])
+        np.testing.assert_array_equal(engine.world.query(Fade).read().numpy().ravel(), [0, 0])
         np.testing.assert_array_equal(old.numpy()[:, 0], [.25, .25])
         assert engine.last_frame["instances"] == 2
         assert submit_instances(2, 3)
@@ -386,5 +386,50 @@ def test_native_transition_starts_together_and_waits_for_both_versions(monkeypat
         assert graphics.stream_result(4) is True
         assert graphics.stream_remove(old, 1)
         assert frame(3.5) == [1, 1]
+    finally:
+        engine.close()
+
+
+def test_native_transition_renders_complementary_pixels(monkeypatch):
+    import numpy as np
+
+    from manifoldx import Transform
+    from manifoldx.components import Fade
+    from manifoldx.resources import StandardMaterial, cube
+
+    native = pytest.importorskip("manifoldx._core_native")
+    if not hasattr(native, "_NativeGraphics"):
+        pytest.skip("native renderer is unavailable")
+    monkeypatch.setenv("MANIFOLDX_CORE", "rust")
+    engine = Engine("Render streamed fades", width=64, height=64)
+    graphics = engine._graphics
+
+    def frame(time):
+        graphics.animation(time, (0, 0), [])
+        capture = graphics.capture(engine.world._native, 64, 64, None, None)
+        return np.frombuffer(capture["rgba"], dtype=np.uint8).reshape(64, 64, 4)
+
+    try:
+        engine.camera.set_pose((0, 0, 6), (0, 0, 0))
+        engine._register_component(Fade)
+        mesh = engine._mesh(cube(2, 2, 2))
+        transform = Transform().get_data(1).ravel().tolist()
+        old, new = (1, 0, 1, 0), (1, 0, 2, 0)
+        for key, version, color, fade in [(old, 1, "#ff0000", 1.0), (new, 2, "#00ff00", 0.0)]:
+            material = engine._material(StandardMaterial(color, faded=True))
+            assert graphics.stream_instances(key, version, mesh, material, (0, 0, 0),
+                                             transform, 0, [1.0, 1.0, 1.0], initial_fade=fade)
+        engine.render_frame(dt=0)
+        assert graphics.stream_result(1) and graphics.stream_result(2)
+        assert graphics.stream_transition(3, [(new, 2)], [(old, 1)], 0.25)
+
+        before, midpoint, after = (frame(t) for t in (1.0, 1.125, 1.25))
+        changed = np.any(before != after, axis=2)
+        assert changed.sum() > 100
+        from_old = np.all(midpoint == before, axis=2)
+        from_new = np.all(midpoint == after, axis=2)
+        assert np.all(from_old | from_new)
+        assert 0.45 < from_old[changed].mean() < 0.55
+        assert graphics.stream_result(3) is True
     finally:
         engine.close()
