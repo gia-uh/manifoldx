@@ -374,7 +374,7 @@ fn nanos(duration: Duration) -> u64 {
 fn call(callback: &Py<PyAny>, snapshot: Snapshot, access: &Access, state: &CallState) -> Completed {
     let start = Instant::now();
     let _entry = frame_probe::span(Site::Scheduler);
-    let batch = Python::attach(|py| {
+    let batch = crate::attach_python(|py| {
         let snapshot = Bound::new(
             py,
             FrameSnapshot {
@@ -396,7 +396,7 @@ fn call(callback: &Py<PyAny>, snapshot: Snapshot, access: &Access, state: &CallS
         let batch = commands.get().live.lock().unwrap().take().unwrap();
         result.map(|_| batch)
     });
-    let batch = batch.map_err(|error| Python::attach(|_| error.to_string()));
+    let batch = batch.map_err(|error| crate::attach_python(|_| error.to_string()));
     Completed {
         batch,
         ns: nanos(start.elapsed()),
@@ -486,7 +486,7 @@ impl Worker {
             }
             // Drop Python references while attached on this worker, never on the frame lane.
             let start = probe.then(Instant::now);
-            Python::attach(|py| callback.drop_ref(py));
+            crate::attach_python(|py| callback.drop_ref(py));
             start.map(|start| nanos(start.elapsed()))
         })?;
         Ok(Self {
@@ -698,7 +698,7 @@ impl Bridge {
             .sum();
         let start = Instant::now();
         let _entry = frame_probe::span(Site::Bridge);
-        Python::attach(|py| {
+        crate::attach_python(|py| {
             let result = (|| -> PyResult<_> {
                 let snapshot = Bound::new(
                     py,
@@ -868,7 +868,7 @@ impl Loop {
                 // before any other system, even when Python raises.
                 *self.owner.lock().unwrap() = world.take();
                 let entry = frame_probe::span(Site::Scheduler);
-                let result = Python::attach(|py| {
+                let result = crate::attach_python(|py| {
                     let clock = (clock.tick(), clock.time(), clock.dt());
                     callback
                         .call1(py, (clock, py.None()))
@@ -1725,7 +1725,7 @@ impl WindowFrames<'_> {
         }
         let events = std::mem::take(&mut self.events);
         let entry = frame_probe::span(Site::Begin);
-        let updates = Python::attach(|py| {
+        let updates = crate::attach_python(|py| {
             let elapsed = self.clock.time();
             let result = if self.realtime {
                 begin.call1(
@@ -1867,7 +1867,7 @@ impl WindowFrames<'_> {
         }
         if let Some((_, after)) = &self.application {
             let _entry = frame_probe::span(Site::Prepare);
-            Python::attach(|py| after.call0(py))
+            crate::attach_python(|py| after.call0(py))
                 .map_err(|error| RenderError::Window(error.to_string()))?;
         }
         self.report.events.clear();
@@ -1921,7 +1921,7 @@ impl DesktopApplication for WindowFrames<'_> {
     ) -> Result<bool, RenderError> {
         self.display = Some((info.clone(), renderer.adapter().to_json()));
         let entry = frame_probe::span(Site::Startup);
-        let active = Python::attach(|py| self.startup.call0(py)?.extract::<bool>(py))
+        let active = crate::attach_python(|py| self.startup.call0(py)?.extract::<bool>(py))
             .map_err(|error| RenderError::Window(error.to_string()))?;
         drop(entry);
         frame_probe::started();
@@ -2117,7 +2117,7 @@ impl DesktopApplication for WindowFrames<'_> {
         } else if matches!(name, "focus_lost" | "key_down" | "key_up") {
             let key = (name != "focus_lost").then_some(key);
             let _entry = frame_probe::span(Site::Input);
-            Python::attach(|py| self.keyboard.call1(py, (key, name == "key_down")))
+            crate::attach_python(|py| self.keyboard.call1(py, (key, name == "key_down")))
                 .map_err(|error| RenderError::Window(error.to_string()))?;
         }
         Ok(())

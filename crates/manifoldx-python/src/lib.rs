@@ -19,6 +19,19 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 mod contact;
 mod frames;
+
+// Record the attachment itself, including any wait before Python starts. The
+// thread-local probe counts owner-thread entries without counting workers.
+pub(crate) fn attach_python<F, R>(f: F) -> R
+where
+    F: for<'py> FnOnce(Python<'py>) -> R + pyo3::marker::Ungil,
+    R: pyo3::marker::Ungil,
+{
+    use manifoldx_core::frame_probe::{self, Site};
+    let _entry = frame_probe::span(Site::PythonAttach);
+    Python::attach(f)
+}
+
 mod graphics;
 mod gui;
 mod kernel;

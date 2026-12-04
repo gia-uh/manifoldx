@@ -447,7 +447,7 @@ pub(crate) fn compute_overrides(scene: &Mutex<Scene>) -> Result<HashMap<u32, u32
     {
         return Ok(HashMap::new());
     }
-    Python::attach(|py| {
+    crate::attach_python(|py| {
         let callbacks: Vec<_> = frame_probe::lock(scene, Site::SceneLock)
             .unwrap()
             .compute_callbacks
