@@ -321,7 +321,14 @@ class Mesh:
         """Get component data array for n entities."""
         # Register geometry if not already, or again after release() freed it
         if self._geometry_id is None or registry.get(self._geometry_id) is None:
-            self._geometry_id = registry.register(self._geometry)
+            geometry = self._geometry
+            from manifoldx.modeling.model import Model
+
+            if isinstance(geometry, Model):
+                geometry = geometry.to_geometry(getattr(self._material, "procedural", None))
+            elif hasattr(geometry, "to_geometry"):
+                geometry = geometry.to_geometry()
+            self._geometry_id = registry.register(geometry)
 
         # Create array with geometry_id repeated n times
         return np.full((n, 1), self._geometry_id, dtype=np.uint32)
