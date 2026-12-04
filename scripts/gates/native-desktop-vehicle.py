@@ -66,12 +66,13 @@ def worker(output, positive):
         load_policy = import_module(policy_module).frame_policy
         if os.environ.get("MANIFOLDX_FIXTURE_GUI"):
             layout = ((0, 0), (0, 0), False, (0, 0, 0, 0), 0, (200, 80), None)
-            appearance = ((0.1, 0.1, 0.1, 1), (0.7, 0.7, 0.7, 1), (0, 0, 0, 0), 0, 0)
+            appearance = ((0.1, 0.1, 0.1, 1), (1, 0, 0, 1), (0, 0, 0, 0), 0, 0)
+            paused = ((0, 1, 0, 1), *appearance[1:])
             slider = (3, None, 0.5, (0, 0), None)
             panel = (0, None, 0, (0, 0), None)
             engine._graphics.gui_page(1, [(10, None, layout, appearance, slider)], None, 1)
             engine._graphics.gui_page(2, [(20, None, layout, appearance, slider),
-                                         (21, None, layout, appearance, panel)], None, 1)
+                                         (21, None, layout, paused, panel)], None, 1)
             policy = load_policy(pages=(1, 2, 10, 20))
         else:
             policy = load_policy()
@@ -91,6 +92,16 @@ def worker(output, positive):
     engine.close()
 
 
+def wait_for_page(process, keyboard, channel):
+    start = time.monotonic()
+    while process.poll() is None and time.monotonic() - start < 5:
+        pixel = keyboard.pixel(130, 120)
+        if pixel[channel] > 170 and all(value < 70 for i, value in enumerate(pixel) if i != channel):
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"GUI page color channel {channel} did not present")
+
+
 def exercise(output, positive):
     gate = runpy.run_path(str(GATE))
     env = os.environ | {"MANIFOLDX_CORE": "rust", "MANIFOLDX_FRAME_PROBE": "1"}
@@ -102,9 +113,11 @@ def exercise(output, positive):
             try:
                 keyboard.key_w(True)
                 if os.environ.get("MANIFOLDX_FIXTURE_GUI"):
+                    wait_for_page(process, keyboard, 0)
                     keyboard.click(160, 120)
-                    time.sleep(0.12)
+                    wait_for_page(process, keyboard, 1)
                     keyboard.click(165, 125)
+                    wait_for_page(process, keyboard, 0)
             finally:
                 keyboard.close()
             assert process.wait(timeout=30) == 0

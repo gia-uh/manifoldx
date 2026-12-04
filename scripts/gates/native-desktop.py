@@ -156,6 +156,22 @@ class _Keyboard:
         )
         self.xlib.XSync(self.display, 0)
 
+    def pixel(self, x, y):
+        xlib = self.xlib
+        xlib.XGetImage.argtypes = [c.c_void_p, c.c_ulong, c.c_int, c.c_int,
+                                  c.c_uint, c.c_uint, c.c_ulong, c.c_int]
+        xlib.XGetImage.restype = c.c_void_p
+        xlib.XGetPixel.argtypes = [c.c_void_p, c.c_int, c.c_int]
+        xlib.XGetPixel.restype = c.c_ulong
+        xlib.XDestroyImage.argtypes = [c.c_void_p]
+        image = xlib.XGetImage(self.display, self.window, x, y, 1, 1, c.c_ulong(-1).value, 2)
+        assert image, "X11 could not read the presented pixel"
+        try:
+            pixel = xlib.XGetPixel(image, 0, 0)
+        finally:
+            xlib.XDestroyImage(image)
+        return (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
+
     def click(self, x, y):
         self.xlib.XWarpPointer.argtypes = [
             c.c_void_p, c.c_ulong, c.c_ulong, c.c_int, c.c_int,
