@@ -35,7 +35,7 @@ class _NativeGui:
         self._hud_panel = None
         self._hud_texts = []
 
-    def _describe(self, panels, scale, supersample, refresh, *, native_actions=False):
+    def _describe(self, panels, scale, supersample, refresh):
         declarations = []
         widgets = {}
         used_images = {}
@@ -79,7 +79,7 @@ class _NativeGui:
                     texture.id, image_size, style.get("flex") is not None,
                     style.get("uv") or (0, 0, 1, 1),
                 )
-            elif native_actions and isinstance(widget, Panel) and getattr(widget, "_is_gui_interactive", False):
+            elif isinstance(widget, Panel) and getattr(widget, "_is_gui_interactive", False):
                 kind = 7
             elif not isinstance(widget, Panel):
                 raise NotImplementedError(f"native GUI widget {type(widget).__name__}")
@@ -121,7 +121,7 @@ class _NativeGui:
         """Prepare immutable rows and retain their widget and texture handles."""
         gui = self._engine.gui
         scale = gui.effective_scale(viewport[1]) if gui.design_height else gui.scale * self.dpi
-        return self._describe(panels, scale, 1, False, native_actions=True)
+        return self._describe(panels, scale, 1, False)
 
     def prepare_page(self, id, panels):
         """Compile the same widgets used by a Python GUI into a native page."""
