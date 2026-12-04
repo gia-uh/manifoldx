@@ -2195,10 +2195,10 @@ struct FeedbackState {
 impl FeedbackState {
     fn publish_action(&self, output: &FrameOutput) {
         let id = output.action_id;
-        if let Ok(mut action) = self.action.try_lock()
-            && action.is_none()
-            && id > self.acknowledgement.load(Ordering::Acquire)
-        {
+        let Ok(mut action) = self.action.try_lock() else {
+            return;
+        };
+        if action.is_none() && id > self.acknowledgement.load(Ordering::Acquire) {
             *action = Some((id, output.action_kind, output.action_data));
         }
     }
