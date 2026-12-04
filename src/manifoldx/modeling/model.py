@@ -32,6 +32,7 @@ def _weld(mesh: Mesh, tolerance: float = 1e-6) -> Mesh:
         return mesh
     keys = np.round(np.asarray(mesh.positions, dtype=np.float64) / tolerance).astype(np.int64)
     unique, inverse = np.unique(keys, axis=0, return_inverse=True)
+    inverse = np.asarray(inverse).reshape(-1)
     positions = np.zeros((len(unique), 3), dtype=np.float64)
     counts = np.zeros(len(unique), dtype=np.int64)
     np.add.at(positions, inverse, np.asarray(mesh.positions, dtype=np.float64))
