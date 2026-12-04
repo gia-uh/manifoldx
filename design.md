@@ -21,7 +21,7 @@ A mesh without an explicit material uses a simple physically based (PBR) materia
 
 The startup handler runs once in Python. Each entity system is compiled to IR at registration and runs in Rust. From the end of startup through the last frame, this example requires zero synchronous entries into Python. `clock.time` is elapsed simulation time in seconds and `clock.dt` is the duration of the simulation step in seconds.
 
-```python {run}
+```python {run export=examples/hello_world_scene.py}
 import math
 import manifoldx as mx
 
@@ -57,7 +57,7 @@ A planet has a transform, motion, gravity and a mesh. A probe has a transform, m
 
 `scene.select(Motion)` selects every live `Motion`, including components created after the selector. Iteration yields a component with access to its owning entity. A selector may restrict its members with a compiled predicate, for example `scene.select(Gravity).where(lambda gravity: gravity.mass >= 2.0)`. Membership stays stable during one system step. If a selected component's owner lacks a field the system accesses, report the incompatible access at its source location when admitting it to the system.
 
-```python {run}
+```python {run export=examples/nbody_select.py}
 import math
 import random
 

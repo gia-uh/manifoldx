@@ -11,14 +11,6 @@ import numpy as np
 import pytest
 
 
-def _contract():
-    design = Path(__file__).resolve().parents[1] / "design.md"
-    code = design.read_text().split("## Hello World\n", 1)[1]
-    code = code.split("```python {run}\n", 1)[1].split("```", 1)[0]
-    assert len(code.splitlines()) == 27
-    return code
-
-
 def test_entity_system_rejects_unsupported_expression_at_registration(monkeypatch):
     pytest.importorskip("manifoldx._core_native")
     from manifoldx import Engine, modeling
@@ -74,8 +66,7 @@ def test_literal_contract_native_desktop(tmp_path, frames, time, inject):
     if sys.platform.startswith("linux") and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
         pytest.skip("requires a window server")
 
-    example = tmp_path / "hello.py"
-    example.write_text(_contract())
+    example = Path(__file__).resolve().parents[1] / "examples" / "hello_world_scene.py"
     driver = tmp_path / "check.py"
     driver.write_text(textwrap.dedent(f"""\
         import math
