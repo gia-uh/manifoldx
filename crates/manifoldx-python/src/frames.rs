@@ -4,7 +4,9 @@ use manifoldx_core::clock::{conflicts, Cadence, FrameClock};
 use manifoldx_core::ecs::{Compare, ComponentReadout, ComponentSchema, Scalar, Selection};
 use manifoldx_core::frame_probe::{self, Site};
 use manifoldx_core::kernel::Program;
-use manifoldx_core::runtime::{apply, Admission, Command, Control, Staged, MAX_COMMAND_BYTES};
+use manifoldx_core::runtime::{
+    apply, Admission, Command, Control, Runtime, Staged, VehicleController, MAX_COMMAND_BYTES,
+};
 use manifoldx_render::{
     desktop::{self, DesktopApplication, DesktopInfo, DesktopOptions, PresentedFrame},
     resident::{PositionSpec, ResidentKernel},
@@ -18,7 +20,8 @@ use manifoldx_render::{
     FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
 use pyo3::types::{PyTracebackMethods, PyTuple};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
@@ -1213,7 +1216,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1222,13 +1225,14 @@ impl FrameLoop {
         options: DesktopInput,
         registrations: Vec<Registration>,
         startup: Py<PyAny>,
-        keyboard: Py<PyAny>,
+        keyboard: Option<Py<PyAny>>,
         position: Option<PositionInput>,
         diagnostics: DesktopDiagnostics,
         application: Option<ApplicationInput>,
         debug: bool,
         pipelined: bool,
         realtime: bool,
+        vehicle: Option<DesktopVehicleInput>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1289,8 +1293,40 @@ impl FrameLoop {
             .map(|item| prepare(py, item))
             .collect::<PyResult<Vec<_>>>()?;
         *self.metrics.lock().unwrap() = None;
+        let vehicle = vehicle
+            .map(|(owner, handles, keymap, scale, limit)| {
+                let handles = handles.bind(py);
+                let ids = decode_handles_limited(py, handles, Some((1, 16)))?;
+                if ids.len() != 1
+                    || scale
+                        .iter()
+                        .any(|value| !value.is_finite() || *value <= 0.0)
+                {
+                    return Err(PyValueError::new_err(
+                        "vehicle display requires one entity and positive scale",
+                    ));
+                }
+                let max_steps = NonZeroU32::new(limit)
+                    .filter(|steps| steps.get() <= 120)
+                    .ok_or_else(|| {
+                        PyValueError::new_err("vehicle substep budget must be in 1..=120")
+                    })?;
+                let runtime = owner.get().take_for_desktop()?;
+                Ok(DesktopVehicle {
+                    owner,
+                    runtime: Some(runtime),
+                    controller: VehicleController::new(max_steps),
+                    target: ids[0],
+                    transform: None,
+                    scale,
+                    keymap,
+                    pressed: HashSet::new(),
+                })
+            })
+            .transpose()?;
         let mut frames = WindowFrames {
             owner: self,
+            vehicle,
             registrations: Some(registrations),
             startup,
             keyboard,
@@ -1680,11 +1716,89 @@ type DesktopDiagnostics = (bool, bool, bool, Option<(u32, u32)>);
 type ApplicationInput = (Py<PyAny>, Py<PyAny>);
 type WindowInput = (&'static str, String, [f64; 4], u16, Vec<&'static str>);
 
+type DesktopVehicleInput = (
+    Py<crate::vehicles::PyVehicleRuntime>,
+    Py<PyAny>,
+    [Vec<String>; 5],
+    [f32; 3],
+    u32,
+);
+
+struct DesktopVehicle {
+    owner: Py<crate::vehicles::PyVehicleRuntime>,
+    runtime: Option<Runtime>,
+    controller: VehicleController,
+    target: EntityId,
+    transform: Option<usize>,
+    scale: [f32; 3],
+    // Left, right, throttle, brake, handbrake. The application supplies the bindings.
+    keymap: [Vec<String>; 5],
+    pressed: HashSet<String>,
+}
+
+impl DesktopVehicle {
+    fn start(&mut self, world: &World) -> Result<(), RenderError> {
+        let column = world
+            .component_index("Transform")
+            .filter(|&index| {
+                world.schema(index).is_some_and(|schema| {
+                    schema.width == 10 && schema.element == manifoldx_core::ecs::ElementType::F32
+                })
+            })
+            .filter(|&index| matches!(world.is_member(index, self.target), Ok(true)))
+            .ok_or_else(|| {
+                RenderError::Window("vehicle display entity needs a Transform".into())
+            })?;
+        self.transform = Some(column);
+        Ok(())
+    }
+
+    fn update(&mut self, world: &mut World, dt: Duration) -> Result<(), RenderError> {
+        let [left, right, throttle, brake, handbrake] = self
+            .keymap
+            .each_ref()
+            .map(|keys| f64::from(u8::from(keys.iter().any(|key| self.pressed.contains(key)))));
+        let controls = manifoldx_core::vehicles::Controls {
+            steer: right - left,
+            throttle,
+            brake,
+            handbrake,
+        };
+        let runtime = self.runtime.as_mut().unwrap();
+        self.controller
+            .update(runtime, controls, dt)
+            .map_err(RenderError::Window)?;
+        let (position, rotation) = runtime.vehicle_pose().unwrap();
+        let row: Vec<_> = position
+            .into_iter()
+            .chain(rotation)
+            .map(|value| value as f32)
+            .chain(self.scale)
+            .collect();
+        world
+            .update_rows(
+                self.transform.unwrap(),
+                &[self.target],
+                ColumnData::F32(row),
+            )
+            .map_err(|error| RenderError::Window(error.to_string()))
+    }
+}
+
+impl Drop for DesktopVehicle {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            self.owner.get().return_from_desktop(runtime);
+        }
+    }
+}
+
 struct WindowFrames<'a> {
     owner: &'a FrameLoop,
+    vehicle: Option<DesktopVehicle>,
     registrations: Option<Vec<Prepared>>,
     startup: Py<PyAny>,
-    keyboard: Py<PyAny>,
+    keyboard: Option<Py<PyAny>>,
     application: Option<ApplicationInput>,
     events: Vec<WindowInput>,
     cursor: Option<[f64; 2]>,
@@ -1865,6 +1979,10 @@ impl WindowFrames<'_> {
                 )));
             }
         }
+        if let Some(vehicle) = &mut self.vehicle {
+            let world = self.world.as_mut().expect("desktop start owns the World");
+            vehicle.update(world, Duration::from_secs_f64(self.clock.dt()))?;
+        }
         if let Some((_, after)) = &self.application {
             let _entry = frame_probe::span(Site::Prepare);
             crate::attach_python(|py| after.call0(py))
@@ -1937,6 +2055,9 @@ impl DesktopApplication for WindowFrames<'_> {
             .begin(&registrations, None)
             .map_err(RenderError::Window)?;
         self.world = Some(world);
+        if let Some(vehicle) = &mut self.vehicle {
+            vehicle.start(self.world.as_ref().unwrap())?;
+        }
         if let Some(position) = self.position.take() {
             renderer.prepare_resident_positions()?;
             if registrations.iter().any(|(_, hz, reads, writes, participant)| {
@@ -2103,6 +2224,24 @@ impl DesktopApplication for WindowFrames<'_> {
             }
             _ => return Ok(()),
         };
+        if let Some(vehicle) = &mut self.vehicle {
+            match name {
+                "focus_lost" => vehicle.pressed.clear(),
+                "key_down"
+                    if vehicle
+                        .keymap
+                        .iter()
+                        .flatten()
+                        .any(|binding| binding == &key) =>
+                {
+                    vehicle.pressed.insert(key.clone());
+                }
+                "key_up" => {
+                    vehicle.pressed.remove(&key);
+                }
+                _ => {}
+            }
+        }
         if self.application.is_some() {
             let modifiers = [
                 (ModifiersState::SHIFT, "Shift"),
@@ -2117,8 +2256,10 @@ impl DesktopApplication for WindowFrames<'_> {
         } else if matches!(name, "focus_lost" | "key_down" | "key_up") {
             let key = (name != "focus_lost").then_some(key);
             let _entry = frame_probe::span(Site::Input);
-            crate::attach_python(|py| self.keyboard.call1(py, (key, name == "key_down")))
-                .map_err(|error| RenderError::Window(error.to_string()))?;
+            if let Some(keyboard) = &self.keyboard {
+                crate::attach_python(|py| keyboard.call1(py, (key, name == "key_down")))
+                    .map_err(|error| RenderError::Window(error.to_string()))?;
+            }
         }
         Ok(())
     }

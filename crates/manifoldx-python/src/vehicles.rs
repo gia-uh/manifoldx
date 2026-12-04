@@ -418,6 +418,25 @@ pub struct PyVehicleRuntime {
     control: Control,
 }
 
+impl PyVehicleRuntime {
+    pub(crate) fn take_for_desktop(&self) -> PyResult<Runtime> {
+        let mut slot = self
+            .runtime
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("vehicle runtime lock poisoned"))?;
+        let runtime = slot
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("vehicle runtime is running or closed"))?;
+        runtime.begin().map_err(PyRuntimeError::new_err)?;
+        Ok(slot.take().unwrap())
+    }
+
+    pub(crate) fn return_from_desktop(&self, mut runtime: Runtime) {
+        runtime.end();
+        *self.runtime.lock().unwrap() = Some(runtime);
+    }
+}
+
 #[pymethods]
 impl PyVehicleRuntime {
     #[new]

@@ -6,10 +6,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::ecs::{
-    ColumnData, ComponentPayload, ComponentReadout, EntityId, MAX_COMPONENT_WIDTH, Scalar,
-    Selection, World,
+    ColumnData, ComponentPayload, ComponentReadout, EntityId, Scalar, Selection, World,
+    MAX_COMPONENT_WIDTH,
 };
-use crate::vehicles::{Controls, DT, Sim};
+use crate::vehicles::{Controls, Sim, DT};
 
 /// Maximum owned input or selected readback bytes per operation.
 pub const MAX_COMMAND_BYTES: usize = 4 * 1024 * 1024;
@@ -826,6 +826,10 @@ impl Runtime {
     pub fn vehicle_state(&self) -> Option<crate::vehicles::Snapshot> {
         self.vehicle.as_ref().map(|vehicle| vehicle.sim.snapshot())
     }
+    pub fn vehicle_pose(&self) -> Option<([f64; 3], [f64; 4])> {
+        self.vehicle.as_ref().map(|vehicle| vehicle.sim.pose())
+    }
+
     fn vehicle_mut(&mut self) -> Result<&mut Sim, String> {
         self.vehicle
             .as_mut()
@@ -1446,7 +1450,7 @@ mod tests {
     #[test]
     fn invalid_vehicle_dt_and_a_recycled_target_gets_only_linear_motion() {
         use crate::vehicles::sim::test_car;
-        use crate::vehicles::{DT, Ground, Sim};
+        use crate::vehicles::{Ground, Sim, DT};
 
         let mut w = World::new(2).unwrap();
         let position = w.register("position", ElementType::F32, 3).unwrap();
