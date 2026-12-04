@@ -64,5 +64,7 @@ intersections between cell interiors in this representation. Edge- or
 vertex-only solid contacts can still form nonmanifold shells, which the
 combined-shell audit rejects. The audit is intended for canonical
 lattice indices. Curved footprints are sampled at the chosen grid spacing.
-Independently simplified LOD boundaries and arbitrary polygonal bores are
-outside this demo's supported geometry.
+The demo alternates full-resolution tiles with coarse bare terrain tiles.
+`shell_coarse_terrain` simplifies eligible 2×2 patches, keeping every
+perimeter vertex and all engineered bands. Independently resampled station
+grids and arbitrary polygonal bores are outside this geometry contract.

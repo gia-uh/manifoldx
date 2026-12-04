@@ -153,6 +153,26 @@ impl City {
         Ok(faces)
     }
 
+    pub fn mixed_lod(&self) -> Result<Vec<Face>, String> {
+        const STEP: usize = 17;
+        let [nx, _, nz] = self.lattice.dimensions();
+        let mut faces = Vec::new();
+        for (row, z) in (0..nz).step_by(STEP).enumerate() {
+            for (col, x) in (0..nx).step_by(STEP).enumerate() {
+                let columns = x..(x + STEP).min(nx);
+                let rows = z..(z + STEP).min(nz);
+                let tile = if (row + col) % 2 == 0 {
+                    self.lattice
+                        .shell_coarse_terrain(&self.cells, columns, rows, GROUND)?
+                } else {
+                    self.lattice.shell(&self.cells, columns, rows)?
+                };
+                faces.extend(tile);
+            }
+        }
+        Ok(faces)
+    }
+
     pub fn check(&self, faces: &[Face]) -> Result<(), String> {
         let audit = self.lattice.audit(faces);
         if faces.is_empty() || audit != ShellAudit::default() {
@@ -383,6 +403,15 @@ mod tests {
         tiled.sort_unstable_by_key(|face| face.vertices);
         assert_eq!(tiled, monolithic);
         city.check(&tiled).unwrap();
+    }
+
+    #[test]
+    fn mixed_lod_tiles_preserve_the_combined_shell_and_clearance() {
+        let city = City::new(false).unwrap();
+        let mixed = city.mixed_lod().unwrap();
+        let fine = city.stitched(17, 29).unwrap();
+        assert!(mixed.len() < fine.len());
+        city.check(&mixed).unwrap();
     }
 
     #[test]

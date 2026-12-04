@@ -85,6 +85,29 @@ impl Lattice {
         columns: Range<usize>,
         rows: Range<usize>,
     ) -> Result<Vec<Face>, String> {
+        self.extract(cells, columns, rows, None)
+    }
+
+    /// Coarsen fully exposed, matching 2×2 patches on the top of the base
+    /// band. Each patch keeps all eight perimeter vertices. Other bands and
+    /// all chunk boundary segments retain the full station resolution.
+    pub fn shell_coarse_terrain(
+        &self,
+        cells: &[Cell],
+        columns: Range<usize>,
+        rows: Range<usize>,
+        terrain_surface: u16,
+    ) -> Result<Vec<Face>, String> {
+        self.extract(cells, columns, rows, Some(terrain_surface))
+    }
+
+    fn extract(
+        &self,
+        cells: &[Cell],
+        columns: Range<usize>,
+        rows: Range<usize>,
+        coarse_terrain: Option<u16>,
+    ) -> Result<Vec<Face>, String> {
         let [nx, ny, nz] = self.dimensions();
         if cells.len() != nx * ny * nz {
             return Err(format!(
@@ -104,6 +127,50 @@ impl Lattice {
         let cell = |x, y, z| cells[(z * nx + x) * ny + y];
         let vertex = |x, y, z| (z * self.x.len() + x) * self.levels + y;
         let mut faces = Vec::new();
+        let tile_width = columns.len();
+        let tile_start = (columns.start, rows.start);
+        let mut coarse = vec![false; tile_width * rows.len()];
+        let tile_index = |x, z| (z - tile_start.1) * tile_width + x - tile_start.0;
+        if let Some(surface) = coarse_terrain {
+            for z in (rows.start..rows.end - 1).step_by(2) {
+                for x in (columns.start..columns.end - 1).step_by(2) {
+                    let patch = [(x, z), (x + 1, z), (x, z + 1), (x + 1, z + 1)];
+                    if !patch.iter().all(|&(i, j)| {
+                        cell(i, 0, j).is_some_and(|s| s[3] == surface)
+                            && (1..ny).all(|y| cell(i, y, j).is_none())
+                    }) {
+                        continue;
+                    }
+                    for (i, j) in patch {
+                        coarse[tile_index(i, j)] = true;
+                    }
+                    let ring = [
+                        (x, z),
+                        (x, z + 1),
+                        (x, z + 2),
+                        (x + 1, z + 2),
+                        (x + 2, z + 2),
+                        (x + 2, z + 1),
+                        (x + 2, z),
+                        (x + 1, z),
+                    ]
+                    .map(|(i, j)| vertex(i, 1, j));
+                    for tri in [
+                        [7, 0, 1],
+                        [1, 2, 3],
+                        [3, 4, 5],
+                        [5, 6, 7],
+                        [1, 3, 5],
+                        [1, 5, 7],
+                    ] {
+                        faces.push(Face {
+                            vertices: tri.map(|i| ring[i]),
+                            surface,
+                        });
+                    }
+                }
+            }
+        }
         for z in rows {
             for x in columns.clone() {
                 for y in 0..ny {
@@ -139,7 +206,7 @@ impl Lattice {
                     .into_iter()
                     .enumerate()
                     {
-                        if exposed[side] {
+                        if exposed[side] && !(side == 3 && y == 0 && coarse[tile_index(x, z)]) {
                             for vertices in [[p, q, r], [p, r, s]] {
                                 faces.push(Face {
                                     vertices,

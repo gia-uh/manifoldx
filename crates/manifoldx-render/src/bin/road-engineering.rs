@@ -53,11 +53,21 @@ fn run() -> Result<(), String> {
             faces.remove(0);
             return city.check(&faces);
         }
-        [flag] if flag == "--check" || flag == "--seal-portal" => return city.check(&faces),
+        [flag] if flag == "--check" => {
+            city.check(&faces)?;
+            let mixed = city.mixed_lod()?;
+            println!(
+                "Mixed terrain LOD removes {} triangles",
+                faces.len() - mixed.len()
+            );
+            return city.check(&mixed);
+        }
+        [flag] if flag == "--seal-portal" => return city.check(&faces),
         [] | [_, _] | [_] => {}
         _ => return Err("unsupported arguments; see --help".into()),
     }
 
+    let faces = city.mixed_lod()?;
     let mut app = Inspector::new(&city, &faces).map_err(|e| e.to_string())?;
     match args.as_slice() {
         [flag, out] if flag == "--capture" => {
