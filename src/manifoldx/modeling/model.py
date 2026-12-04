@@ -46,7 +46,7 @@ def _closed_positive(mesh: Mesh) -> Mesh:
     """Orient and weld a generated closed surface, rejecting empty output."""
     mesh = _weld(mesh).recompute_normals()
     if _signed_volume(mesh) < 0:
-        mesh = Mesh(positions=mesh.positions, faces=mesh.faces[:, ::-1], normals=mesh.normals)
+        mesh = Mesh(positions=mesh.positions, faces=mesh.faces[:, ::-1]).recompute_normals()
     if not len(mesh.faces):
         raise ValueError("the generated surface is empty")
     return mesh

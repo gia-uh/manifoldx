@@ -79,6 +79,31 @@ def test_bevel_rejects_a_radius_that_consumes_a_side():
         Model.box(width=1, height=0.1, depth=1).bevel(0.06)
 
 
+def test_revolved_surfaces_face_outward():
+    column = _column().mesh()
+    p = np.asarray(column.positions)
+    n = np.asarray(column.normals)
+    radius = np.linalg.norm(p[:, [0, 2]], axis=1)
+    radial = p[:, [0, 2]] / (radius[:, None] + 1e-12)
+    wall = (np.abs(p[:, 1] - 0.3) < 0.03) & (radius > 0.19)
+    assert ((n[wall][:, [0, 2]] * radial[wall]).sum(axis=1)).mean() > 0.9
+    bottom = p[:, 1] < 0.001
+    assert n[bottom].mean(axis=0)[1] < -0.9
+    top = p[:, 1] > 2.649
+    assert n[top].mean(axis=0)[1] > 0.9
+
+    pot = _pot().mesh()
+    p = np.asarray(pot.positions)
+    n = np.asarray(pot.normals)
+    radius = np.linalg.norm(p[:, [0, 2]], axis=1)
+    radial = p[:, [0, 2]] / (radius[:, None] + 1e-12)
+    band = np.abs(p[:, 1] - 0.3) < 0.02
+    outer = band & (radius > 0.19)
+    inner = band & (radius < 0.17)
+    assert ((n[outer][:, [0, 2]] * radial[outer]).sum(axis=1)).mean() > 0.9
+    assert ((n[inner][:, [0, 2]] * radial[inner]).sum(axis=1)).mean() < -0.9
+
+
 def test_revolved_column_uses_single_axis_vertices():
     mesh = _column().mesh()
     positions = np.asarray(mesh.positions)
