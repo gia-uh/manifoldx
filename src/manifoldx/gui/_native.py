@@ -38,7 +38,7 @@ class _NativeGui:
     def _describe(self, panels, scale, supersample, refresh, *, native_actions=False):
         declarations = []
         widgets = {}
-        used_images = set()
+        used_images = {}
         self.getter_calls = 0
 
         # Pass recursion explicitly so each frame's GUI tree is freed by reference counting.
@@ -109,7 +109,7 @@ class _NativeGui:
         if getattr(engine, "_debug_hud", False):
             panels.append(self._hud(engine))
         declarations, widgets, used_images = self._describe(panels, scale, supersample, refresh)
-        self._images = {key: handle for key, handle in self._images.items() if key in used_images}
+        self._images = used_images
         engine._graphics.gui_tree(
             declarations, (engine.w * supersample, engine.h * supersample),
             scale * supersample, engine.gui.exact_colors,
@@ -135,19 +135,18 @@ class _NativeGui:
         accepted = feed.publish(id, rows, *style)
         if accepted:
             self._retain_page(id, widgets, images)
-        active = set(images)
-        for _, handles, previous in self._native_pages.values():
+        active = dict(images)
+        for _, handles, previous in self._native_pages.copy().values():
             active.update(handles)
             if previous:
                 active.update(previous[1])
-        self._images = {key: handle for key, handle in self._images.items() if key in active}
+        self._images = active
         return accepted
 
     def _retain_page(self, id, widgets, images):
         # A page may be inactive for several frames and still reference images.
-        handles = {key: self._images[key] for key in images}
         previous = self._native_pages.get(id)
-        self._native_pages[id] = (widgets, handles, None if previous is None else previous[:2])
+        self._native_pages[id] = (widgets, images, None if previous is None else previous[:2])
 
     def _hud(self, engine):
         """The `--debug` overlay: native GUI paint and font, outside engine.gui."""
@@ -194,7 +193,7 @@ class _NativeGui:
             if not self._engine._owns_texture(handle):
                 raise ValueError("GUI texture belongs to a different or closed graphics owner")
             key = ("texture", handle.id)
-            used.add(key)
+            used[key] = handle
             self._images[key] = handle
             return handle
         from PIL import Image as PillowImage
@@ -202,11 +201,13 @@ class _NativeGui:
 
         pixels = tuple(min(4096, max(1, round(v * scale))) for v in size)
         key = (widget.svg_digest, *pixels)
-        used.add(key)
-        if key not in self._images:
+        handle = self._images.get(key)
+        if handle is None:
             rgba = rasterize_digest(widget.svg_data, widget.svg_digest, *pixels)
-            self._images[key] = self._engine._upload_native_albedo(PillowImage.fromarray(rgba), None)
-        return self._images[key]
+            handle = self._engine._upload_native_albedo(PillowImage.fromarray(rgba), None)
+            self._images[key] = handle
+        used[key] = handle
+        return handle
 
     def _interaction_widgets(self):
         page = self._engine._hosted_gui_page
