@@ -2269,9 +2269,7 @@ impl WindowFrames<'_> {
             vehicle.update(
                 world,
                 Duration::from_secs_f64(self.clock.dt()),
-                frame_probe::lock(&self.scene, Site::SceneLock)
-                    .unwrap()
-                    .origin,
+                origin,
                 policy.as_ref(),
             )?;
         }
