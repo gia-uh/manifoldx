@@ -1,26 +1,21 @@
 //! Private binding for the native quadtree cut selection.
 //!
-//! This exposes `manifoldx_core::streaming::cut` as `_CutSelector`, a testable
-//! seam beside the Python streamer. The production `QuadStreamer` still runs
-//! its own selector; nothing here is on the frame path yet. A caller builds a
-//! selector once from the tree's per-level existing-node keys, then calls
-//! `select` with one camera per frame. The cut comes back as packed `u32`
-//! triples `(level, a, b)` in a `bytes`, which NumPy reads without an
-//! intermediate Python object per node.
-//!
-//! The tree is data: levels, cell size, origin, existing keys per level and one
-//! error per level. No Cuba, OSM, DEM or file-format knowledge crosses this
-//! boundary.
+//! A caller supplies the immutable tree once, then selects cuts and plans
+//! coverage using the frame's selected, drawable and previously drawn nodes.
 
 use std::collections::BTreeSet;
 use std::slice;
 use std::sync::Mutex;
 
+use manifoldx_core::streaming::coverage;
 use manifoldx_core::streaming::cut::{Camera, Node, Rules, Selector, Tree};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+
+type NodeKey = (u32, u32, u32);
+type CoverageKeys = (Vec<NodeKey>, Vec<NodeKey>, Vec<NodeKey>);
 
 fn keys(arg: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
     if let Ok(buffer) = arg.extract::<PyBuffer<u64>>() {
@@ -60,6 +55,38 @@ fn finite(name: &str, value: f64) -> PyResult<()> {
 
 #[pymethods]
 impl PyCutSelector {
+    fn plan_coverage(
+        &self,
+        selected: Vec<NodeKey>,
+        drawable: Vec<NodeKey>,
+        drawn: Vec<NodeKey>,
+        x: f64,
+        z: f64,
+        root_fallback: bool,
+    ) -> CoverageKeys {
+        let nodes = |keys: Vec<NodeKey>| {
+            keys.into_iter()
+                .map(|(level, a, b)| Node::new(level, a, b))
+                .collect::<Vec<_>>()
+        };
+        let selector = self.inner.lock().unwrap();
+        let coverage = coverage::plan(
+            selector.tree(),
+            &nodes(selected),
+            &nodes(drawable),
+            &nodes(drawn),
+            x,
+            z,
+            root_fallback,
+        );
+        let keys = |nodes: Vec<Node>| nodes.into_iter().map(Node::tuple).collect();
+        (
+            keys(coverage.show),
+            keys(coverage.wanted),
+            keys(coverage.parked),
+        )
+    }
+
     /// Build a selector from the tree's geometry and its existing nodes.
     ///
     /// `exists_keys` is a flat `uint64` array of `(a << 32) | b` keys, grouped

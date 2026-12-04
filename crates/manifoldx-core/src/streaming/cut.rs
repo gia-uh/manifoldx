@@ -26,9 +26,7 @@
 //! spent, and carries the rest of the queue to the next call. The first call is
 //! always unbudgeted, matching the Python streamer's first frame.
 //!
-//! This is selection only. Building nodes, planning the drawn set while
-//! replacements are missing, uploading, crossfading and retiring are separate
-//! operations and stay on the Python side for now.
+//! Drawing coverage is a separate operation in the coverage module.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};

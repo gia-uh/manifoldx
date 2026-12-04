@@ -199,3 +199,54 @@ def test_the_native_budget_must_be_finite_and_non_negative():
     with pytest.raises(ValueError, match="budget_ms"):
         selector.select(frame.x, frame.z, frame.height, frame.fov, frame.far, frame.viewport,
                         frame.tau, frame.merge, budget_ms=float("nan"))
+
+
+@pytest.mark.parametrize("native_engine", [False, True])
+def test_native_coverage_matches_python_across_terrain_transitions(native_engine):
+    root, parent, other = (2, 0, 0), (1, 0, 0), (1, 1, 1)
+    a, b, c = (0, 0, 0), (0, 0, 1), (0, 1, 0)
+    tree = H.KeyTree(2, 10.0, (-2, 3), [{a[1:], b[1:], c[1:]}, {parent[1:], other[1:]},
+                                        {root[1:]}], [0.0, 10.0, 20.0])
+    streamer = H.PythonCut(tree, 0.0).streamer
+    selector = H.RustCut(tree, 0.0).native
+    if not hasattr(selector, "plan_coverage"):
+        pytest.skip("rebuild the extension with coverage planning")
+    streamer._native = object() if native_engine else None
+    streamer.engine._device = object()
+    streamer.focus_radius = 20.0
+    streamer.engine.w, streamer.engine.h = 800, 600
+    streamer.engine.camera.position = np.array([0.0, 50.0, 40.0])
+    streamer.engine.camera.target = np.array([0.0, 0.0, 40.0])
+    cases = [
+        # Cold start at the inclusive root edge, then just outside it.
+        ([b, a, other], [], [], [], 20.0, True),
+        ([b, a, other], [root, a, b], [root, a], [], 20.0, True),
+        ([b, a, other], [root, a, b], [root, a], [], 20.01, True),
+        ([b, a, other], [root, a, b], [root, a], [], 20.0, False),
+        # Cull a sibling at the far plane, then wait for its GPU upload.
+        ([a], [parent, a, b], [parent, a], [], 0.0, True),
+        ([b, a], [parent, a, b], [parent, a], [], 0.0, True),
+        ([b, a], [parent, a, b], [parent, a, b], [], 0.0, True),
+        # Zoom reversal keeps the previous children in insertion order.
+        ([parent], [], [], [c, a], 0.0, True),
+        ([parent, other], [parent, other], [parent], [c, a], 0.0, True),
+        # Ready None payloads count as drawable even without GPU state.
+        ([parent], [parent], [], [c, a], 0.0, True),
+        ([root], [], [], [c, a], 0.0, True),
+        ([], [], [], [c, a], 0.0, True),
+    ]
+    for selected, ready, gpu, drawn, x, fallback in cases:
+        streamer._selected = set(selected)
+        streamer.root_fallback = fallback
+        streamer._ready = dict.fromkeys(ready, object())
+        if ready == [parent]:
+            streamer._ready[parent] = None
+        streamer._gpu = {node: {"done": True} for node in gpu}
+        streamer._drawn = dict.fromkeys(drawn)
+        expected = streamer._plan_coverage_python(selected, x, 70.0)
+        got = streamer._plan_coverage_native(selector.plan_coverage, selected, x, 70.0)
+        assert got == expected
+        streamer._cut_selector = None
+        prioritized = streamer._plan(selected, x, 70.0, 50.0)
+        streamer._cut_selector = selector
+        assert streamer._plan(selected, x, 70.0, 50.0) == prioritized
