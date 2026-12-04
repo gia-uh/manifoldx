@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
-import time
 
 import numpy as np
 
@@ -61,11 +60,7 @@ def exercise(output, positive):
             window = gate["window_id"](process, TITLE)
             keyboard = gate["_Keyboard"](window)
             try:
-                for _ in range(8):
-                    if process.poll() is not None:
-                        break
-                    keyboard.key_w(True)
-                    time.sleep(0.06)
+                keyboard.key_w(True)
             finally:
                 keyboard.close()
             assert process.wait(timeout=30) == 0
