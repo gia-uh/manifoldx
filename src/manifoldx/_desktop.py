@@ -244,6 +244,9 @@ class _Scene:
         self.name = name
         self.camera = Camera()
         self._startup = []
+        self._selections = []
+        self._owners = {}
+        self._geometry = {}
         self._setting_up = False
 
     def _require_setup(self):
@@ -264,29 +267,79 @@ class _Scene:
 
         return register
 
-    def spawn(self, geometry, *, color, position):
-        self._require_setup()
+    def select(self, component):
+        """Declare a live collection of the given component type."""
+        from manifoldx.compute._selection import _SceneSelection
+
+        if not isinstance(component, type) or not issubclass(component, (Component, Transform, Mesh)):
+            raise TypeError("scene.select requires a component class")
+        if issubclass(component, Component):
+            self._engine._register_component(component)
+        return _SceneSelection(self, component)
+
+    def spawn(self, geometry, *, color=None, position=None):
+        """Spawn a named entity or a single mesh with a transform."""
         from manifoldx.modeling import Mesh as Geometry
+        from manifoldx.resources import PBR
+
+        self._require_setup()
+        if isinstance(geometry, Entity) and geometry._owner is None:
+            if color is not None or position is not None:
+                raise TypeError("named entities provide their own components")
+            fields = {
+                name: kind for name, kind in get_type_hints(type(geometry)).items()
+                if name not in Entity.__annotations__
+            }
+            provided = geometry._components
+            unknown = provided.keys() - fields.keys()
+            if unknown:
+                raise TypeError(f"unknown entity components: {', '.join(sorted(unknown))}")
+            components = []
+            for name, kind in fields.items():
+                if name not in provided and kind is Mesh:
+                    continue
+                value = provided.get(name)
+                if type(value) is not kind or not isinstance(value, (Transform, Mesh, Component)):
+                    raise TypeError(f"entity component {name!r} must be {kind.__name__}")
+                if isinstance(value, Mesh):
+                    shape = value._geometry
+                    if isinstance(shape, Geometry):
+                        key = id(shape)
+                        if key not in self._geometry:
+                            self._geometry[key] = (shape, shape.to_geometry())
+                        shape = self._geometry[key][1]
+                    components.append(Mesh(shape))
+                    if value._material is not None:
+                        components.append(Material(value._material))
+                else:
+                    components.append(value)
+            identity = self._engine.spawn(*components)._entities[0]
+            self._owners[identity] = {name: fields[name] for name in provided}
+            return identity
 
         if not isinstance(geometry, Geometry):
-            raise TypeError("scene.spawn requires modeling geometry")
-        named = {"blue": "#0000ff", "red": "#ff0000", "green": "#008000"}
-        if isinstance(color, str):
-            color = named.get(color, color)
-        handle = self._engine.spawn(
-            Mesh(geometry.to_geometry()), Material(StandardMaterial(color=color)), Transform(pos=position)
-        )
-        return _SceneEntity(self, handle._entities[0])
+            raise TypeError("scene.spawn requires an Entity or modeling geometry")
+        components = [Mesh(geometry.to_geometry()), Transform(pos=position)]
+        if color is not None:
+            components.append(Material(PBR(color=color)))
+        identity = self._engine.spawn(*components)._entities[0]
+        self._owners[identity] = {"transform": Transform, "mesh": Mesh}
+        return _SceneEntity(self, identity)
 
     def _setup(self, event):
         self._setting_up = True
         try:
             for callback in self._startup:
                 callback(event)
+            for selection, function in self._selections:
+                selection._register(function)
             self._engine.camera = self.camera
         finally:
             self._setting_up = False
             self._startup.clear()
+            self._selections.clear()
+            self._owners.clear()
+            self._geometry.clear()
 
 
 class _NativeEngine:

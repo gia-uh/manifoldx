@@ -2552,6 +2552,13 @@ def phong(color, shininess: float = 32.0):
     return PhongMaterial(color, shininess)
 
 
+def PBR(*, color, roughness=0.5, metallic=0.0):
+    """Create the scene's physically based material."""
+    if isinstance(color, str):
+        color = {"blue": "#0000ff", "green": "#008000", "red": "#ff0000"}.get(color, color)
+    return StandardMaterial(color=color, roughness=roughness, metallic=metallic)
+
+
 def standard(color, roughness: float = 0.5, metallic: float = 0.0) -> StandardMaterial:
     """Create PBR material."""
     return StandardMaterial(color, roughness, metallic)

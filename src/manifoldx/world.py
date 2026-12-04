@@ -8,13 +8,20 @@ from struct import iter_unpack, pack
 from threading import current_thread, local, main_thread
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class Entity:
     """An entity identity tied to one World and one slot generation."""
 
     slot: int
     generation: int
     _owner: object = field(repr=False)
+    _components: dict = field(repr=False, compare=False, hash=False)
+
+    def __init__(self, slot=None, generation=None, _owner=None, **components):
+        object.__setattr__(self, "slot", slot)
+        object.__setattr__(self, "generation", generation)
+        object.__setattr__(self, "_owner", _owner)
+        object.__setattr__(self, "_components", components)
 
 
 @dataclass(frozen=True, slots=True)

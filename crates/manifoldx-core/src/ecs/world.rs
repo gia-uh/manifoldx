@@ -1675,3 +1675,33 @@ impl World {
         Ok(ids.len())
     }
 }
+
+impl World {
+    pub(crate) fn selection_field(
+        &self, id: EntityId, component: usize, offset: usize, width: usize,
+    ) -> Result<&[f32], &'static str> {
+        let column = self.columns.get(component).ok_or("unknown selection column")?;
+        let ColumnData::F32(data) = &column.data else {
+            return Err("selection field requires an f32 column");
+        };
+        let stride = column.schema.width as usize;
+        if offset + width > stride || !column.is_member(id.slot()) {
+            return Err("selection field is outside a member row");
+        }
+        let start = id.slot() as usize * stride + offset;
+        Ok(&data[start..start + width])
+    }
+
+    pub(crate) fn write_selection_field(
+        &mut self, id: EntityId, component: usize, offset: usize, value: &[f32],
+    ) -> Result<(), &'static str> {
+        self.selection_field(id, component, offset, value.len())?;
+        let column = &mut self.columns[component];
+        let ColumnData::F32(data) = &mut column.data else { unreachable!() };
+        let start = id.slot() as usize * column.schema.width as usize + offset;
+        data[start..start + value.len()].copy_from_slice(value);
+        self.version += 1;
+        column.version = self.version;
+        Ok(())
+    }
+}

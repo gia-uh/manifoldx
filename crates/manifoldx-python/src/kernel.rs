@@ -31,5 +31,28 @@ impl KernelProgram {
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<KernelProgram>()
+    module.add_class::<KernelProgram>()?;
+    module.add_class::<SelectionProgram>()
+}
+
+#[pyclass(frozen, name = "_SelectionProgram")]
+pub(crate) struct SelectionProgram(pub Arc<manifoldx_core::selection::Program>);
+
+type Query = (usize, Vec<(usize, usize, String, (Option<f32>, Option<u32>))>);
+
+#[pymethods]
+impl SelectionProgram {
+    #[new]
+    fn new(
+        queries: Vec<Query>,
+        code: Vec<manifoldx_core::selection::Word>,
+        requirements: Vec<(usize, usize, String)>,
+    ) -> PyResult<Self> {
+        let queries = queries.into_iter().map(|(column, predicates)| {
+            super::frames::selection(column, predicates)
+        }).collect::<PyResult<_>>()?;
+        let program = manifoldx_core::selection::Program::decode(queries, code, requirements)
+            .map_err(PyValueError::new_err)?;
+        Ok(Self(Arc::new(program)))
+    }
 }

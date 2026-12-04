@@ -54,10 +54,27 @@ type Predicate = (usize, usize, String, (Option<f32>, Option<u32>));
 type Registration = (String, Option<f64>, Vec<usize>, Vec<usize>, Py<PyAny>);
 type Prepared = (String, Option<f64>, Vec<usize>, Vec<usize>, Participant);
 
+enum CpuProgram {
+    Entity(usize, Arc<Program>),
+    Selection(Arc<manifoldx_core::selection::Program>),
+}
+
+impl CpuProgram {
+    fn dispatch(&self, world: &mut World, clock: &FrameClock) -> Result<usize, String> {
+        let dt = clock.dt() as f32;
+        let time = (clock.time() + clock.dt()) as f32;
+        match self {
+            Self::Entity(column, program) => program.dispatch_at(world, *column, dt, time)
+                .map_err(|error| error.to_string()),
+            Self::Selection(program) => program.dispatch(world, dt, time),
+        }
+    }
+}
+
 enum Participant {
     Callback(Py<PyAny>),
     SceneCallback(Py<PyAny>),
-    Kernel(usize, Arc<Program>),
+    Kernel(CpuProgram),
 }
 
 fn prepare(py: Python<'_>, registration: Registration) -> PyResult<Prepared> {
@@ -67,7 +84,12 @@ fn prepare(py: Python<'_>, registration: Registration) -> PyResult<Prepared> {
         if hz.is_some() {
             return Err(PyValueError::new_err("kernel must run on the frame lane"));
         }
-        Participant::Kernel(column, Arc::clone(&program.0))
+        Participant::Kernel(CpuProgram::Entity(column, Arc::clone(&program.0)))
+    } else if let Ok(program) = callback.bind(py).extract::<PyRef<'_, kernel::SelectionProgram>>() {
+        if hz.is_some() {
+            return Err(PyValueError::new_err("selection system must run on the frame lane"));
+        }
+        Participant::Kernel(CpuProgram::Selection(Arc::clone(&program.0)))
     } else {
         Participant::Callback(callback)
     };
@@ -82,7 +104,7 @@ fn scalar(value: (Option<f32>, Option<u32>)) -> PyResult<Scalar> {
     }
 }
 
-fn selection(component: usize, predicates: Vec<Predicate>) -> PyResult<Selection> {
+pub(crate) fn selection(component: usize, predicates: Vec<Predicate>) -> PyResult<Selection> {
     if predicates.len() > MAX_PREDICATES {
         return Err(PyValueError::new_err("too many predicates"));
     }
@@ -572,7 +594,7 @@ struct FrameMetrics {
 }
 
 enum Work {
-    Kernel(usize, Arc<Program>),
+    Kernel(CpuProgram),
     Sync(Py<PyAny>),
     Scene(Py<PyAny>),
     Async(Cadence, Worker),
@@ -753,7 +775,7 @@ impl Loop {
                 writes: writes.into(),
             };
             let work = match (hz, participant) {
-                (_, Participant::Kernel(column, program)) => Work::Kernel(column, program),
+                (_, Participant::Kernel(program)) => Work::Kernel(program),
                 (Some(hz), Participant::Callback(callback)) => Work::Async(
                     Cadence::new(hz),
                     Worker::new(callback, access.clone(), state.clone())?,
@@ -900,17 +922,10 @@ impl Loop {
             }
             let world = world.as_mut().unwrap();
             let (ready, current) = match &mut system.work {
-                Work::Kernel(column, program) => {
+                Work::Kernel(program) => {
                     let start = Instant::now();
-                    // Entity systems produce the state at the end of this step.
-                    let rows = program
-                        .dispatch_at(
-                            world,
-                            *column,
-                            clock.dt() as f32,
-                            (clock.time() + clock.dt()) as f32,
-                        )
-                        .map_err(|err| format!("Rust CPU kernel {}: {err}", program.name()))?;
+                    let rows = program.dispatch(world, clock)
+                        .map_err(|err| format!("Rust CPU kernel {}: {err}", system.name))?;
                     report.kernel_dispatches += 1;
                     report.kernel_rows += rows as u64;
                     system.calls += 1;
@@ -1593,22 +1608,23 @@ impl FrameLoop {
     ) -> Result<(World, CallState), String> {
         let mut guard = self.owner.lock().unwrap();
         let world = guard.as_ref();
-        let preflight = world.ok_or("World already running").and_then(|world| {
-            for (_, hz, reads, writes, participant) in registrations {
-                if let Participant::Kernel(column, program) = participant {
-                    program.validate_column(world, *column)?;
-                }
-                if hz.is_some_and(|hz| !hz.is_finite() || !(1.0..=30.0).contains(&hz)) {
-                    return Err("async rate must be between 1 and 30 Hz");
-                }
-                validate_columns(world, reads, writes)?;
+        let world = world.ok_or("World already running")?;
+        for (_, hz, reads, writes, participant) in registrations {
+            match participant {
+                Participant::Kernel(CpuProgram::Entity(column, program)) =>
+                    program.validate_column(world, *column)?,
+                Participant::Kernel(CpuProgram::Selection(program)) => program.validate(world)?,
+                _ => {}
             }
-            if let Some(reads) = bridge_reads {
-                validate_columns(world, reads, &[])?;
+            if hz.is_some_and(|hz| !hz.is_finite() || !(1.0..=30.0).contains(&hz)) {
+                return Err("async rate must be between 1 and 30 Hz".into());
             }
-            self.control.start()
-        });
-        preflight.map_err(str::to_owned)?;
+            validate_columns(world, reads, writes)?;
+        }
+        if let Some(reads) = bridge_reads {
+            validate_columns(world, reads, &[])?;
+        }
+        self.control.start()?;
         // Publish the startup schemas before moving the World out of the owner slot.
         let schemas = self
             .schemas
@@ -1905,8 +1921,8 @@ impl DesktopApplication for WindowFrames<'_> {
             renderer.prepare_resident_positions()?;
             if registrations.iter().any(|(_, hz, reads, writes, participant)| {
                 reads.contains(&position.column)
-                    || hz.is_some() && writes.contains(&position.column)
-                    || matches!(participant, Participant::Kernel(column, _) if *column == position.column)
+                    || (hz.is_some() || matches!(participant, Participant::Kernel(CpuProgram::Selection(_)))) && writes.contains(&position.column)
+                    || matches!(participant, Participant::Kernel(CpuProgram::Entity(column, _)) if *column == position.column)
             }) {
                 return Err(RenderError::Window("resident column cannot use CPU reads, async writes or a CPU kernel".into()));
             }
