@@ -22,6 +22,13 @@ pub(crate) struct CellCommit {
 }
 
 impl CellCommit {
+    pub(crate) fn entities(&self, key: CellKey, version: u64) -> Option<&[EntityId]> {
+        self.cells
+            .get(&key)
+            .filter(|cell| cell.version == version)
+            .map(|cell| cell.entities.as_slice())
+    }
+
     pub fn entity_count(&self) -> u64 {
         self.meshes.len() as u64
             + self

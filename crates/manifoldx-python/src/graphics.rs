@@ -341,6 +341,19 @@ impl Scene {
         true
     }
 
+    pub(crate) fn streamed_entities(&self, key: CellKey, version: u64) -> Option<&[EntityId]> {
+        self.stream_cells.entities(key, version)
+    }
+
+    pub(crate) fn hide_streamed(
+        &mut self,
+        world: &mut World,
+        key: CellKey,
+        version: u64,
+    ) -> Result<(), RenderError> {
+        self.stream_cells.hide(world, key, version)
+    }
+
     pub(crate) fn recenter(&mut self, world: &mut World, radius: f64) -> Result<(), RenderError> {
         let [x, _, z] = self.camera.position.map(f64::from);
         if x.hypot(z) <= radius {

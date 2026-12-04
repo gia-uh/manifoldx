@@ -456,6 +456,17 @@ impl PyVehicleRuntime {
         Ok(slot.take().unwrap())
     }
 
+    pub(crate) fn try_return_from_desktop(&self, runtime: &mut Option<Runtime>) -> bool {
+        let Ok(mut slot) = self.runtime.try_lock() else {
+            return false;
+        };
+        if let Some(mut runtime) = runtime.take() {
+            runtime.end();
+            *slot = Some(runtime);
+        }
+        true
+    }
+
     pub(crate) fn return_from_desktop(&self, mut runtime: Runtime) {
         runtime.end();
         *self.runtime.lock().unwrap() = Some(runtime);

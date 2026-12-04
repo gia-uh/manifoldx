@@ -1220,7 +1220,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None, feedback=None, gui_feed=None, cut_feed=None, recenter=None))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None, feedback=None, gui_feed=None, cut_feed=None, recenter=None, vehicle_feed=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1245,6 +1245,7 @@ impl FrameLoop {
         gui_feed: Option<Py<crate::gui::DesktopGuiFeed>>,
         cut_feed: Option<Py<crate::cut::DesktopCutFeed>>,
         recenter: Option<f64>,
+        vehicle_feed: Option<Py<DesktopVehicleFeed>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1321,6 +1322,11 @@ impl FrameLoop {
         {
             return Err(PyValueError::new_err(
                 "native-only desktop cannot use synchronous Python hooks",
+            ));
+        }
+        if vehicle_feed.is_some() && (!native_only || vehicle.is_some() || frame_policy.is_none()) {
+            return Err(PyValueError::new_err(
+                "vehicle rig updates require a native policy and no static binding",
             ));
         }
         if vehicle.is_none() && (vehicle_contact.is_some() || vehicle_parts.is_some()) {
@@ -1422,6 +1428,9 @@ impl FrameLoop {
             line_feed: graphics.hosted_lines.get().cloned(),
             recenter,
             vehicle,
+            vehicle_feed: vehicle_feed.map(|feed| Arc::clone(&feed.get().state)),
+            vehicle_cell: None,
+            retired_vehicle: None,
             registrations: Some(registrations),
             startup,
             keyboard,
@@ -1932,6 +1941,7 @@ impl NativeFramePolicy {
         self.input.dpi = dpi;
         self.input.scene_origin = origin;
         self.input.action_ack = action_ack;
+        self.input.vehicle_present = 0;
         self.input.relocation_complete = vehicle.map_or(0, |vehicle| vehicle.relocation_complete);
         if let Some((position, rotation, velocity, _, _, ground)) = vehicle
             .and_then(|vehicle| vehicle.runtime.as_ref())
@@ -2183,6 +2193,118 @@ impl Drop for DesktopVehicle {
     }
 }
 
+type StreamedRig = (crate::stream_cells::CellKey, u64);
+type RigPart = ([f64; 3], Option<(usize, [f64; 3])>, [f32; 3]);
+
+struct PendingRig {
+    sequence: u64,
+    cell: StreamedRig,
+    owner: Option<Py<crate::vehicles::PyVehicleRuntime>>,
+    runtime: Option<Runtime>,
+    parts: Vec<RigPart>,
+    limit: NonZeroU32,
+    contact: Option<DesktopVehicleContact>,
+}
+
+impl Drop for PendingRig {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            self.owner
+                .as_ref()
+                .unwrap()
+                .get()
+                .return_from_desktop(runtime);
+        }
+    }
+}
+
+#[derive(Default)]
+struct VehicleFeedState {
+    pending: Mutex<Option<PendingRig>>,
+    installed: AtomicU64,
+}
+
+#[pyclass(
+    name = "_DesktopVehicleFeed",
+    module = "manifoldx._core_native",
+    frozen
+)]
+struct DesktopVehicleFeed {
+    state: Arc<VehicleFeedState>,
+}
+
+#[pymethods]
+impl DesktopVehicleFeed {
+    #[new]
+    fn new() -> Self {
+        Self {
+            state: Arc::new(VehicleFeedState::default()),
+        }
+    }
+
+    /// Admit a Runtime with a prepared scene cell. The cell contains one entity per
+    /// declared part followed by an invisible Transform for the chassis centre.
+    #[pyo3(signature = (sequence, owner, cell, parts, limit, contact=None))]
+    fn publish(
+        &self,
+        sequence: u64,
+        owner: Py<crate::vehicles::PyVehicleRuntime>,
+        cell: StreamedRig,
+        parts: Vec<RigPart>,
+        limit: u32,
+        contact: Option<(Py<crate::contact::PyContactFeed>, f64, f64)>,
+    ) -> PyResult<bool> {
+        let limit = NonZeroU32::new(limit)
+            .filter(|limit| limit.get() <= 120)
+            .ok_or_else(|| PyValueError::new_err("vehicle substep budget must be in 1..=120"))?;
+        if parts.len() > 128
+            || parts.iter().any(|(offset, wheel, scale)| {
+                !offset.iter().all(|value| value.is_finite())
+                    || wheel
+                        .as_ref()
+                        .is_some_and(|(_, pivot)| !pivot.iter().all(|value| value.is_finite()))
+                    || !scale.iter().all(|value| value.is_finite() && *value > 0.0)
+            })
+        {
+            return Err(PyValueError::new_err("invalid streamed vehicle parts"));
+        }
+        let contact = contact
+            .map(|(feed, radius, grip)| {
+                if !(radius.is_finite() && radius > 0.0 && grip.is_finite() && grip >= 0.0) {
+                    return Err(PyValueError::new_err(
+                        "invalid vehicle contact radius or grip",
+                    ));
+                }
+                Ok(DesktopVehicleContact {
+                    feed: Arc::clone(&feed.get().0),
+                    loaded: None,
+                    radius,
+                    grip,
+                })
+            })
+            .transpose()?;
+        let mut pending = self.state.pending.lock().unwrap();
+        if pending.is_some() || sequence <= self.state.installed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let runtime = owner.get().take_for_desktop()?;
+        *pending = Some(PendingRig {
+            sequence,
+            cell,
+            owner: Some(owner),
+            runtime: Some(runtime),
+            parts,
+            limit,
+            contact,
+        });
+        Ok(true)
+    }
+
+    fn installed(&self) -> u64 {
+        self.state.installed.load(Ordering::Acquire)
+    }
+}
+
 type VehicleMotion = ([f64; 3], [f64; 4], [f64; 3], i32, f64, f64);
 type FrameObservation = (
     u64,
@@ -2321,6 +2443,9 @@ struct WindowFrames<'a> {
     line_feed: Option<Arc<graphics::LineMailbox>>,
     recenter: Option<f64>,
     vehicle: Option<DesktopVehicle>,
+    vehicle_feed: Option<Arc<VehicleFeedState>>,
+    vehicle_cell: Option<StreamedRig>,
+    retired_vehicle: Option<DesktopVehicle>,
     registrations: Option<Vec<Prepared>>,
     startup: Py<PyAny>,
     keyboard: Option<Py<PyAny>>,
@@ -2526,6 +2651,81 @@ impl WindowFrames<'_> {
         }
     }
 
+    fn install_vehicle(&mut self) -> Result<(), RenderError> {
+        let Some(feed) = &self.vehicle_feed else {
+            return Ok(());
+        };
+        if let Some(retired) = self.retired_vehicle.as_mut() {
+            if !retired
+                .owner
+                .get()
+                .try_return_from_desktop(&mut retired.runtime)
+            {
+                return Ok(());
+            }
+            self.retired_vehicle = None;
+        }
+        let Ok(mut slot) = feed.pending.try_lock() else {
+            return Ok(());
+        };
+        let Some(pending) = slot.as_ref() else {
+            return Ok(());
+        };
+        let Ok(mut scene) = self.scene.try_lock() else {
+            return Ok(());
+        };
+        let Some(ids) = scene.streamed_entities(pending.cell.0, pending.cell.1) else {
+            return Ok(());
+        };
+        let Some((&target, pieces)) = ids.split_last() else {
+            return Err(RenderError::Window(
+                "streamed vehicle needs a chassis Transform".into(),
+            ));
+        };
+        if pieces.len() != pending.parts.len() {
+            return Err(RenderError::Window(
+                "streamed vehicle entity count does not match the declared parts".into(),
+            ));
+        }
+        let parts = pieces
+            .iter()
+            .zip(&pending.parts)
+            .map(|(&target, &(offset, wheel, scale))| DesktopVehiclePart {
+                target,
+                offset,
+                wheel,
+                scale,
+            })
+            .collect();
+        let mut pending = slot.take().unwrap();
+        let _install = frame_probe::span(Site::NativeVehicleRig);
+        let mut vehicle = DesktopVehicle {
+            owner: pending.owner.take().unwrap(),
+            runtime: pending.runtime.take(),
+            controller: VehicleController::new(pending.limit),
+            target,
+            parts,
+            transform: None,
+            scale: [1.0; 3],
+            keymap: std::array::from_fn(|_| Vec::new()),
+            pressed: HashSet::new(),
+            contact: pending.contact.take(),
+            relocation_complete: self
+                .vehicle
+                .as_ref()
+                .map_or(0, |previous| previous.relocation_complete),
+            pending_relocation: None,
+        };
+        let world = self.world.as_mut().expect("desktop start owns the World");
+        vehicle.start(world)?;
+        if let Some((key, version)) = self.vehicle_cell.replace(pending.cell) {
+            scene.hide_streamed(world, key, version)?;
+        }
+        self.retired_vehicle = self.vehicle.replace(vehicle);
+        feed.installed.store(pending.sequence, Ordering::Release);
+        Ok(())
+    }
+
     fn update(&mut self, size: [u32; 2], dpi: f64) -> Result<bool, RenderError> {
         let _update = frame_probe::span(Site::Update);
         let started = Instant::now();
@@ -2571,6 +2771,7 @@ impl WindowFrames<'_> {
                 )));
             }
         }
+        self.install_vehicle()?;
         let origin = if self.frame_policy.is_some() || self.vehicle.is_some() {
             frame_probe::lock(&self.scene, Site::SceneLock)
                 .unwrap()
@@ -3101,6 +3302,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<FrameSnapshot>()?;
     module.add_class::<FrameCommands>()?;
     module.add_class::<DesktopFeedback>()?;
+    module.add_class::<DesktopVehicleFeed>()?;
     module.add_class::<crate::gui::DesktopGuiFeed>()?;
     Ok(())
 }
