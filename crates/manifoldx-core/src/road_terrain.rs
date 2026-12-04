@@ -297,8 +297,10 @@ impl RoadGraph {
 /// Vertical bands over a caller-supplied conforming planar triangulation.
 /// The plan uses shared vertex IDs, including on holes and chunk boundaries.
 /// Heights are packed by vertex, with the same number of levels per vertex.
+/// Equal heights in a column share one vertex, so a band can taper to zero.
 pub struct ContourPrisms {
     points: Vec<Point>,
+    canonical: Vec<usize>,
     triangles: Vec<[usize; 3]>,
     neighbors: Vec<[Option<usize>; 3]>,
     levels: usize,
@@ -317,15 +319,24 @@ impl ContourPrisms {
             return Err("supply at least two elevations per contour vertex".into());
         }
         let mut points = Vec::with_capacity(heights.len());
+        let mut canonical = Vec::with_capacity(heights.len());
         for ([x, z], ys) in plan.into_iter().zip(heights.chunks_exact(levels)) {
             if !x.is_finite()
                 || !z.is_finite()
                 || ys.iter().any(|v| !v.is_finite())
-                || ys.windows(2).any(|p| p[0] >= p[1])
+                || ys.windows(2).any(|p| p[0] > p[1])
             {
-                return Err("contour columns must be finite with increasing elevations".into());
+                return Err("contour columns must be finite with nondecreasing elevations".into());
             }
-            points.extend(ys.iter().map(|&y| [x, y, z]));
+            for (i, &y) in ys.iter().enumerate() {
+                let id = points.len();
+                canonical.push(if i > 0 && ys[i - 1] == y {
+                    canonical[id - 1]
+                } else {
+                    id
+                });
+                points.push([x, y, z]);
+            }
         }
         let mut neighbors = vec![[None; 3]; triangles.len()];
         let mut edges = BTreeMap::new();
@@ -356,6 +367,7 @@ impl ContourPrisms {
         }
         Ok(Self {
             points,
+            canonical,
             triangles,
             neighbors,
             levels,
@@ -383,16 +395,34 @@ impl ContourPrisms {
         }
         let mut faces = Vec::new();
         for i in triangles {
-            for band in 0..bands {
+            let columns = self.triangles[i].map(|v| v * self.levels);
+            let band_vertices = |band: usize| columns.map(|v| self.canonical[v + band]);
+            let mut below = None;
+            let mut above = (0..bands)
+                .filter(|&band| band_vertices(band) != band_vertices(band + 1))
+                .peekable();
+            while let Some(band) = above.next() {
                 let j = i * bands + band;
+                let lower = below;
+                below = cells[j];
                 let Some(ids) = cells[j] else { continue };
-                let low = self.triangles[i].map(|v| v * self.levels + band);
-                let high = low.map(|v| v + 1);
-                let mut emit = |vertices, surface| faces.push(Face { vertices, surface });
-                if band == 0 || cells[j - 1].is_none() {
+                let low = band_vertices(band);
+                let high = band_vertices(band + 1);
+                let mut emit = |[a, b, c]: [usize; 3], surface| {
+                    if a != b && b != c && c != a {
+                        faces.push(Face {
+                            vertices: [a, b, c],
+                            surface,
+                        });
+                    }
+                };
+                if lower.is_none() {
                     emit([low[0], low[2], low[1]], ids[0]);
                 }
-                if band + 1 == bands || cells[j + 1].is_none() {
+                if !above
+                    .peek()
+                    .is_some_and(|&band| cells[i * bands + band].is_some())
+                {
                     emit(high, ids[1]);
                 }
                 for side in 0..3 {
@@ -580,6 +610,47 @@ mod contour_tests {
         // A single plug contacting both floor and roof at a boundary is
         // still a valid solid and does not imply a navigable passage.
         assert_eq!(geometry.audit(&blocked), ShellAudit::default());
+    }
+
+    #[test]
+    fn taper_shares_vertices_where_the_two_surfaces_meet() {
+        let geometry = ContourPrisms::new(
+            vec![[0., 0.], [0., 1.], [1., 0.], [1., 1.]],
+            vec![[0, 1, 2], [1, 3, 2]],
+            2,
+            vec![0., 0., 0., 0., 0., 1., 0., 1.],
+        )
+        .unwrap();
+        let cells = [Some([1, 2, 3]); 2];
+        let first = geometry.shell(&cells, 0..1).unwrap();
+        let second = geometry.shell(&cells, 1..2).unwrap();
+        let faces = [first, second].concat();
+        assert_eq!(geometry.audit(&faces), ShellAudit::default());
+        assert_eq!(faces.len(), 8);
+        assert!(faces.iter().all(|face| {
+            face.vertices
+                .iter()
+                .any(|&v| geometry.positions()[v][0] != 0.)
+        }));
+        assert!(geometry
+            .first_hit(&faces, [0.5, 2., 0.5], [0.5, 0.25, 0.5])
+            .is_some());
+    }
+
+    #[test]
+    fn collapsed_air_band_does_not_add_internal_caps() {
+        let geometry = ContourPrisms::new(
+            vec![[0., 0.], [0., 1.], [1., 0.]],
+            vec![[0, 1, 2]],
+            4,
+            [0., 1., 1., 2.].repeat(3),
+        )
+        .unwrap();
+        let faces = geometry
+            .shell(&[Some([1, 4, 3]), None, Some([4, 2, 3])], 0..1)
+            .unwrap();
+        assert_eq!(geometry.audit(&faces), ShellAudit::default());
+        assert!(faces.iter().all(|f| f.surface != 4));
     }
 
     #[test]
