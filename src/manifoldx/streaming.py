@@ -833,13 +833,7 @@ class Streamer(_Uploads):
 
     def drawn(self) -> set[tuple[int, int]]:
         """The cells drawn now, empty cells (build returned None) included."""
-        return self._drawn.keys() - self._fade_staged
-
-    def close(self):
-        if self._fade_receipt is not None:
-            self._native.stream_discard_results([self._fade_receipt])
-            self._finish_native_fade()
-        super().close()
+        return set(self._drawn)
 
     @property
     def settled(self) -> bool:
@@ -1284,6 +1278,7 @@ class QuadStreamer(_Uploads):
             return
         with self._lock:
             self._todo = []  # no done callback submits to a pool shut down
+        self._cancel_native_fade()
         for c, (handle, _, out) in list(self._fading.items()):
             if out:
                 self._destroy(c, handle)
@@ -1425,6 +1420,12 @@ class QuadStreamer(_Uploads):
         reach = np.arcsin(np.clip(r / np.maximum(dist, 1e-9), 0.0, 1.0))
         return (dist <= r) | (dist - r <= height) | (angle <= half + reach)
 
+    def _cancel_native_fade(self):
+        if self._fade_receipt is not None:
+            self._native.stream_discard_results([self._fade_receipt])
+            self._finish_native_fade()
+        self._fade_staged.clear()
+
     def _finish_native_fade(self):
         self._fade_receipt = None
         for node, (handle, _, _) in self._fading.items():
@@ -1524,7 +1525,7 @@ class QuadStreamer(_Uploads):
 
     def drawn(self) -> set[tuple[int, int, int]]:
         """The nodes drawn now, empty ones (build returned None) included; not those fading out."""
-        return set(self._drawn)
+        return self._drawn.keys() - self._fade_staged
 
     @property
     def settled(self) -> bool:
