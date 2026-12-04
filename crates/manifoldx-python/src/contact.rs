@@ -46,7 +46,7 @@ impl PyContactTile {
 }
 
 #[pyclass(name = "_ContactSnapshot", module = "manifoldx._core_native", frozen)]
-pub struct PyContactSnapshot(ContactSnapshot);
+pub struct PyContactSnapshot(pub(crate) Arc<ContactSnapshot>);
 
 fn uncovered(_: Uncovered) -> PyErr {
     PyKeyError::new_err("outside resident contact coverage")
@@ -74,7 +74,7 @@ impl PyContactSnapshot {
             .into_iter()
             .map(|(key, tile)| (key, tile.get().0.clone()))
             .collect();
-        Ok(Self(ContactSnapshot::new(
+        Ok(Self(Arc::new(ContactSnapshot::new(
             GroundGrid {
                 origin,
                 step,
@@ -87,7 +87,7 @@ impl PyContactSnapshot {
                 roof_range,
             },
             tiles,
-        )))
+        ))))
     }
 
     fn covers(&self, x: f64, z: f64, radius: f64) -> bool {

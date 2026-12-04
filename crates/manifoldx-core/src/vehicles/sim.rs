@@ -521,7 +521,7 @@ fn step_inner(
     let mut heights = vec![0.0; n];
     let mut dist = vec![0.0; n];
     let mut normal = vec![[0.0, 1.0, 0.0]; n];
-    let tiled = matches!(ground, Ground::Tiles { .. });
+    let tiled = matches!(ground, Ground::Tiles { .. } | Ground::Snapshot { .. });
     let mut tile_grip = vec![0.0; n];
     let tilt = ay[1].max(0.2);
     let upright = ay[1] > 0.3;
@@ -532,18 +532,18 @@ fn step_inner(
             for along in SAMPLES {
                 let x = mount[0] + ax[0] * wheel.radius * along;
                 let z = mount[2] + ax[2] * wheel.radius * along;
-                if let Some(surface) = ground.surface(x, z, near[index]) {
-                    let centre = surface.height + wheel.radius * (1.0 - along * along).sqrt();
+                if let Some(contact) = ground.wheel_contact(x, z, near[index]) {
+                    let centre = contact.0 + wheel.radius * (1.0 - along * along).sqrt();
                     if best.is_none_or(|(height, _)| centre > height) {
-                        best = Some((centre, surface));
+                        best = Some((centre, contact));
                     }
                 }
             }
-            if let Some((centre, surface)) = best {
+            if let Some((centre, (height, direction, grip))) = best {
                 dist[index] = (mount[1] - centre) / tilt;
-                heights[index] = surface.height;
-                normal[index] = surface.normal;
-                tile_grip[index] = surface.grip;
+                heights[index] = height;
+                normal[index] = direction;
+                tile_grip[index] = grip;
             } else {
                 heights[index] = near[index];
                 dist[index] = wheel.travel;

@@ -281,6 +281,20 @@ impl PyVehicleSim {
         })
     }
 
+    /// Pin immutable streamed road and ground data for later steps.
+    fn set_contact_snapshot(
+        &self,
+        snapshot: &crate::contact::PyContactSnapshot,
+        grip: f64,
+    ) -> PyResult<()> {
+        let ground =
+            Ground::contact_snapshot(snapshot.0.clone(), grip).map_err(PyValueError::new_err)?;
+        self.with(|sim| {
+            sim.set_ground(ground);
+            Ok(())
+        })
+    }
+
     /// Let the wheels stand on the plane `y = level`.
     #[pyo3(signature = (level=0.0, grip=1.0))]
     fn set_flat_ground(&self, level: f64, grip: f64) -> PyResult<()> {
