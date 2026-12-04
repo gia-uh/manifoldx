@@ -21,7 +21,7 @@ use manifoldx_render::{
     },
     FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
-use manifoldx_sdk::{FrameInput, FrameOutput, FramePolicyFn, FRAME_POLICY_NAME};
+use manifoldx_sdk::{ContactSample, FrameInput, FrameOutput, FramePolicyFn, FRAME_POLICY_NAME};
 use pyo3::types::{PyCapsule, PyTracebackMethods, PyTuple};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -1814,6 +1814,34 @@ struct NativeFramePolicy {
     input: FrameInput,
 }
 
+unsafe extern "C" fn native_frame_contact(
+    context: usize,
+    x: f64,
+    z: f64,
+    near: f64,
+    above: f64,
+    output: *mut ContactSample,
+) {
+    // The desktop owner pins the snapshot until the application policy returns.
+    let (Some(contact), Some(output)) = (
+        unsafe { (context as *const ContactSnapshot).as_ref() },
+        unsafe { output.as_mut() },
+    ) else {
+        return;
+    };
+    *output = ContactSample::default();
+    if let Ok(height) = contact.height(x, z, Some(near)) {
+        if height.is_finite() {
+            output.flags |= 1;
+            output.height = height;
+        }
+    }
+    if let Ok(Some(roof)) = contact.roof(x, z, above) {
+        output.flags |= 2;
+        output.roof = roof;
+    }
+}
+
 impl NativeFramePolicy {
     fn new(capsule: Bound<'_, PyCapsule>, keys: Vec<String>) -> PyResult<Self> {
         if keys.len() > u64::BITS as usize || keys.iter().any(String::is_empty) {
@@ -1834,7 +1862,7 @@ impl NativeFramePolicy {
         }
         let pointer = capsule
             .pointer_checked(Some(FRAME_POLICY_NAME))
-            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v3"))?;
+            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v4"))?;
         let context = capsule.context()? as usize;
         Ok(Self {
             function: unsafe {
@@ -1881,20 +1909,31 @@ impl NativeFramePolicy {
         clock: &FrameClock,
         size: [u32; 2],
         dpi: f64,
+        origin: [f64; 2],
         vehicle: Option<&DesktopVehicle>,
     ) -> Result<FrameOutput, RenderError> {
         self.input.tick = clock.tick();
         self.input.dt = clock.dt();
         self.input.size = size;
         self.input.dpi = dpi;
+        self.input.scene_origin = origin;
         self.input.relocation_complete = vehicle.map_or(0, |vehicle| vehicle.relocation_complete);
-        if let Some((position, rotation)) = vehicle
+        if let Some((position, rotation, velocity, _, _, ground)) = vehicle
             .and_then(|vehicle| vehicle.runtime.as_ref())
-            .and_then(Runtime::vehicle_pose)
+            .and_then(Runtime::vehicle_motion)
         {
             self.input.vehicle_present = 1;
             self.input.vehicle_position = position;
             self.input.vehicle_rotation = rotation;
+            self.input.vehicle_velocity = velocity;
+            self.input.vehicle_ground_height = ground;
+        }
+        if let Some((_, snapshot)) = vehicle
+            .and_then(|vehicle| vehicle.contact.as_ref())
+            .and_then(|contact| contact.loaded.as_ref())
+        {
+            self.input.contact_context = Arc::as_ptr(snapshot) as usize;
+            self.input.contact_query = Some(native_frame_contact);
         }
         let mut output = FrameOutput::default();
         // Registration validated the capsule name, and the capsule outlives the policy.
@@ -1905,6 +1944,8 @@ impl NativeFramePolicy {
                 &mut output,
             )
         };
+        self.input.contact_context = 0;
+        self.input.contact_query = None;
         self.input.pressed = 0;
         self.input.gui_click_present = 0;
         self.input.pointer_delta = [0.0; 2];
@@ -2387,16 +2428,20 @@ impl WindowFrames<'_> {
                 )));
             }
         }
+        let origin = if self.frame_policy.is_some() || self.vehicle.is_some() {
+            frame_probe::lock(&self.scene, Site::SceneLock)
+                .unwrap()
+                .origin
+        } else {
+            [0.0; 2]
+        };
         let policy = self
             .frame_policy
             .as_mut()
-            .map(|policy| policy.step(&self.clock, size, dpi, self.vehicle.as_ref()))
+            .map(|policy| policy.step(&self.clock, size, dpi, origin, self.vehicle.as_ref()))
             .transpose()?;
         if let Some(vehicle) = &mut self.vehicle {
             let world = self.world.as_mut().expect("desktop start owns the World");
-            let origin = frame_probe::lock(&self.scene, Site::SceneLock)
-                .unwrap()
-                .origin;
             vehicle.update(
                 world,
                 Duration::from_secs_f64(self.clock.dt()),

@@ -136,7 +136,20 @@ where
 }
 
 /// A desktop application exports a policy for the owner thread under this name.
-pub const FRAME_POLICY_NAME: &CStr = c"manifoldx.frame_policy.v3";
+pub const FRAME_POLICY_NAME: &CStr = c"manifoldx.frame_policy.v4";
+
+/// Optional surface and roof under one camera sample. Bit 0 marks a known
+/// ground height, bit 1 a known roof. The caller supplies both vertical hints.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ContactSample {
+    pub flags: u32,
+    pub height: f64,
+    pub roof: f64,
+}
+
+/// Live only during the policy invocation, with its input's contact context.
+pub type FrameContactFn = unsafe extern "C" fn(usize, f64, f64, f64, f64, *mut ContactSample);
 
 /// Inputs sampled at one frame boundary. Bit positions match the application's
 /// registered list of keys. Pointer values are in physical pixels.
@@ -158,6 +171,11 @@ pub struct FrameInput {
     pub vehicle_present: u32,
     pub vehicle_position: [f64; 3],
     pub vehicle_rotation: [f64; 4],
+    pub vehicle_velocity: [f64; 3],
+    pub vehicle_ground_height: f64,
+    pub scene_origin: [f64; 2],
+    pub contact_context: usize,
+    pub contact_query: Option<FrameContactFn>,
 }
 
 /// Commands for this frame. Flags are 0 or 1. Camera coordinates are relative
