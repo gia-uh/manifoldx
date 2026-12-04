@@ -18,6 +18,7 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 mod contact;
+mod cut;
 mod frames;
 
 // Record the attachment itself, including any wait before Python starts. The
@@ -980,6 +981,7 @@ fn _core_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     stream_builder::register(m)?;
     frames::register(m)?;
     kernel::register(m)?;
+    cut::register(m)?;
     m.add_class::<vehicles::PyVehicleSim>()?;
     m.add_class::<vehicles::PyVehicleFleet>()?;
     m.add_class::<vehicles::PyFleetCheckpoint>()?;
