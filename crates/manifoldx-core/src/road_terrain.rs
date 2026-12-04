@@ -411,6 +411,11 @@ impl ContourPrisms {
     pub fn audit(&self, faces: &[Face]) -> ShellAudit {
         audit_shell(&self.points, faces)
     }
+
+    /// Probe the emitted boundary along a segment, independently of topology.
+    pub fn first_hit(&self, faces: &[Face], from: Point, to: Point) -> Option<f32> {
+        first_hit(&self.points, faces, from, to)
+    }
 }
 
 /// Defects in the assembled, capped boundary. Lattice positions have canonical
@@ -495,27 +500,31 @@ impl Lattice {
     /// First intersection distance along a finite, two-sided segment, as a
     /// fraction in 0..=1. A probe consumes the extracted triangles directly.
     pub fn first_hit(&self, faces: &[Face], from: Point, to: Point) -> Option<f32> {
-        let direction = sub(to, from);
-        faces
-            .iter()
-            .filter_map(|face| {
-                let [a, b, c] = face.vertices.map(|i| self.positions[i]);
-                let (ab, ac) = (sub(b, a), sub(c, a));
-                let h = cross(direction, ac);
-                let det = dot(ab, h);
-                if det.abs() < 1e-7 {
-                    return None;
-                }
-                let s = sub(from, a);
-                let u = dot(s, h) / det;
-                let q = cross(s, ab);
-                let v = dot(direction, q) / det;
-                let t = dot(ac, q) / det;
-                (u >= -1e-6 && v >= -1e-6 && u + v <= 1.0 + 1e-6 && (0.0..=1.0).contains(&t))
-                    .then_some(t)
-            })
-            .min_by(f32::total_cmp)
+        first_hit(&self.positions, faces, from, to)
     }
+}
+
+fn first_hit(points: &[Point], faces: &[Face], from: Point, to: Point) -> Option<f32> {
+    let direction = sub(to, from);
+    faces
+        .iter()
+        .filter_map(|face| {
+            let [a, b, c] = face.vertices.map(|i| points[i]);
+            let (ab, ac) = (sub(b, a), sub(c, a));
+            let h = cross(direction, ac);
+            let det = dot(ab, h);
+            if det.abs() < 1e-7 {
+                return None;
+            }
+            let s = sub(from, a);
+            let u = dot(s, h) / det;
+            let q = cross(s, ab);
+            let v = dot(direction, q) / det;
+            let t = dot(ac, q) / det;
+            (u >= -1e-6 && v >= -1e-6 && u + v <= 1.0 + 1e-6 && (0.0..=1.0).contains(&t))
+                .then_some(t)
+        })
+        .min_by(f32::total_cmp)
 }
 
 fn sub(a: Point, b: Point) -> Point {
@@ -532,4 +541,55 @@ fn cross(a: Point, b: Point) -> Point {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
+}
+
+#[cfg(test)]
+mod contour_tests {
+    use super::*;
+
+    #[test]
+    fn curved_bore_is_closed_and_open_to_travel_across_chunks() {
+        let plan = vec![[0., -1.], [0., 1.], [2., 0.], [2., 3.], [4., 1.], [4., 3.]];
+        let heights = plan
+            .iter()
+            .flat_map(|[x, _]| [-1., 0., 3., 4.].map(|y| y + x / 8.))
+            .collect();
+        let geometry = ContourPrisms::new(
+            plan,
+            vec![[0, 1, 2], [1, 2, 3], [2, 3, 4], [3, 4, 5]],
+            4,
+            heights,
+        )
+        .unwrap();
+        let solid = Some([1, 2, 3]);
+        let mut cells = [solid, None, solid].repeat(4);
+        let faces = geometry.shell(&cells, 0..4).unwrap();
+        let mut chunks = geometry.shell(&cells, 0..2).unwrap();
+        assert!(geometry.audit(&chunks).open_edges > 0);
+        chunks.extend(geometry.shell(&cells, 2..4).unwrap());
+        assert_eq!(faces, chunks);
+        assert_eq!(geometry.audit(&faces), ShellAudit::default());
+        let points = [[-0.1, 1., 0.], [2., 1.25, 1.5], [4.1, 1.5, 2.]];
+        for pair in points.windows(2) {
+            assert_eq!(geometry.first_hit(&faces, pair[0], pair[1]), None);
+            assert_eq!(geometry.first_hit(&faces, pair[1], pair[0]), None);
+        }
+        cells[1] = solid;
+        let blocked = geometry.shell(&cells, 0..4).unwrap();
+        assert!(geometry.first_hit(&blocked, points[0], points[1]).is_some());
+        // A single plug contacting both floor and roof at a boundary is
+        // still a valid solid and does not imply a navigable passage.
+        assert_eq!(geometry.audit(&blocked), ShellAudit::default());
+    }
+
+    #[test]
+    fn duplicate_plan_triangles_are_rejected() {
+        assert!(ContourPrisms::new(
+            vec![[0., 0.], [0., 1.], [1., 0.]],
+            vec![[0, 1, 2], [2, 1, 0]],
+            2,
+            vec![0., 1., 0., 1., 0., 1.]
+        )
+        .is_err());
+    }
 }
