@@ -603,6 +603,17 @@ impl VehicleController {
         self.clock.advance(runtime, elapsed)
     }
 
+    pub fn render_pose(&self, runtime: &Runtime) -> Option<crate::vehicles::Pose> {
+        let vehicle = runtime.vehicle.as_ref()?;
+        let (position, rotation) = vehicle.sim.pose();
+        let (previous, previous_rotation) = vehicle.previous_pose;
+        let fraction = self.clock.remainder;
+        Some((
+            std::array::from_fn(|i| previous[i] + (position[i] - previous[i]) * fraction),
+            crate::vehicles::fleet::slerp(previous_rotation, rotation, fraction),
+        ))
+    }
+
     pub fn pause(&mut self) {
         self.clock.reset();
     }
@@ -629,6 +640,7 @@ impl VehicleController {
             .ok_or("runtime has no attached vehicle")?;
         Runtime::validate_vehicle(world, vehicle.columns, vehicle.entity)?;
         vehicle.sim.place(x, y, z, yaw)?;
+        vehicle.previous_pose = vehicle.sim.pose();
         vehicle.publish(world)?;
         self.clock.reset();
         Ok(())
@@ -636,6 +648,7 @@ impl VehicleController {
 }
 
 struct VehicleSystem {
+    previous_pose: crate::vehicles::Pose,
     sim: Sim,
     columns: VehicleColumns,
     entity: EntityId,
@@ -812,6 +825,7 @@ impl Runtime {
             velocity: columns.velocity,
             batches_per_frame,
             vehicle: Some(VehicleSystem {
+                previous_pose: sim.pose(),
                 sim,
                 columns,
                 entity,
@@ -955,6 +969,7 @@ impl Runtime {
         let mut publish_error = None;
         let (vehicle_ns, publish_ns) = if let Some(vehicle) = self.vehicle.as_mut() {
             let native_start = Instant::now();
+            vehicle.previous_pose = vehicle.sim.pose();
             vehicle.sim.step();
             let vehicle_ns = nanos(native_start.elapsed());
             let publish_start = Instant::now();

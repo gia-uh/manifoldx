@@ -270,7 +270,7 @@ impl Fleet {
     }
 }
 
-fn slerp(a: Quaternion, mut b: Quaternion, t: f64) -> Quaternion {
+pub(crate) fn slerp(a: Quaternion, mut b: Quaternion, t: f64) -> Quaternion {
     let mut dot = a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
     if dot < 0.0 {
         b = b.map(|x| -x);
