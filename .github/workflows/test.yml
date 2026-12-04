@@ -2,9 +2,9 @@ name: Test
 
 on:
   push:
-    branches: [main, 'release/**']
+    branches: [main, 'release/**', fix/production-lod-fades]
   pull_request:
-    branches: [main, 'release/**', feat/native-desktop-controller-370]
+    branches: [main, 'release/**']
 
 jobs:
   test:
