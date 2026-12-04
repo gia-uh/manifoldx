@@ -94,6 +94,7 @@ enum Upload {
     StreamCommit(CellCommit, bool, usize),
     StreamHide(CellKey, u64, Option<bool>),
     StreamFade(CellKey, usize, f32),
+    StreamTransition(VisibilityTransition),
     StreamRetire(u32),
     Terrain(f64),
     RetireScene(VecDeque<u32>, VecDeque<u32>),
@@ -226,6 +227,30 @@ impl MeshStaging {
     }
 }
 
+type StreamVersion = (CellKey, u64);
+
+struct VisibilityTransition {
+    incoming: Vec<StreamVersion>,
+    outgoing: Vec<StreamVersion>,
+    receipt: Option<u64>,
+    duration: f64,
+    started: f64,
+}
+
+impl VisibilityTransition {
+    fn bytes(&self) -> usize {
+        (self.incoming.capacity() + self.outgoing.capacity()) * std::mem::size_of::<StreamVersion>()
+    }
+
+    fn rows(&self, cells: &StreamCells) -> u64 {
+        self.incoming
+            .iter()
+            .chain(&self.outgoing)
+            .map(|&(key, version)| cells.entity_count(key, Some(version)))
+            .sum()
+    }
+}
+
 pub(crate) struct Scene {
     pub(crate) camera: Camera,
     background: [f32; 3],
@@ -255,6 +280,7 @@ pub(crate) struct Scene {
     view_reads: HashMap<u64, ViewRead>,
     next_read: u64,
     stream_cells: StreamCells,
+    stream_transitions: Vec<VisibilityTransition>,
     visibility_pending: usize,
     visibility_bytes: usize,
     stream_results: HashMap<u64, Result<(), String>>,
@@ -298,6 +324,7 @@ impl Scene {
             view_reads: HashMap::new(),
             next_read: 0,
             stream_cells: StreamCells::default(),
+            stream_transitions: Vec::new(),
             visibility_pending: 0,
             visibility_bytes: 0,
             stream_results: HashMap::new(),
@@ -447,6 +474,9 @@ impl Scene {
                 Upload::StreamHide(key, version, _) => {
                     Some((0, self.stream_cells.entity_count(*key, Some(*version))))
                 }
+                Upload::StreamTransition(transition) => {
+                    Some((transition.bytes(), transition.rows(&self.stream_cells)))
+                }
                 Upload::StreamRetire(_) | Upload::RetireScene(..) => Some((0, 0)),
                 _ => None,
             };
@@ -538,6 +568,26 @@ impl Scene {
                         result?;
                     }
                 }
+                Upload::StreamTransition(mut transition) => {
+                    let result = self.stream_cells.check_transition(
+                        world,
+                        transition
+                            .incoming
+                            .iter()
+                            .chain(&transition.outgoing)
+                            .copied(),
+                    );
+                    if let Err(error) = result {
+                        self.visibility_pending -= 1;
+                        self.visibility_bytes -= transition.bytes();
+                        if let Some(receipt) = transition.receipt {
+                            self.stream_results.insert(receipt, Err(error.to_string()));
+                        }
+                    } else {
+                        transition.started = self.time;
+                        self.stream_transitions.push(transition);
+                    }
+                }
                 Upload::StreamFade(key, part, value) => {
                     self.stream_cells.fade(world, key, part, value)?
                 }
@@ -624,10 +674,34 @@ impl Scene {
                 )?,
             }
         }
+        self.step_stream_transitions(world);
         self.prepare_gui_textures(renderer)?;
         renderer.set_gui(self.gui.frame.clone(), self.gui.before_post);
         self.find_unused_view_materials(world)?;
         Ok(self.camera)
+    }
+
+    fn step_stream_transitions(&mut self, world: &mut World) {
+        self.stream_transitions.retain(|transition| {
+            let time =
+                ((self.time - transition.started) / transition.duration).clamp(0.0, 1.0) as f32;
+            let result = self.stream_cells.transition(
+                world,
+                &transition.incoming,
+                &transition.outgoing,
+                time,
+            );
+            if time < 1.0 && result.is_ok() {
+                return true;
+            }
+            self.visibility_pending -= 1;
+            self.visibility_bytes -= transition.bytes();
+            if let Some(receipt) = transition.receipt {
+                self.stream_results
+                    .insert(receipt, result.map_err(|error| error.to_string()));
+            }
+            false
+        });
     }
 
     fn prepare_gui_textures(&mut self, renderer: &mut NativeRenderer) -> Result<(), RenderError> {
@@ -1587,6 +1661,7 @@ impl NativeGraphics {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (key, version, mesh, material, pos, transforms, layer, tint, initial_fade=None))]
     fn stream_instances(
         &self,
         key: CellKey,
@@ -1597,12 +1672,14 @@ impl NativeGraphics {
         transforms: Vec<f32>,
         layer: f32,
         tint: Option<Vec<f32>>,
+        initial_fade: Option<f32>,
     ) -> PyResult<bool> {
         let count = transforms.len() / 10;
         if count == 0
             || count as u64 > VISIBILITY_FRAME_ROWS
             || !transforms.len().is_multiple_of(10)
             || !layer.is_finite()
+            || initial_fade.is_some_and(|fade| !(-1.0..=1.0).contains(&fade))
             || tint
                 .as_ref()
                 .is_some_and(|values| values.len() != count * 3)
@@ -1613,6 +1690,9 @@ impl NativeGraphics {
             ("Transform".into(), Some(transforms), None),
             ("Layer".into(), Some(vec![layer; count]), None),
         ];
+        if let Some(fade) = initial_fade {
+            columns.push(("Fade".into(), Some(vec![fade; count]), None));
+        }
         if let Some(tint) = tint {
             columns.push(("Tint".into(), Some(tint), None));
         }
@@ -1630,6 +1710,38 @@ impl NativeGraphics {
         )
     }
 
+    /// Animate hidden incoming cells and fully visible outgoing cells on the same frame clock.
+    /// Keep outgoing meshes resident until the completion receipt.
+    fn stream_transition(
+        &self,
+        receipt: u64,
+        incoming: Vec<StreamVersion>,
+        outgoing: Vec<StreamVersion>,
+        duration: f64,
+    ) -> PyResult<bool> {
+        let count = incoming.len() + outgoing.len();
+        if count == 0 || !duration.is_finite() || duration <= 0.0 {
+            return Err(PyValueError::new_err(
+                "invalid streamed visibility transition",
+            ));
+        }
+        let transition = VisibilityTransition {
+            incoming,
+            outgoing,
+            receipt: Some(receipt),
+            duration,
+            started: 0.0,
+        };
+        let size = transition.bytes();
+        if size > VISIBILITY_QUEUE_BYTES {
+            return Err(PyValueError::new_err(
+                "streamed visibility transition exceeds queue limit",
+            ));
+        }
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        Ok(scene.queue_visibility(Upload::StreamTransition(transition), size))
+    }
+
     fn stream_result(&self, version: u64) -> PyResult<Option<bool>> {
         frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
@@ -1645,8 +1757,23 @@ impl NativeGraphics {
         for version in &versions {
             scene.stream_results.remove(version);
         }
+        for transition in &mut scene.stream_transitions {
+            if transition
+                .receipt
+                .is_some_and(|receipt| versions.contains(&receipt))
+            {
+                transition.receipt = None;
+            }
+        }
         for upload in &mut scene.uploads {
             match upload {
+                Upload::StreamTransition(transition)
+                    if transition
+                        .receipt
+                        .is_some_and(|receipt| versions.contains(&receipt)) =>
+                {
+                    transition.receipt = None;
+                }
                 Upload::StreamCommit(commit, receipt, _) if versions.contains(&commit.version) => {
                     *receipt = false;
                 }

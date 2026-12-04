@@ -152,6 +152,7 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
     import numpy as np
 
     from manifoldx import Transform
+    from manifoldx.components import Fade
     from manifoldx.resources import StandardMaterial, cube
 
     native = pytest.importorskip("manifoldx._core_native")
@@ -165,10 +166,10 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
     def capture():
         return graphics.capture(engine.world._native, 64, 64, None, None)
 
-    def submit_instances(version, n):
+    def submit_instances(version, n, **kwargs):
         transforms = Transform(pos=(0, 0, 0)).get_data(n).ravel().tolist()
         return graphics.stream_instances(key, version, mesh, material, (50000.25, 0, 0),
-                                         transforms, 1, [0.2, 0.6, 0.1] * n)
+                                         transforms, 1, [0.2, 0.6, 0.1] * n, **kwargs)
 
     try:
         engine.set_origin(50000, 0)
@@ -176,12 +177,14 @@ def test_native_instances_replace_atomically_and_respect_layers(monkeypatch):
         engine.camera.set_pose((0, 2, 6), (0, 0, 0))
         mesh = engine._mesh(cube(1, 1, 1))
         material = engine._material(StandardMaterial("#ffffff", vertex_colors=True, tinted=True))
-        assert submit_instances(1, 2)
+        engine._register_component(Fade)
+        assert submit_instances(1, 2, initial_fade=0.0)
         assert graphics.stream_result(1) is None
         engine.render_frame(dt=1 / 60)
         assert graphics.stream_result(1) is True
         old = engine.world.query("Transform").read()
         assert len(old.entities) == 2
+        np.testing.assert_array_equal(engine.world.query(Fade).read().numpy().ravel(), [0, 0])
         np.testing.assert_array_equal(old.numpy()[:, 0], [.25, .25])
         assert engine.last_frame["instances"] == 2
         assert submit_instances(2, 3)
@@ -343,3 +346,90 @@ def test_native_bulk_retirement_shares_budget_and_cancels_staging(scene):
         assert count() == 0
         receipt = graphics.stream_result(1)
     assert receipt is True
+
+
+
+def test_native_transition_starts_together_and_waits_for_both_versions(monkeypatch):
+    from manifoldx.components import Fade
+
+    native = pytest.importorskip("manifoldx._core_native")
+    if not hasattr(native, "_NativeGraphics"):
+        pytest.skip("native renderer is unavailable")
+    monkeypatch.setenv("MANIFOLDX_CORE", "rust")
+    engine = Engine("Stream transition", width=64, height=64)
+    graphics = engine._graphics
+
+    def frame(time):
+        graphics.animation(time, (0, 0), [])
+        graphics.capture(engine.world._native, 64, 64, None, None)
+        return sorted(engine.world.query(Fade).read().numpy().ravel())
+
+    try:
+        engine._register_component(Fade)
+        old, new = (1, 0, 1, 0), (1, 0, 2, 0)
+        for key, version, fade in [(old, 1, 1.0), (new, 2, 0.0)]:
+            assert graphics.stream_commit(
+                key, version, [], (0, 0, 0), [(2, [("Fade", [fade] * 2, None)])], [], True,
+            )
+        assert frame(1.0) == [0, 0, 1, 1]
+        assert graphics.stream_result(1) and graphics.stream_result(2)
+        assert graphics.stream_transition(3, [(new, 99)], [(old, 1)], 0.25)
+        assert frame(2.0) == [0, 0, 1, 1]
+        with pytest.raises(ValueError, match="unavailable streamed transition cell"):
+            graphics.stream_result(3)
+
+        assert graphics.stream_transition(4, [(new, 2)], [(old, 1)], 0.25)
+        assert frame(3.0) == [-1, -1, 0, 0]
+        assert frame(3.125) == [-0.5, -0.5, 0.5, 0.5]
+        assert graphics.stream_result(4) is None
+        assert frame(3.25) == [0, 0, 1, 1]
+        assert graphics.stream_result(4) is True
+        assert graphics.stream_remove(old, 1)
+        assert frame(3.5) == [1, 1]
+    finally:
+        engine.close()
+
+
+def test_native_transition_renders_complementary_pixels(monkeypatch):
+    import numpy as np
+
+    from manifoldx import Transform
+    from manifoldx.components import Fade
+    from manifoldx.resources import StandardMaterial, cube
+
+    native = pytest.importorskip("manifoldx._core_native")
+    if not hasattr(native, "_NativeGraphics"):
+        pytest.skip("native renderer is unavailable")
+    monkeypatch.setenv("MANIFOLDX_CORE", "rust")
+    engine = Engine("Render streamed fades", width=64, height=64)
+    graphics = engine._graphics
+
+    def frame(time):
+        graphics.animation(time, (0, 0), [])
+        capture = graphics.capture(engine.world._native, 64, 64, None, None)
+        return np.frombuffer(capture["rgba"], dtype=np.uint8).reshape(64, 64, 4)
+
+    try:
+        engine.camera.set_pose((0, 0, 6), (0, 0, 0))
+        engine._register_component(Fade)
+        mesh = engine._mesh(cube(2, 2, 2))
+        transform = Transform().get_data(1).ravel().tolist()
+        old, new = (1, 0, 1, 0), (1, 0, 2, 0)
+        for key, version, color, fade in [(old, 1, "#ff0000", 1.0), (new, 2, "#00ff00", 0.0)]:
+            material = engine._material(StandardMaterial(color, faded=True))
+            assert graphics.stream_instances(key, version, mesh, material, (0, 0, 0),
+                                             transform, 0, [1.0, 1.0, 1.0], initial_fade=fade)
+        engine.render_frame(dt=0)
+        assert graphics.stream_result(1) and graphics.stream_result(2)
+        assert graphics.stream_transition(3, [(new, 2)], [(old, 1)], 0.25)
+
+        before, midpoint, after = (frame(t) for t in (1.0, 1.125, 1.25))
+        changed = np.any(before != after, axis=2)
+        assert changed.sum() > 100
+        from_old = np.all(midpoint == before, axis=2)
+        from_new = np.all(midpoint == after, axis=2)
+        assert np.all(from_old | from_new)
+        assert 0.45 < from_old[changed].mean() < 0.55
+        assert graphics.stream_result(3) is True
+    finally:
+        engine.close()
