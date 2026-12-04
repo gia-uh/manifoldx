@@ -1310,7 +1310,8 @@ class _NativeEngine:
             if texture is None and procedural is not None and procedural.mode == "image":
                 from PIL import Image
 
-                texture = self._upload_native_albedo(Image.fromarray(procedural.image()), None)
+                texture = self._upload_native_albedo(
+                    Image.fromarray(procedural.image()).convert("RGBA"), None)
                 material.albedo_map = texture
             if texture is not None and not self._owns_texture(texture):
                 raise ValueError("albedo texture belongs to a different graphics owner")
