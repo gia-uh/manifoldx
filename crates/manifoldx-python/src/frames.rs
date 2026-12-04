@@ -1410,6 +1410,7 @@ impl FrameLoop {
             feedback: feedback.map(|feed| Arc::clone(&feed.get().sample)),
             gui_feed: gui_feed.map(|feed| Arc::clone(&feed.get().latest)),
             cut_feed: cut_feed.map(|feed| Arc::clone(&feed.get().mailbox)),
+            line_feed: graphics.hosted_lines.get().cloned(),
             vehicle,
             registrations: Some(registrations),
             startup,
@@ -2214,6 +2215,7 @@ struct WindowFrames<'a> {
     feedback: Option<Arc<Mutex<Option<FrameObservation>>>>,
     gui_feed: Option<Arc<crate::gui::GuiMailbox>>,
     cut_feed: Option<Arc<crate::cut::CutMailbox>>,
+    line_feed: Option<Arc<graphics::LineMailbox>>,
     vehicle: Option<DesktopVehicle>,
     registrations: Option<Vec<Prepared>>,
     startup: Py<PyAny>,
@@ -2516,6 +2518,12 @@ impl WindowFrames<'_> {
                 }
             }
             feed.advance(focus);
+        }
+        if let Some(lines) = self.line_feed.as_ref().and_then(|feed| feed.take()) {
+            let _publication = frame_probe::span(Site::NativeLines);
+            frame_probe::lock(&self.scene, Site::SceneLock)
+                .unwrap()
+                .lines = Some(lines);
         }
         self.observe(size);
         self.report.events.clear();

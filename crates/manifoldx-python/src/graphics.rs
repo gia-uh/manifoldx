@@ -15,22 +15,22 @@ use manifoldx_render::manual::ManualData;
 use manifoldx_render::rect::RectRow;
 use manifoldx_render::renderer::{FixtureRenderFault, ViewOptions, ViewOrder, ViewRead};
 use manifoldx_render::shadow::ShadowOptions;
-use manifoldx_render::skin::{JointMatrices, validate_matrices};
+use manifoldx_render::skin::{validate_matrices, JointMatrices};
 use manifoldx_render::sprite::SpriteData;
 use manifoldx_render::volume::VolumeMaterialData;
 use manifoldx_render::{
-    Camera, DEFAULT_MAX_INSTANCES, DirectionalLight, MeshData, NativeRenderer, PointLight,
-    PostOptions, RenderError, RenderStats, RendererOptions, Shading, Sky, SpotLight,
-    StandardEffects, resolve_source,
+    resolve_source, Camera, DirectionalLight, MeshData, NativeRenderer, PointLight, PostOptions,
+    RenderError, RenderStats, RendererOptions, Shading, Sky, SpotLight, StandardEffects,
+    DEFAULT_MAX_INSTANCES,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::PyNativeWorld;
 use crate::gui::{Declaration, GuiState, Hit};
 use crate::stream_cells::{CellBatch, CellCommit, CellDraw, CellKey, StreamCells};
-use crate::vehicles::{SampleOutput, TileInput, tile_inputs};
+use crate::vehicles::{tile_inputs, SampleOutput, TileInput};
+use crate::PyNativeWorld;
 
 type PresentedPixels = (u32, u32, bool, Vec<u8>);
 type ComputeColumn = (Option<usize>, String, u32, bool);
@@ -239,7 +239,7 @@ pub(crate) struct Scene {
     rects: Arc<[RectRow]>,
     pub(crate) gui: GuiState,
     pub(crate) hosted_gui_page: Option<u32>,
-    lines: Option<Arc<LineOptions>>,
+    pub(crate) lines: Option<Arc<LineOptions>>,
     rect_before_post: bool,
     layers: Option<Arc<BTreeSet<i32>>>,
     time: f64,
@@ -696,7 +696,10 @@ impl Scene {
     }
 }
 
-pub(crate) fn compute_overrides(scene: &Mutex<Scene>, allow_python: bool) -> Result<HashMap<u32, u32>, RenderError> {
+pub(crate) fn compute_overrides(
+    scene: &Mutex<Scene>,
+    allow_python: bool,
+) -> Result<HashMap<u32, u32>, RenderError> {
     if frame_probe::lock(scene, Site::SceneLock)
         .unwrap()
         .compute_callbacks
@@ -705,7 +708,9 @@ pub(crate) fn compute_overrides(scene: &Mutex<Scene>, allow_python: bool) -> Res
         return Ok(HashMap::new());
     }
     if !allow_python {
-        return Err(RenderError::Resource("native-only desktop cannot use Python compute callbacks".into()));
+        return Err(RenderError::Resource(
+            "native-only desktop cannot use Python compute callbacks".into(),
+        ));
     }
     crate::attach_python(|py| {
         let callbacks: Vec<_> = frame_probe::lock(scene, Site::SceneLock)
@@ -798,10 +803,21 @@ pub(crate) fn source(world: &World) -> Result<manifoldx_render::InstanceSource, 
     )?)
 }
 
+/// Complete line layers prepared outside the desktop frame lane.
+#[derive(Default)]
+pub(crate) struct LineMailbox(Mutex<Option<Arc<LineOptions>>>);
+
+impl LineMailbox {
+    pub(crate) fn take(&self) -> Option<Arc<LineOptions>> {
+        self.0.try_lock().ok()?.take()
+    }
+}
+
 #[pyclass(frozen, module = "manifoldx._core_native", name = "_NativeGraphics")]
 pub(crate) struct NativeGraphics {
     pub(crate) scene: Arc<Mutex<Scene>>,
     presented: Arc<PresentedCapture>,
+    pub(crate) hosted_lines: std::sync::OnceLock<Arc<LineMailbox>>,
 }
 
 impl NativeGraphics {
@@ -831,6 +847,7 @@ impl NativeGraphics {
         Self {
             scene: Arc::new(Mutex::new(Scene::new())),
             presented: Arc::new(PresentedCapture::default()),
+            hosted_lines: std::sync::OnceLock::new(),
         }
     }
 
@@ -1111,6 +1128,51 @@ impl NativeGraphics {
         Ok(())
     }
 
+    fn host_lines(&self) -> PyResult<()> {
+        self.hosted_lines
+            .set(Arc::new(LineMailbox::default()))
+            .map_err(|_| PyValueError::new_err("desktop line hosting already configured"))
+    }
+
+    /// Publish all hosted line layers in draw order from an asynchronous producer.
+    fn publish_lines(
+        &self,
+        visible: bool,
+        bias: f32,
+        feather: f32,
+        layers: Vec<(String, [f32; 2], Vec<LineRow>)>,
+    ) -> PyResult<()> {
+        if !bias.is_finite() || !feather.is_finite() || bias < 0.0 || feather < 0.0 {
+            return Err(PyValueError::new_err("invalid line settings"));
+        }
+        let feed = self.hosted_lines.get().ok_or_else(|| {
+            PyValueError::new_err("configure desktop line hosting before publishing")
+        })?;
+        let mut next = Vec::with_capacity(layers.len());
+        for (key, look, rows) in layers {
+            if look.iter().any(|x| !x.is_finite()) {
+                return Err(PyValueError::new_err("invalid line layer look"));
+            }
+            if rows.len() > 1_000_000 || rows.iter().flatten().any(|x| !x.is_finite()) {
+                return Err(PyValueError::new_err("invalid line segments"));
+            }
+            next.push(LineLayer {
+                key,
+                rows: Arc::from(rows),
+                look,
+            });
+        }
+        let frame = Arc::new(LineOptions {
+            visible,
+            bias,
+            feather,
+            layers: next,
+        });
+        let old = feed.0.lock().unwrap().replace(frame);
+        drop(old);
+        Ok(())
+    }
+
     fn gui_font(&self, key: String, data: &Bound<'_, PyBytes>) -> PyResult<()> {
         frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
@@ -1127,16 +1189,30 @@ impl NativeGraphics {
     ) -> PyResult<()> {
         let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
         scene.gui.use_legacy_tree();
-        scene.gui.update(&rows, viewport, scale, exact).map_err(PyValueError::new_err)
+        scene
+            .gui
+            .update(&rows, viewport, scale, exact)
+            .map_err(PyValueError::new_err)
     }
 
     fn host_gui_page(&self, page: Option<u32>) {
-        frame_probe::lock(&self.scene, Site::SceneLock).unwrap().hosted_gui_page = page;
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .hosted_gui_page = page;
     }
 
-    fn gui_page(&self, id: u32, rows: Vec<Declaration>, design_height: Option<f32>, scale: f32) -> PyResult<()> {
-        frame_probe::lock(&self.scene, Site::SceneLock).unwrap().gui
-            .declare_page(id, rows, design_height, scale).map_err(PyValueError::new_err)
+    fn gui_page(
+        &self,
+        id: u32,
+        rows: Vec<Declaration>,
+        design_height: Option<f32>,
+        scale: f32,
+    ) -> PyResult<()> {
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .gui
+            .declare_page(id, rows, design_height, scale)
+            .map_err(PyValueError::new_err)
     }
 
     fn gui_pointer(&self, pointer: u64, phase: &str, point: [f32; 2]) -> PyResult<(bool, Hit)> {
