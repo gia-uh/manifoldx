@@ -1078,7 +1078,7 @@ class _NativeEngine:
         others = {int(index) for entity, (has_mesh, index) in owners.items()
                   if has_mesh and entity not in owned}
         registry = self._registries["Mesh"]
-        original = next((obj for mesh, obj in registry.values() if mesh in old), None)
+        original = next((obj for mesh, obj in registry.copy().values() if mesh in old), None)
         if original is not None and "positions" in original:
             n_old = len(original["positions"])
             n_new = len(np.asarray(geometry.get("positions", [])).reshape(-1, 3))
@@ -1658,7 +1658,7 @@ class _NativeEngine:
             ]
             self._graphics.lines(lines.visible, lines.bias, lines.feather, layers)
             self._line_rows = lines.layers
-        for _, material, version in self._registries["Material"].values():
+        for _, material, version in self._registries["Material"].copy().values():
             if material._version.value != version:
                 self._material(material)
         self._graphics.layers(_camera_layers(self.camera))
