@@ -184,7 +184,9 @@ impl Inspector {
             for pixel in image.rgba.chunks_exact(4) {
                 colors.insert([pixel[0], pixel[1], pixel[2]]);
             }
-            if colors.len() < 12 {
+            // Interior views can be dominated by a few materials. Require
+            // spatial variation, and let the independent rays test clearance.
+            if colors.len() < 4 {
                 return Err(resource(format!(
                     "{name}: only {} framebuffer colors",
                     colors.len()
