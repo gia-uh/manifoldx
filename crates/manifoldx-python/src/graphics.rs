@@ -15,22 +15,22 @@ use manifoldx_render::manual::ManualData;
 use manifoldx_render::rect::RectRow;
 use manifoldx_render::renderer::{FixtureRenderFault, ViewOptions, ViewOrder, ViewRead};
 use manifoldx_render::shadow::ShadowOptions;
-use manifoldx_render::skin::{validate_matrices, JointMatrices};
+use manifoldx_render::skin::{JointMatrices, validate_matrices};
 use manifoldx_render::sprite::SpriteData;
 use manifoldx_render::volume::VolumeMaterialData;
 use manifoldx_render::{
-    resolve_source, Camera, DirectionalLight, MeshData, NativeRenderer, PointLight, PostOptions,
-    RenderError, RenderStats, RendererOptions, Shading, Sky, SpotLight, StandardEffects,
-    DEFAULT_MAX_INSTANCES,
+    Camera, DEFAULT_MAX_INSTANCES, DirectionalLight, MeshData, NativeRenderer, PointLight,
+    PostOptions, RenderError, RenderStats, RendererOptions, Shading, Sky, SpotLight,
+    StandardEffects, resolve_source,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
+use crate::PyNativeWorld;
 use crate::gui::{Declaration, GuiState, Hit};
 use crate::stream_cells::{CellBatch, CellCommit, CellDraw, CellKey, StreamCells};
-use crate::vehicles::{tile_inputs, SampleOutput, TileInput};
-use crate::PyNativeWorld;
+use crate::vehicles::{SampleOutput, TileInput, tile_inputs};
 
 type PresentedPixels = (u32, u32, bool, Vec<u8>);
 type ComputeColumn = (Option<usize>, String, u32, bool);
@@ -696,10 +696,7 @@ impl Scene {
     }
 }
 
-pub(crate) fn compute_overrides(
-    scene: &Mutex<Scene>,
-    allow_python: bool,
-) -> Result<HashMap<u32, u32>, RenderError> {
+pub(crate) fn compute_overrides(scene: &Mutex<Scene>, allow_python: bool) -> Result<HashMap<u32, u32>, RenderError> {
     if frame_probe::lock(scene, Site::SceneLock)
         .unwrap()
         .compute_callbacks
@@ -708,9 +705,7 @@ pub(crate) fn compute_overrides(
         return Ok(HashMap::new());
     }
     if !allow_python {
-        return Err(RenderError::Resource(
-            "native-only desktop cannot use Python compute callbacks".into(),
-        ));
+        return Err(RenderError::Resource("native-only desktop cannot use Python compute callbacks".into()));
     }
     crate::attach_python(|py| {
         let callbacks: Vec<_> = frame_probe::lock(scene, Site::SceneLock)

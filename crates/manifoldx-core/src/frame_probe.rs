@@ -38,7 +38,7 @@ pub enum Site {
 }
 
 impl Site {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Startup,
         Self::Input,
         Self::Update,
