@@ -1,0 +1,32 @@
+{
+  "tested_commit": "8d3494ebc6fdf4d688401c40407a5e9f35bec003",
+  "wheel_sha256": "59a9f70405b6885b394ca92120700fd0e5aec40361f6269ee284d7b283aedf72",
+  "runs": {
+    "first_desktop": {
+      "adapter": "NVIDIA GeForce RTX 3060",
+      "size": [
+        1366,
+        699
+      ],
+      "presented": 360,
+      "python_frame_entries": 0,
+      "instances_per_sample": [
+        2080
+      ],
+      "samples": 360
+    },
+    "second_desktop": {
+      "adapter": "Quadro M2000M",
+      "size": [
+        1080,
+        720
+      ],
+      "presented": 60,
+      "python_frame_entries": 0,
+      "instances_per_sample": [
+        2080
+      ],
+      "samples": 60
+    }
+  }
+}

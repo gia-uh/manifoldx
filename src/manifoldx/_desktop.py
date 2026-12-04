@@ -225,6 +225,123 @@ class _EntityHandle:
         )
 
 
+class _SceneEntity:
+    def __init__(self, scene, entity):
+        self._scene = scene
+        self._entity = entity
+
+    def system(self, function):
+        from manifoldx.compute.kernel import _compile_entity
+
+        self._scene._require_setup()
+        world = self._scene._engine._world
+        world._register_kernel(_compile_entity(function), "cpu", self._entity)
+
+
+class _Scene:
+    def __init__(self, engine, name):
+        self._engine = engine
+        self.name = name
+        self.camera = Camera()
+        self._startup = []
+        self._selections = []
+        self._owners = {}
+        self._geometry = {}
+        self._setting_up = False
+
+    def _require_setup(self):
+        if not self._setting_up:
+            raise RuntimeError("scene entities and systems must be declared during startup")
+
+    def on(self, event):
+        if event != "startup":
+            raise ValueError("the scene supports only startup handlers")
+
+        def register(callback):
+            if self._engine._desktop_ran:
+                raise RuntimeError("scene startup registration has closed")
+            if iscoroutinefunction(callback):
+                raise TypeError("scene startup requires a synchronous setup function")
+            self._startup.append(callback)
+            return callback
+
+        return register
+
+    def select(self, component):
+        """Declare a live collection of the given component type."""
+        from manifoldx.compute._selection import _SceneSelection
+
+        if not isinstance(component, type) or not issubclass(component, (Component, Transform, Mesh)):
+            raise TypeError("scene.select requires a component class")
+        if issubclass(component, Component):
+            self._engine._register_component(component)
+        return _SceneSelection(self, component)
+
+    def spawn(self, geometry, *, color=None, position=None):
+        """Spawn a named entity or a single mesh with a transform."""
+        from manifoldx.modeling import Mesh as Geometry
+        from manifoldx.resources import PBR
+
+        self._require_setup()
+        if isinstance(geometry, Entity) and geometry._owner is None:
+            if color is not None or position is not None:
+                raise TypeError("named entities provide their own components")
+            fields = {
+                name: kind for name, kind in get_type_hints(type(geometry)).items()
+                if name not in Entity.__annotations__
+            }
+            provided = geometry._components
+            unknown = provided.keys() - fields.keys()
+            if unknown:
+                raise TypeError(f"unknown entity components: {', '.join(sorted(unknown))}")
+            components = []
+            for name, kind in fields.items():
+                if name not in provided and kind is Mesh:
+                    continue
+                value = provided.get(name)
+                if type(value) is not kind or not isinstance(value, (Transform, Mesh, Component)):
+                    raise TypeError(f"entity component {name!r} must be {kind.__name__}")
+                if isinstance(value, Mesh):
+                    shape = value._geometry
+                    if isinstance(shape, Geometry):
+                        key = id(shape)
+                        if key not in self._geometry:
+                            self._geometry[key] = (shape, shape.to_geometry())
+                        shape = self._geometry[key][1]
+                    components.append(Mesh(shape))
+                    if value._material is not None:
+                        components.append(Material(value._material))
+                else:
+                    components.append(value)
+            identity = self._engine.spawn(*components)._entities[0]
+            self._owners[identity] = {name: fields[name] for name in provided}
+            return identity
+
+        if not isinstance(geometry, Geometry):
+            raise TypeError("scene.spawn requires an Entity or modeling geometry")
+        components = [Mesh(geometry.to_geometry()), Transform(pos=position)]
+        if color is not None:
+            components.append(Material(PBR(color=color)))
+        identity = self._engine.spawn(*components)._entities[0]
+        self._owners[identity] = {"transform": Transform, "mesh": Mesh}
+        return _SceneEntity(self, identity)
+
+    def _setup(self, event):
+        self._setting_up = True
+        try:
+            for callback in self._startup:
+                callback(event)
+            for selection, function in self._selections:
+                selection._register(function)
+            self._engine.camera = self.camera
+        finally:
+            self._setting_up = False
+            self._startup.clear()
+            self._selections.clear()
+            self._owners.clear()
+            self._geometry.clear()
+
+
 class _NativeEngine:
     def __init__(
         self,
@@ -1709,11 +1826,25 @@ class _NativeEngine:
             for registry in self._registries.values():
                 registry.clear()
 
-    def run(self):
+    def _needs_application_frames(self):
+        return (
+            any(handlers for event, handlers in self._event_bus._handlers.items()
+                if event not in {"startup", "shutdown"})
+            or bool(self.gui or self._application_systems or self._dev_channel)
+            or bool(self._pending_tasks or self._tasks or self._event_bus._pending)
+            or self._registration_reload is not None
+        )
+
+    def scene(self, name):
+        return _Scene(self, name)
+
+    def run(self, scene=None):
         if current_thread() is not main_thread():
             raise RuntimeError("run the native desktop Engine on the main thread")
         if self.last_frame is not None or self._desktop_ran:
             raise RuntimeError("native desktop Engine requires a fresh window session")
+        if scene is not None and (not isinstance(scene, _Scene) or scene._engine is not self):
+            raise ValueError("run requires a scene created by this Engine")
         self._desktop_ran = True
         frames = os.environ.get("MANIFOLDX_DESKTOP_FRAMES")
         monitor = self.monitor if self.monitor is not None else os.environ.get("MANIFOLDX_MONITOR")
@@ -1739,15 +1870,28 @@ class _NativeEngine:
             return ready
 
         try:
+            # Compile scene declarations before handing registrations to Rust.
+            if scene is not None:
+                self._graphics.enable_camera_light()
+                setup = self._event_bus.on("startup")(scene._setup)
+                try:
+                    ready = startup()
+                finally:
+                    self._event_bus.off("startup", setup)
+                if not ready:
+                    return
+            application = None
+            if scene is None or self._needs_application_frames():
+                application = (self._desktop_begin_frame, self._desktop_finish_frame)
             self.desktop_report = self._world._loop.run_desktop(
                 self._graphics,
                 options,
                 self._world._systems,
-                startup,
-                self._desktop_key,
+                startup if scene is None else None,
+                self._desktop_key if application is not None else None,
                 self._position_binding,
                 self._desktop_probe,
-                (self._desktop_begin_frame, self._desktop_finish_frame),
+                application,
                 debug=debug,
                 pipelined=bool(self.pipelined),
                 realtime=self._fixed_dt is None and self.pipelined is not None,
@@ -1758,6 +1902,7 @@ class _NativeEngine:
                 Path(location).write_text(json.dumps(self.desktop_report, indent=2) + "\n")
         finally:
             self._world._running = False
+            self._world._started |= self._world._loop.stopped
             if self._position_binding is not None:
                 self._world._resident_closed = self._position_binding[0]
             self.close()

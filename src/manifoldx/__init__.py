@@ -20,11 +20,13 @@ from manifoldx.systems import Query
 from manifoldx.components import Transform, Mesh, Material, Colors, Layer, Tint, Fade, Palette
 from manifoldx.camera import Camera
 from manifoldx.input import KeyEvent, PointerEvent, WheelEvent, ResizeEvent
+from manifoldx.resources import PBR as PBR
 from manifoldx.resources import cube, sphere, plane, basic, phong, standard
 from manifoldx.assets import load_obj
 from manifoldx.textures import load_texture, texture_from_array, texture_from_svg, write_texture
 from manifoldx.skinning import MAX_JOINTS
 from manifoldx import compute  # noqa: E402, F401
+from manifoldx import modeling  # noqa: E402, F401
 from manifoldx import physics  # noqa: E402, F401
 from manifoldx import random  # noqa: E402, F401
 from manifoldx import viz  # noqa: E402, F401
@@ -144,6 +146,7 @@ __all__ = [
     "material",
     "colors",
     "compute",
+    "modeling",
     "physics",
     "random",
     "viz",

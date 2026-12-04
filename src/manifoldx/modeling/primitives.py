@@ -61,7 +61,9 @@ def _subdivide_midpoint(verts: np.ndarray, faces: np.ndarray):
     return np.array(verts, dtype=np.float64), np.array(new_faces, dtype=np.int64)
 
 
-def box(width: float = 1.0, height: float = 1.0, depth: float = 1.0) -> Mesh:
+def box(width: float = 1.0, height: float = 1.0, depth: float = 1.0, *, size: float | None = None) -> Mesh:
+    if size is not None:
+        width = height = depth = size
     hx, hy, hz = width / 2, height / 2, depth / 2
     corners = np.array(
         [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
@@ -76,6 +78,26 @@ def box(width: float = 1.0, height: float = 1.0, depth: float = 1.0) -> Mesh:
     for a, b, c, d in quads:
         faces += [[a, c, b], [a, d, c]]   # CCW from outside (outward normals)
     return Mesh(positions=corners, faces=np.array(faces, dtype=np.uint32))
+
+
+def sphere(*, radius: float = 1.0) -> Mesh:
+    """Create an icosphere of the given radius."""
+    return icosphere(radius=radius)
+
+
+def pyramid(*, base: float = 1.0, height: float = 1.0) -> Mesh:
+    """Create a square pyramid centered on its bounding box."""
+    half = base / 2
+    bottom = -height / 2
+    return Mesh(
+        positions=np.array(
+            [(-half, bottom, -half), (half, bottom, -half), (half, bottom, half),
+             (-half, bottom, half), (0, height / 2, 0)],
+            dtype=np.float32,
+        ),
+        faces=np.array([(0, 1, 2), (0, 2, 3), (0, 4, 1), (1, 4, 2), (2, 4, 3), (3, 4, 0)],
+                       dtype=np.uint32),
+    )
 
 
 def box_between(a, b) -> Mesh:
