@@ -1396,6 +1396,8 @@ impl FrameLoop {
                     keymap,
                     pressed: HashSet::new(),
                     contact,
+                    relocation_complete: 0,
+                    pending_relocation: None,
                 })
             })
             .transpose()?;
@@ -1830,7 +1832,7 @@ impl NativeFramePolicy {
         }
         let pointer = capsule
             .pointer_checked(Some(FRAME_POLICY_NAME))
-            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v2"))?;
+            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v3"))?;
         let context = capsule.context()? as usize;
         Ok(Self {
             function: unsafe {
@@ -1883,6 +1885,7 @@ impl NativeFramePolicy {
         self.input.dt = clock.dt();
         self.input.size = size;
         self.input.dpi = dpi;
+        self.input.relocation_complete = vehicle.map_or(0, |vehicle| vehicle.relocation_complete);
         if let Some((position, rotation)) = vehicle
             .and_then(|vehicle| vehicle.runtime.as_ref())
             .and_then(Runtime::vehicle_pose)
@@ -1927,6 +1930,16 @@ impl DesktopVehicleContact {
         controller: &mut VehicleController,
     ) -> Result<bool, String> {
         let ([x, _, z], _) = runtime.vehicle_pose().unwrap();
+        self.prepare(runtime, controller, x, z)
+    }
+
+    fn prepare(
+        &mut self,
+        runtime: &mut Runtime,
+        controller: &mut VehicleController,
+        x: f64,
+        z: f64,
+    ) -> Result<bool, String> {
         if let Some((version, snapshot)) = self
             .feed
             .newer_than(self.loaded.as_ref().map(|(version, _)| *version))
@@ -1968,6 +1981,8 @@ struct DesktopVehicle {
     keymap: [Vec<String>; 5],
     pressed: HashSet<String>,
     contact: Option<DesktopVehicleContact>,
+    relocation_complete: u64,
+    pending_relocation: Option<(u64, [f64; 2])>,
 }
 
 impl DesktopVehicle {
@@ -1998,6 +2013,38 @@ impl DesktopVehicle {
         Ok(())
     }
 
+    fn relocate(&mut self, policy: Option<&FrameOutput>) -> Result<bool, String> {
+        self.pending_relocation = None;
+        let Some(policy) = policy.filter(|policy| policy.relocate > self.relocation_complete)
+        else {
+            return Ok(false);
+        };
+        let [x, z, near, yaw] = policy.relocation;
+        if !x.is_finite() || !z.is_finite() || near.is_infinite() || !yaw.is_finite() {
+            return Err("invalid native vehicle relocation".into());
+        }
+        let runtime = self.runtime.as_mut().unwrap();
+        let height = if let Some(contact) = &mut self.contact {
+            if contact.prepare(runtime, &mut self.controller, x, z)? {
+                contact
+                    .loaded
+                    .as_ref()
+                    .and_then(|(_, snapshot)| snapshot.height(x, z, Some(near)).ok())
+            } else {
+                None
+            }
+        } else {
+            runtime.vehicle_ground_height(x, z, near)
+        };
+        if let Some(height) = height {
+            self.controller.relocate(runtime, [x, height, z], yaw)?;
+            self.relocation_complete = policy.relocate;
+        } else {
+            self.pending_relocation = Some((policy.relocate, [x, z]));
+        }
+        Ok(true)
+    }
+
     fn update(
         &mut self,
         world: &mut World,
@@ -2021,6 +2068,7 @@ impl DesktopVehicle {
                 handbrake,
             }
         };
+        let relocating = self.relocate(policy).map_err(RenderError::Window)?;
         let runtime = self.runtime.as_mut().unwrap();
         let ready = match self.contact.as_mut() {
             Some(contact) => contact
@@ -2028,7 +2076,7 @@ impl DesktopVehicle {
                 .map_err(RenderError::Window)?,
             None => true,
         };
-        if ready && policy.is_none_or(|policy| policy.drive != 0) {
+        if ready && !relocating && policy.is_none_or(|policy| policy.drive != 0) {
             self.controller
                 .update(runtime, controls, dt)
                 .map_err(RenderError::Window)?;
@@ -2071,7 +2119,14 @@ impl Drop for DesktopVehicle {
 }
 
 type VehicleMotion = ([f64; 3], [f64; 4], [f64; 3], i32, f64, f64);
-type FrameObservation = (u64, [f64; 3], [f64; 3], [u32; 2], Option<VehicleMotion>);
+type FrameObservation = (
+    u64,
+    [f64; 3],
+    [f64; 3],
+    [u32; 2],
+    Option<VehicleMotion>,
+    Option<(u64, [f64; 2])>,
+);
 
 #[pyclass(name = "_DesktopFeedback", module = "manifoldx._core_native", frozen)]
 struct DesktopFeedback {
@@ -2089,7 +2144,8 @@ impl DesktopFeedback {
 
     /// Latest complete tick, camera eye and target in world coordinates,
     /// viewport size, and optional vehicle position, rotation, velocity,
-    /// gearbox, RPM and wheel ground height. Called by asynchronous readers.
+    /// gearbox, RPM and wheel ground height, followed by any pending relocation.
+    /// Called by asynchronous readers.
     fn latest(&self, py: Python<'_>, after: Option<u64>) -> Option<FrameObservation> {
         py.detach(|| {
             self.sample
@@ -2275,7 +2331,11 @@ impl WindowFrames<'_> {
             .and_then(|vehicle| vehicle.runtime.as_ref())
             .and_then(Runtime::vehicle_motion);
         if let Ok(mut sample) = feedback.try_lock() {
-            *sample = Some((self.clock.tick(), eye, target, size, motion));
+            let relocation = self
+                .vehicle
+                .as_ref()
+                .and_then(|vehicle| vehicle.pending_relocation);
+            *sample = Some((self.clock.tick(), eye, target, size, motion, relocation));
         }
     }
 

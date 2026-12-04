@@ -145,7 +145,8 @@ def exercise(output, positive):
     np.testing.assert_allclose(data["transform"], state["position"], rtol=1e-6)
     assert abs(data["wheel"][5]) > 1e-4, data["wheel"]
     assert abs(state["wheel_turn"][0]) > 0.1, state["wheel_turn"]
-    tick, _, _, size, observed = data["observation"]
+    tick, _, _, size, observed, relocation = data["observation"]
+    assert relocation is None
     assert tick == FRAMES - 1 and size == [320, 240]
     assert observed[0] == state["position"] and observed[3:5] == [state["gear"], state["rpm"]]
     probe = report["frame_probe"]

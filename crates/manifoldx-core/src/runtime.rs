@@ -830,6 +830,11 @@ impl Runtime {
         self.vehicle.as_ref().map(|vehicle| vehicle.sim.pose())
     }
 
+    pub fn vehicle_ground_height(&self, x: f64, z: f64, near: f64) -> Option<f64> {
+        let height = self.vehicle.as_ref()?.sim.ground().height(x, z, near);
+        height.is_finite().then_some(height)
+    }
+
     pub fn vehicle_motion(&self) -> Option<([f64; 3], [f64; 4], [f64; 3], i32, f64, f64)> {
         self.vehicle.as_ref().map(|vehicle| vehicle.sim.motion())
     }
