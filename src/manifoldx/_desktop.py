@@ -679,7 +679,7 @@ class _NativeEngine:
                 resize = ResizeEvent(round(self.w / dpi), round(self.h / dpi), dpi)
                 self.input._record_resize(resize)
                 self.emit("resize", resize)
-                if self.gui or self._debug_hud:
+                if self._hosted_gui_page is None and (self.gui or self._debug_hud):
                     self._gui_runtime.sync()
             self._window_events(events)
             self._begin_application_frame(self._last_dt)

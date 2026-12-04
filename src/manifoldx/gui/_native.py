@@ -208,20 +208,32 @@ class _NativeGui:
             self._images[key] = self._engine._upload_native_albedo(PillowImage.fromarray(rgba), None)
         return self._images[key]
 
+    def _interaction_widgets(self):
+        page = self._engine._hosted_gui_page
+        if page is None:
+            return self._widgets, self.scale
+        declaration = self._native_pages.get(page)
+        widgets = declaration[0] if declaration is not None else {}
+        gui = self._engine.gui
+        scale = gui.effective_scale(self._engine.h) if gui.design_height else gui.scale * self.dpi
+        return widgets, scale
+
     def pointer(self, event, phase):
         self.last_target = None
         engine = self._engine
         if engine.input.pointer_captured:
             return False
-        if not self._widgets:
+        widgets, scale = self._interaction_widgets()
+        if not widgets:
             return False
-        scale = self.scale
         x, y = event.x / scale, event.y / scale
         consumed, hit = engine._graphics.gui_pointer(getattr(event, "pointer_id", 0), phase, (x, y))
         engine.gui.pointer_over_gui |= consumed
         if hit is not None:
             identifier, box = hit
-            widget = self._widgets[identifier]
+            widget = widgets.get(identifier)
+            if widget is None:
+                return consumed
             self.last_target = getattr(widget, "name", None)
             widget._layout_box = LayoutBox(*box)
             hook = getattr(widget, f"_on_pointer_{phase}", None)
@@ -232,7 +244,8 @@ class _NativeGui:
     def key(self, event):
         self.last_target = None
         sign = STEPS.get(event.key)
-        widget = self._widgets.get(self._engine._graphics.gui_focus()) if sign is not None else None
+        widgets, _ = self._interaction_widgets()
+        widget = widgets.get(self._engine._graphics.gui_focus()) if sign is not None else None
         if isinstance(widget, Slider):
             self.last_target = widget.name
             widget._on_step(sign, self._engine)
