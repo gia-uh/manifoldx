@@ -26,6 +26,77 @@ pub struct Face {
     pub surface: u16,
 }
 
+pub type SolidMesh = (Vec<[f64; 3]>, Vec<[usize; 3]>, Vec<u16>);
+
+/// Union closed, oriented shells and preserve the surface ID of each exposed face.
+pub fn union_solid_shells(solids: Vec<SolidMesh>) -> Result<SolidMesh, String> {
+    use manifold_rust::manifold::Manifold;
+    use manifold_rust::types::{Error, MeshGL64, OpType};
+
+    let mut shells = Vec::with_capacity(solids.len());
+    let mut surfaces = Vec::new();
+    for (vertices, faces, materials) in solids {
+        if faces.len() != materials.len()
+            || faces.iter().flatten().any(|&v| v >= vertices.len())
+            || vertices.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err("invalid closed solid mesh".into());
+        }
+        let tri_verts: Vec<_> = faces.into_iter().flatten().map(|v| v as u64).collect();
+        let start = surfaces.len();
+        surfaces.extend(materials);
+        let input = MeshGL64 {
+            num_prop: 3,
+            vert_properties: vertices.into_iter().flatten().collect(),
+            run_index: vec![0, tri_verts.len() as u64],
+            run_original_id: vec![Manifold::reserve_ids(1)],
+            tri_verts,
+            face_id: (start as u64..surfaces.len() as u64).collect(),
+            ..Default::default()
+        };
+        let shell = Manifold::from_mesh_gl64(&input);
+        if shell.status() != Error::NoError {
+            return Err(format!("invalid closed solid shell: {:?}", shell.status()));
+        }
+        shells.push(shell);
+    }
+    let union = Manifold::batch_boolean(&shells, OpType::Add);
+    if union.status() != Error::NoError {
+        return Err(format!("solid union failed: {:?}", union.status()));
+    }
+    let mesh = union.get_mesh_gl64(-1);
+    if mesh.face_id.len() != mesh.num_tri() {
+        return Err("lost solid face provenance".into());
+    }
+    let mut index: Vec<_> = (0..mesh.num_vert()).collect();
+    for (&from, &to) in mesh.merge_from_vert.iter().zip(&mesh.merge_to_vert) {
+        index[from as usize] = to as usize;
+    }
+    let faces = mesh
+        .tri_verts
+        .chunks_exact(3)
+        .map(|face| {
+            [
+                index[face[0] as usize],
+                index[face[1] as usize],
+                index[face[2] as usize],
+            ]
+        })
+        .collect();
+    let vertices = (0..mesh.num_vert()).map(|v| mesh.get_vert_pos(v)).collect();
+    let materials = mesh
+        .face_id
+        .iter()
+        .map(|&id| {
+            surfaces
+                .get(id as usize)
+                .copied()
+                .ok_or("lost solid face provenance")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((vertices, faces, materials))
+}
+
 impl Lattice {
     pub fn new(x: Vec<f32>, z: Vec<f32>, levels: usize, heights: Vec<f32>) -> Result<Self, String> {
         for (axis, stations) in [("x", &x), ("z", &z)] {
@@ -576,6 +647,45 @@ fn cross(a: Point, b: Point) -> Point {
 #[cfg(test)]
 mod contour_tests {
     use super::*;
+
+    #[test]
+    fn union_removes_internal_faces_and_keeps_source_surfaces() {
+        let slab = |x: f32, surface| {
+            let geometry = ContourPrisms::new(
+                vec![[x, 0.], [x, 1.], [x + 1., 0.], [x + 1., 1.]],
+                vec![[0, 1, 2], [1, 3, 2]],
+                2,
+                [0., 1.].repeat(4),
+            )
+            .unwrap();
+            let shell = geometry.shell(&[Some([surface; 3]); 2], 0..2).unwrap();
+            (
+                geometry
+                    .positions()
+                    .iter()
+                    .map(|p| p.map(f64::from))
+                    .collect(),
+                shell.iter().map(|f| f.vertices).collect(),
+                shell.iter().map(|f| f.surface).collect(),
+            )
+        };
+        let (points, faces, materials) =
+            union_solid_shells(vec![slab(0., 7), slab(0.5, 9)]).unwrap();
+        let points: Vec<_> = points.iter().map(|p| p.map(|x| x as f32)).collect();
+        let faces: Vec<_> = faces
+            .into_iter()
+            .zip(materials)
+            .map(|(vertices, surface)| Face { vertices, surface })
+            .collect();
+        assert_eq!(audit_shell(&points, &faces), ShellAudit::default());
+        assert!(faces.iter().any(|f| f.surface == 7));
+        assert!(faces.iter().any(|f| f.surface == 9));
+        assert_eq!(
+            first_hit(&points, &faces, [0.25, 0.5, 0.5], [1.25, 0.5, 0.5]),
+            None
+        );
+        assert!(first_hit(&points, &faces, [-1., 0.5, 0.5], [0.25, 0.5, 0.5]).is_some());
+    }
 
     #[test]
     fn curved_bore_is_closed_and_open_to_travel_across_chunks() {

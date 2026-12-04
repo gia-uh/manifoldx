@@ -1,4 +1,4 @@
-use manifoldx_core::road_terrain::{ContourPrisms, Point};
+use manifoldx_core::road_terrain::{union_solid_shells, ContourPrisms, Point, SolidMesh};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -23,5 +23,12 @@ fn contour_prism_shell(
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(contour_prism_shell, m)?)?;
+    m.add_function(wrap_pyfunction!(contour_solid_union, m)?)?;
     Ok(())
+}
+
+#[pyfunction]
+fn contour_solid_union(py: Python<'_>, solids: Vec<SolidMesh>) -> PyResult<SolidMesh> {
+    py.detach(move || union_solid_shells(solids))
+        .map_err(PyValueError::new_err::<String>)
 }
