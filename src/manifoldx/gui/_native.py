@@ -35,7 +35,7 @@ class _NativeGui:
         self._hud_panel = None
         self._hud_texts = []
 
-    def _describe(self, panels, scale, supersample, refresh):
+    def _describe(self, panels, scale, supersample, refresh, *, native_actions=False):
         declarations = []
         widgets = {}
         used_images = set()
@@ -79,6 +79,8 @@ class _NativeGui:
                     texture.id, image_size, style.get("flex") is not None,
                     style.get("uv") or (0, 0, 1, 1),
                 )
+            elif native_actions and isinstance(widget, Panel) and getattr(widget, "_is_gui_interactive", False):
+                kind = 7
             elif not isinstance(widget, Panel):
                 raise NotImplementedError(f"native GUI widget {type(widget).__name__}")
             index = len(declarations)
@@ -120,7 +122,7 @@ class _NativeGui:
         engine = self._engine
         style = (engine.gui.design_height, engine.gui.scale)
         scale = engine.gui.effective_scale(engine.h) if style[0] else style[1] * self.dpi
-        rows, widgets, images = self._describe(panels, scale, 1, False)
+        rows, widgets, images = self._describe(panels, scale, 1, False, native_actions=True)
         engine._graphics.gui_page(id, rows, *style)
         self._retain_page(id, widgets, images)
 
@@ -129,7 +131,7 @@ class _NativeGui:
         engine = self._engine
         style = (engine.gui.design_height, engine.gui.scale)
         scale = engine.gui.effective_scale(viewport[1]) if style[0] else style[1] * self.dpi
-        rows, widgets, images = self._describe(panels, scale, 1, False)
+        rows, widgets, images = self._describe(panels, scale, 1, False, native_actions=True)
         accepted = feed.publish(id, rows, *style)
         if accepted:
             self._retain_page(id, widgets, images)

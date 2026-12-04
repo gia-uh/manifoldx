@@ -67,7 +67,6 @@ impl GuiMailbox {
     }
 }
 
-
 #[pymethods]
 impl DesktopGuiFeed {
     #[new]
@@ -96,8 +95,9 @@ impl DesktopGuiFeed {
             };
             *slot = Some((id, page));
             Ok(true)
-        }).map_err(pyo3::exceptions::PyRuntimeError::new_err)
-
+        })
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+    }
 }
 
 #[derive(Default)]
@@ -137,7 +137,7 @@ impl GuiState {
             let invalid = || "invalid native GUI widget";
             let label = label.map(|(value, font, size)| Text { value, font, size });
             let widget = match kind {
-                0 => Widget::Panel,
+                0 | 7 => Widget::Panel,
                 1 => Widget::Text(label.ok_or_else(invalid)?, value),
                 2 => Widget::Button(label.ok_or_else(invalid)?),
                 3 => Widget::Slider(value),
@@ -166,7 +166,7 @@ impl GuiState {
                 size,
                 flex,
                 intrinsic: self.painter.intrinsic(&widget),
-                interactive: matches!(kind, 2..=5),
+                interactive: matches!(kind, 2..=5 | 7),
                 captures: matches!(kind, 3 | 5),
             });
             widgets.push((
@@ -204,8 +204,16 @@ impl GuiState {
         Ok(())
     }
 
-    pub(crate) fn accept_page_update(&mut self, mailbox: &GuiMailbox) -> Result<bool, &'static str> {
-        let Some((id, page)) = mailbox.slot.try_lock().ok().and_then(|mut slot| slot.take()) else {
+    pub(crate) fn accept_page_update(
+        &mut self,
+        mailbox: &GuiMailbox,
+    ) -> Result<bool, &'static str> {
+        let Some((id, page)) = mailbox
+            .slot
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        else {
             return Ok(false);
         };
         let current = self
