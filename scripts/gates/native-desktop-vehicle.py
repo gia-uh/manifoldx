@@ -1,0 +1,95 @@
+"""Verify native vehicle input and Python entry counts using a real desktop surface."""
+
+import argparse
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+TITLE = "Native vehicle controller fixture"
+FRAMES = 900
+GATE = Path(__file__).with_name("native-desktop.py")
+EXAMPLE = GATE.parents[2] / "examples" / "native_vehicles.py"
+
+
+def worker(output, positive):
+    from manifoldx import Engine, Mesh, Transform, _core_native as native
+    from manifoldx.resources import cube
+
+    fixture = runpy.run_path(str(EXAMPLE))
+    spec = fixture["public_spec"](mass=1030.0, max_steer=0.48)
+    simulation = native._VehicleSim(asdict(spec))
+    simulation.set_flat_ground(grip=0.82)
+    simulation.place(0, 0, 0, 0)
+    physics = native._NativeWorld(1)
+    runtime = native.NativeVehicleRuntime(physics, fixture["spawn"](physics), simulation)
+
+    engine = Engine(TITLE, width=320, height=240)
+    engine.spawn(Mesh(cube(1.0, 0.5, 0.65)), Transform())
+    entity = engine.world.query("Transform").read().entities[0]
+    handles = np.array([[entity.slot, entity.generation]], dtype="<u8")
+
+    def injected_callback(snapshot, commands):
+        pass
+
+    registrations = [("injected callback", None, [], [], injected_callback)] if positive else []
+    options = (TITLE, 320, 240, False, None, "fifo", 120, FRAMES, False)
+    report = engine._world._loop.run_desktop(
+        engine._graphics, options, registrations, engine._start, None, None,
+        (False, False, False, None),
+        vehicle=(runtime, handles, (["a"], ["d"], ["w"], ["s"], ["Space"]), (1, 1, 1), 4),
+    )
+    state = runtime.snapshot()
+    position = engine.world.query("Transform").read().numpy()[0, :3].tolist()
+    output.write_text(json.dumps({"desktop": report, "state": state, "transform": position}, default=str))
+    runtime.close()
+    engine.close()
+
+
+def exercise(output, positive):
+    gate = runpy.run_path(str(GATE))
+    env = os.environ | {"MANIFOLDX_CORE": "rust", "MANIFOLDX_FRAME_PROBE": "1"}
+    flags = ["--positive"] if positive else []
+    with subprocess.Popen([sys.executable, __file__, str(output), "--worker", *flags], env=env) as process:
+        try:
+            window = gate["window_id"](process, TITLE)
+            keyboard = gate["_Keyboard"](window)
+            try:
+                for _ in range(8):
+                    if process.poll() is not None:
+                        break
+                    keyboard.key_w(True)
+                    time.sleep(0.06)
+            finally:
+                keyboard.close()
+            assert process.wait(timeout=30) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    data = json.loads(output.read_text())
+    report, state = data["desktop"], data["state"]
+    assert report["presented"] == FRAMES, report["presented"]
+    assert state["position"][0] > 0.25, state["position"]
+    assert sum(state["load"]) > 0, state["load"]
+    np.testing.assert_allclose(data["transform"], state["position"], rtol=1e-6)
+    probe = report["frame_probe"]
+    attach = probe["sites"].index("PythonAttach")
+    assert [seq for seq, _ in probe["frames"]] == list(range(1, FRAMES + 1))
+    assert all(counts[attach][0] == int(positive) for _, counts in probe["frames"])
+    print(f"{FRAMES} presents, {int(positive)} Python attachments per frame")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--positive", action="store_true")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    (worker if args.worker else exercise)(args.output.resolve(), args.positive)
