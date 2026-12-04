@@ -1,14 +1,15 @@
 //! Fused frame ownership. The GIL is acquired only by explicit participants.
 use super::*;
-use manifoldx_core::clock::{conflicts, Cadence, FrameClock};
+use manifoldx_core::clock::{Cadence, FrameClock, conflicts};
 use manifoldx_core::contact::{ContactFeed, ContactSnapshot};
 use manifoldx_core::ecs::{Compare, ComponentReadout, ComponentSchema, Scalar, Selection};
 use manifoldx_core::frame_probe::{self, Site};
 use manifoldx_core::kernel::Program;
 use manifoldx_core::runtime::{
-    apply, Admission, Command, Control, Runtime, Staged, VehicleController, MAX_COMMAND_BYTES,
+    Admission, Command, Control, MAX_COMMAND_BYTES, Runtime, Staged, VehicleController, apply,
 };
 use manifoldx_render::{
+    FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
     desktop::{self, DesktopApplication, DesktopInfo, DesktopOptions, PresentedFrame},
     gui::Pointer,
     resident::{PositionSpec, ResidentKernel},
@@ -19,14 +20,14 @@ use manifoldx_render::{
         keyboard::{Key, ModifiersState, NamedKey},
         window::Window,
     },
-    FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
-use manifoldx_sdk::{ContactSample, FrameInput, FrameOutput, FramePolicyFn, FRAME_POLICY_NAME};
+use manifoldx_sdk::{ContactSample, FRAME_POLICY_NAME, FrameInput, FrameOutput, FramePolicyFn};
 use pyo3::types::{PyCapsule, PyTracebackMethods, PyTuple};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1407,7 +1408,7 @@ impl FrameLoop {
             owner: self,
             native_only,
             frame_policy,
-            feedback: feedback.map(|feed| Arc::clone(&feed.get().sample)),
+            feedback: feedback.map(|feed| Arc::clone(&feed.get().state)),
             gui_feed: gui_feed.map(|feed| Arc::clone(&feed.get().latest)),
             cut_feed: cut_feed.map(|feed| Arc::clone(&feed.get().mailbox)),
             line_feed: graphics.hosted_lines.get().cloned(),
@@ -1865,7 +1866,7 @@ impl NativeFramePolicy {
         }
         let pointer = capsule
             .pointer_checked(Some(FRAME_POLICY_NAME))
-            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v5"))?;
+            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v6"))?;
         let context = capsule.context()? as usize;
         Ok(Self {
             function: unsafe {
@@ -1914,12 +1915,14 @@ impl NativeFramePolicy {
         dpi: f64,
         origin: [f64; 2],
         vehicle: Option<&DesktopVehicle>,
+        action_ack: u64,
     ) -> Result<FrameOutput, RenderError> {
         self.input.tick = clock.tick();
         self.input.dt = clock.dt();
         self.input.size = size;
         self.input.dpi = dpi;
         self.input.scene_origin = origin;
+        self.input.action_ack = action_ack;
         self.input.relocation_complete = vehicle.map_or(0, |vehicle| vehicle.relocation_complete);
         if let Some((position, rotation, velocity, _, _, ground)) = vehicle
             .and_then(|vehicle| vehicle.runtime.as_ref())
@@ -1958,6 +1961,7 @@ impl NativeFramePolicy {
             || output.set_camera > 1
             || output.set_gui_page > 1
             || output.set_terrain_focus > 1
+            || (output.action_id != 0 && !output.action_data.iter().all(|arg| arg.is_finite()))
         {
             return Err(RenderError::Window(format!(
                 "invalid native frame policy output (status {status})"
@@ -2179,9 +2183,30 @@ type FrameObservation = (
     Option<(u64, [f64; 2])>,
 );
 
+type ApplicationAction = (u64, u32, [f64; 4]);
+
+#[derive(Default)]
+struct FeedbackState {
+    sample: Mutex<Option<FrameObservation>>,
+    action: Mutex<Option<ApplicationAction>>,
+    acknowledgement: AtomicU64,
+}
+
+impl FeedbackState {
+    fn publish_action(&self, output: &FrameOutput) {
+        let id = output.action_id;
+        if let Ok(mut action) = self.action.try_lock()
+            && action.is_none()
+            && id > self.acknowledgement.load(Ordering::Acquire)
+        {
+            *action = Some((id, output.action_kind, output.action_data));
+        }
+    }
+}
+
 #[pyclass(name = "_DesktopFeedback", module = "manifoldx._core_native", frozen)]
 struct DesktopFeedback {
-    sample: Arc<Mutex<Option<FrameObservation>>>,
+    state: Arc<FeedbackState>,
 }
 
 #[pymethods]
@@ -2189,7 +2214,7 @@ impl DesktopFeedback {
     #[new]
     fn new() -> Self {
         Self {
-            sample: Arc::new(Mutex::new(None)),
+            state: Arc::new(FeedbackState::default()),
         }
     }
 
@@ -2199,12 +2224,30 @@ impl DesktopFeedback {
     /// Called by asynchronous readers.
     fn latest(&self, py: Python<'_>, after: Option<u64>) -> Option<FrameObservation> {
         py.detach(|| {
-            self.sample
+            self.state
+                .sample
                 .lock()
                 .ok()
                 .and_then(|sample| *sample)
                 .filter(|sample| after.is_none_or(|tick| sample.0 > tick))
         })
+    }
+
+    /// The action persists until an asynchronous consumer acknowledges it.
+    fn pending_action(&self) -> Option<ApplicationAction> {
+        self.state.action.lock().ok().and_then(|action| *action)
+    }
+
+    fn acknowledge_action(&self, id: u64) -> bool {
+        let Ok(mut action) = self.state.action.lock() else {
+            return false;
+        };
+        if !action.is_some_and(|(current, _, _)| current == id) {
+            return false;
+        }
+        self.state.acknowledgement.store(id, Ordering::Release);
+        *action = None;
+        true
     }
 }
 
@@ -2212,7 +2255,7 @@ struct WindowFrames<'a> {
     owner: &'a FrameLoop,
     native_only: bool,
     frame_policy: Option<NativeFramePolicy>,
-    feedback: Option<Arc<Mutex<Option<FrameObservation>>>>,
+    feedback: Option<Arc<FeedbackState>>,
     gui_feed: Option<Arc<crate::gui::GuiMailbox>>,
     cut_feed: Option<Arc<crate::cut::CutMailbox>>,
     line_feed: Option<Arc<graphics::LineMailbox>>,
@@ -2384,7 +2427,7 @@ impl WindowFrames<'_> {
             .as_ref()
             .and_then(|vehicle| vehicle.runtime.as_ref())
             .and_then(Runtime::vehicle_motion);
-        if let Ok(mut sample) = feedback.try_lock() {
+        if let Ok(mut sample) = feedback.sample.try_lock() {
             let relocation = self
                 .vehicle
                 .as_ref()
@@ -2445,10 +2488,22 @@ impl WindowFrames<'_> {
         } else {
             [0.0; 2]
         };
+        let action_ack = self.feedback.as_ref().map_or(0, |feedback| {
+            feedback.acknowledgement.load(Ordering::Acquire)
+        });
         let policy = self
             .frame_policy
             .as_mut()
-            .map(|policy| policy.step(&self.clock, size, dpi, origin, self.vehicle.as_ref()))
+            .map(|policy| {
+                policy.step(
+                    &self.clock,
+                    size,
+                    dpi,
+                    origin,
+                    self.vehicle.as_ref(),
+                    action_ack,
+                )
+            })
             .transpose()?;
         if let Some(vehicle) = &mut self.vehicle {
             let world = self.world.as_mut().expect("desktop start owns the World");
@@ -2524,6 +2579,14 @@ impl WindowFrames<'_> {
             frame_probe::lock(&self.scene, Site::SceneLock)
                 .unwrap()
                 .lines = Some(lines);
+        }
+        if let Some(output) = policy.as_ref().filter(|output| output.action_id != 0) {
+            let feedback = self.feedback.as_ref().ok_or_else(|| {
+                RenderError::Window(
+                    "native frame action requires a desktop feedback channel".into(),
+                )
+            })?;
+            feedback.publish_action(output);
         }
         self.observe(size);
         self.report.events.clear();
