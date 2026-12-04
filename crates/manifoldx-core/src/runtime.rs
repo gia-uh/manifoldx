@@ -580,10 +580,98 @@ impl VehicleClock {
     }
 }
 
+/// Native controls and timing for a single vehicle owned by a Runtime.
+/// The application supplies input mapping, ground, and when simulation runs.
+pub struct VehicleController {
+    clock: VehicleClock,
+}
+
+impl VehicleController {
+    pub fn new(max_steps: std::num::NonZeroU32) -> Self {
+        Self {
+            clock: VehicleClock::new(max_steps),
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        runtime: &mut Runtime,
+        controls: Controls,
+        elapsed: Duration,
+    ) -> Result<u32, String> {
+        runtime.vehicle_mut()?.set_controls(controls)?;
+        self.clock.advance(runtime, elapsed)
+    }
+
+    pub fn pause(&mut self) {
+        self.clock.reset();
+    }
+
+    pub fn replace_ground(
+        &mut self,
+        runtime: &mut Runtime,
+        ground: crate::vehicles::Ground,
+    ) -> Result<(), String> {
+        runtime.vehicle_mut()?.set_ground(ground);
+        Ok(())
+    }
+
+    pub fn relocate(
+        &mut self,
+        runtime: &mut Runtime,
+        [x, y, z]: [f64; 3],
+        yaw: f64,
+    ) -> Result<(), String> {
+        let world = runtime.world.as_mut().unwrap();
+        let vehicle = runtime
+            .vehicle
+            .as_mut()
+            .ok_or("runtime has no attached vehicle")?;
+        Runtime::validate_vehicle(world, vehicle.columns, vehicle.entity)?;
+        vehicle.sim.place(x, y, z, yaw)?;
+        vehicle.publish(world)?;
+        self.clock.reset();
+        Ok(())
+    }
+}
+
 struct VehicleSystem {
     sim: Sim,
     columns: VehicleColumns,
     entity: EntityId,
+}
+
+impl VehicleSystem {
+    fn publish(&self, world: &mut World) -> Result<(), String> {
+        let (position, rotation) = self.sim.pose();
+        let velocity = self.sim.velocity();
+        let angular = self.sim.angular();
+        let entity = [self.entity];
+        let rows = [
+            (
+                self.columns.position,
+                position.iter().map(|value| *value as f32).collect(),
+            ),
+            (
+                self.columns.rotation,
+                rotation.iter().map(|value| *value as f32).collect(),
+            ),
+            (
+                self.columns.velocity,
+                velocity.iter().map(|value| *value as f32).collect(),
+            ),
+            (
+                self.columns.angular,
+                angular.iter().map(|value| *value as f32).collect(),
+            ),
+        ];
+        for (component, data) in rows {
+            world
+                .update_rows(component, &entity, ColumnData::F32(data))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 /// Owns the actual World, not a copy. Run it on the intended OS/main thread.
@@ -738,6 +826,13 @@ impl Runtime {
     pub fn vehicle_state(&self) -> Option<crate::vehicles::Snapshot> {
         self.vehicle.as_ref().map(|vehicle| vehicle.sim.snapshot())
     }
+    fn vehicle_mut(&mut self) -> Result<&mut Sim, String> {
+        self.vehicle
+            .as_mut()
+            .map(|vehicle| &mut vehicle.sim)
+            .ok_or_else(|| "runtime has no attached vehicle".into())
+    }
+
     pub fn world(&self) -> &World {
         self.world.as_ref().unwrap()
     }
@@ -842,34 +937,7 @@ impl Runtime {
             vehicle.sim.step();
             let vehicle_ns = nanos(native_start.elapsed());
             let publish_start = Instant::now();
-            let (position, rotation) = vehicle.sim.pose();
-            let velocity = vehicle.sim.velocity();
-            let angular = vehicle.sim.angular();
-            let entity = [vehicle.entity];
-            let rows = [
-                (
-                    vehicle.columns.position,
-                    position.iter().map(|value| *value as f32).collect(),
-                ),
-                (
-                    vehicle.columns.rotation,
-                    rotation.iter().map(|value| *value as f32).collect(),
-                ),
-                (
-                    vehicle.columns.velocity,
-                    velocity.iter().map(|value| *value as f32).collect(),
-                ),
-                (
-                    vehicle.columns.angular,
-                    angular.iter().map(|value| *value as f32).collect(),
-                ),
-            ];
-            for (component, data) in rows {
-                if let Err(error) = world.update_rows(component, &entity, ColumnData::F32(data)) {
-                    publish_error = Some(error.to_string());
-                    break;
-                }
-            }
+            publish_error = vehicle.publish(world).err();
             let publish_ns = nanos(publish_start.elapsed());
             (vehicle_ns, publish_ns)
         } else {
@@ -1231,7 +1299,7 @@ mod tests {
     #[test]
     fn mixed_world_steps_vehicle_at_fixed_dt_and_integrates_other_rows() {
         use crate::vehicles::sim::test_car;
-        use crate::vehicles::{DT, Ground, Sim};
+        use crate::vehicles::{Ground, Sim};
 
         let mut w = World::new(2).unwrap();
         let position = w.register("position", ElementType::F32, 3).unwrap();
@@ -1316,7 +1384,37 @@ mod tests {
             }),
             Admission::Error(_)
         ));
-        let stats = runtime.run(120, DT as f32, None).unwrap();
+        runtime.begin().unwrap();
+        let mut controller = VehicleController::new(std::num::NonZeroU32::new(4).unwrap());
+        let controls = Controls {
+            throttle: 1.0,
+            ..Controls::default()
+        };
+        assert_eq!(
+            controller
+                .update(&mut runtime, controls, Duration::from_millis(4))
+                .unwrap(),
+            0
+        );
+        controller.pause();
+        assert_eq!(
+            controller
+                .update(&mut runtime, controls, Duration::from_millis(5))
+                .unwrap(),
+            0
+        );
+        controller
+            .relocate(&mut runtime, [0.0, 0.0, 0.0], 0.0)
+            .unwrap();
+        for _ in 0..30 {
+            assert_eq!(
+                controller
+                    .update(&mut runtime, controls, Duration::from_secs(2))
+                    .unwrap(),
+                4
+            );
+        }
+        let stats = runtime.end();
         assert_eq!(stats.vehicle_steps, 120);
         assert!(stats.vehicle_ns > 0);
         assert!(stats.publish_ns > 0);
