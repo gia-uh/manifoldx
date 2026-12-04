@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+import time
 
 import numpy as np
 
@@ -58,7 +59,20 @@ def worker(output, positive):
         else:
             raise AssertionError("native-only registration accepted a Python callback")
     policy_module = os.environ.get("MANIFOLDX_FIXTURE_FRAME_POLICY")
-    policy = import_module(policy_module).frame_policy() if policy_module else None
+    policy = None
+    if policy_module:
+        load_policy = import_module(policy_module).frame_policy
+        if os.environ.get("MANIFOLDX_FIXTURE_GUI"):
+            layout = ((0, 0), (0, 0), False, (0, 0, 0, 0), 0, (200, 80), None)
+            appearance = ((0.1, 0.1, 0.1, 1), (0.7, 0.7, 0.7, 1), (0, 0, 0, 0), 0, 0)
+            slider = (3, None, 0.5, (0, 0), None)
+            panel = (0, None, 0, (0, 0), None)
+            engine._graphics.gui_page(1, [(10, None, layout, appearance, slider)], None, 1)
+            engine._graphics.gui_page(2, [(20, None, layout, appearance, slider),
+                                         (21, None, layout, appearance, panel)], None, 1)
+            policy = load_policy(pages=(1, 2, 10, 20))
+        else:
+            policy = load_policy()
     report = run_desktop(
         engine._graphics, options, registrations, engine._start, None, None,
         diagnostics, native_only=not positive,
@@ -83,6 +97,10 @@ def exercise(output, positive):
             keyboard = gate["_Keyboard"](window)
             try:
                 keyboard.key_w(True)
+                if os.environ.get("MANIFOLDX_FIXTURE_GUI"):
+                    keyboard.click(160, 120)
+                    time.sleep(0.06)
+                    keyboard.click(160, 120)
             finally:
                 keyboard.close()
             assert process.wait(timeout=30) == 0
@@ -101,6 +119,11 @@ def exercise(output, positive):
     attach = probe["sites"].index("PythonAttach")
     assert [seq for seq, _ in probe["frames"]] == list(range(1, FRAMES + 1))
     assert all(counts[attach][0] == int(positive) for _, counts in probe["frames"])
+    if os.environ.get("MANIFOLDX_FIXTURE_GUI"):
+        from itertools import groupby
+
+        solids = (sample["gui_quads"][0] for sample in report["samples"])
+        assert [count for count, _ in groupby(solids)] == [2, 3, 2]
     print(f"{FRAMES} presents, {int(positive)} Python attachments per frame")
 
 
