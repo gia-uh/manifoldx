@@ -154,3 +154,193 @@ impl Lattice {
         Ok(faces)
     }
 }
+
+/// Width and grade at a graph node. Edges interpolate these cross sections.
+#[derive(Clone, Copy, Debug)]
+pub struct RoadStation {
+    pub center: Point,
+    pub half_width: f32,
+}
+
+pub struct RoadGraph {
+    stations: Vec<RoadStation>,
+    edges: Vec<[usize; 2]>,
+}
+
+impl RoadGraph {
+    pub fn new(stations: Vec<RoadStation>, edges: Vec<[usize; 2]>) -> Result<Self, String> {
+        for (i, station) in stations.iter().enumerate() {
+            if !station.center.iter().all(|v| v.is_finite())
+                || !station.half_width.is_finite()
+                || station.half_width <= 0.0
+            {
+                return Err(format!(
+                    "station {i} needs a finite center and positive finite half-width"
+                ));
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, &[a, b]) in edges.iter().enumerate() {
+            let (Some(a_node), Some(b_node)) = (stations.get(a), stations.get(b)) else {
+                return Err(format!("edge {i} references a missing station"));
+            };
+            let [x, _, z] = sub(b_node.center, a_node.center);
+            if !(x.hypot(z).is_finite() && x.hypot(z) > 0.0) {
+                return Err(format!("edge {i} needs a finite nonzero horizontal run"));
+            }
+            if !seen.insert([a.min(b), a.max(b)]) {
+                return Err(format!("edge {i} duplicates a station pair"));
+            }
+        }
+        Ok(Self { stations, edges })
+    }
+
+    /// Interpolate the longitudinal elevation and cross section of an edge.
+    pub fn section(&self, edge: usize, t: f32) -> Option<RoadStation> {
+        let &[a, b] = self.edges.get(edge)?;
+        if !(0.0..=1.0).contains(&t) {
+            return None;
+        }
+        let [a, b] = [self.stations[a], self.stations[b]];
+        Some(RoadStation {
+            center: std::array::from_fn(|i| a.center[i] * (1.0 - t) + b.center[i] * t),
+            half_width: a.half_width * (1.0 - t) + b.half_width * t,
+        })
+    }
+
+    /// Return the edges and sections whose horizontal footprint covers a point.
+    /// Multiple hits are intentional at junctions and grade-separated crossings.
+    pub fn sections_at(&self, x: f32, z: f32) -> impl Iterator<Item = (usize, RoadStation)> + '_ {
+        self.edges
+            .iter()
+            .enumerate()
+            .filter_map(move |(edge, &[a, b])| {
+                let a = self.stations[a].center;
+                let [dx, _, dz] = sub(self.stations[b].center, a);
+                let length = dx.hypot(dz);
+                let t = (((x - a[0]) * (dx / length) + (z - a[2]) * (dz / length)) / length)
+                    .clamp(0.0, 1.0);
+                let section = self.section(edge, t)?;
+                ((x - section.center[0]).hypot(z - section.center[2]) <= section.half_width)
+                    .then_some((edge, section))
+            })
+    }
+}
+
+/// Defects in the assembled, capped boundary. Lattice positions have canonical
+/// IDs by construction, including where extraction chunks meet.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ShellAudit {
+    pub degenerate_faces: usize,
+    pub duplicate_faces: usize,
+    pub open_edges: usize,
+    pub nonmanifold_edges: usize,
+    pub unoriented_edges: usize,
+    pub nonmanifold_vertices: usize,
+}
+
+impl Lattice {
+    pub fn audit(&self, faces: &[Face]) -> ShellAudit {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut audit = ShellAudit::default();
+        let mut triangles = BTreeSet::new();
+        let mut edges = BTreeMap::<_, (usize, i32)>::new();
+        let mut links = BTreeMap::<usize, BTreeMap<usize, Vec<usize>>>::new();
+        for &Face {
+            vertices: [a, b, c],
+            ..
+        } in faces
+        {
+            let (Some(&p), Some(&q), Some(&r)) = (
+                self.positions.get(a),
+                self.positions.get(b),
+                self.positions.get(c),
+            ) else {
+                audit.degenerate_faces += 1;
+                continue;
+            };
+            let area = cross(sub(q, p), sub(r, p));
+            if !area.iter().all(|v| v.is_finite()) || area == [0.0; 3] {
+                audit.degenerate_faces += 1;
+                continue;
+            }
+            let mut key = [a, b, c];
+            key.sort_unstable();
+            if !triangles.insert(key) {
+                audit.duplicate_faces += 1;
+            }
+            for (v, p, q) in [(a, b, c), (b, c, a), (c, a, b)] {
+                let edge = edges.entry([v.min(p), v.max(p)]).or_default();
+                edge.0 += 1;
+                edge.1 += if v < p { 1 } else { -1 };
+                let link = links.entry(v).or_default();
+                link.entry(p).or_default().push(q);
+                link.entry(q).or_default().push(p);
+            }
+        }
+        for (count, orientation) in edges.into_values() {
+            audit.open_edges += usize::from(count == 1);
+            audit.nonmanifold_edges += usize::from(count > 2);
+            audit.unoriented_edges += usize::from(count == 2 && orientation != 0);
+        }
+        for link in links.into_values() {
+            let start = *link
+                .keys()
+                .next()
+                .expect("a triangle contributes two neighbors");
+            let mut visited = BTreeSet::new();
+            let mut pending = vec![start];
+            while let Some(node) = pending.pop() {
+                if visited.insert(node) {
+                    pending.extend(link[&node].iter().copied());
+                }
+            }
+            audit.nonmanifold_vertices += usize::from(
+                visited.len() != link.len() || link.values().any(|neighbors| neighbors.len() != 2),
+            );
+        }
+        audit
+    }
+
+    /// First intersection distance along a finite, two-sided segment, as a
+    /// fraction in 0..=1. A probe consumes the extracted triangles directly.
+    pub fn first_hit(&self, faces: &[Face], from: Point, to: Point) -> Option<f32> {
+        let direction = sub(to, from);
+        faces
+            .iter()
+            .filter_map(|face| {
+                let [a, b, c] = face.vertices.map(|i| self.positions[i]);
+                let (ab, ac) = (sub(b, a), sub(c, a));
+                let h = cross(direction, ac);
+                let det = dot(ab, h);
+                if det.abs() < 1e-7 {
+                    return None;
+                }
+                let s = sub(from, a);
+                let u = dot(s, h) / det;
+                let q = cross(s, ab);
+                let v = dot(direction, q) / det;
+                let t = dot(ac, q) / det;
+                (u >= -1e-6 && v >= -1e-6 && u + v <= 1.0 + 1e-6 && (0.0..=1.0).contains(&t))
+                    .then_some(t)
+            })
+            .min_by(f32::total_cmp)
+    }
+}
+
+fn sub(a: Point, b: Point) -> Point {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+
+fn dot(a: Point, b: Point) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: Point, b: Point) -> Point {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
