@@ -272,6 +272,53 @@ impl StreamCells {
         Ok(())
     }
 
+    pub fn check_transition(
+        &self,
+        world: &World,
+        members: impl Iterator<Item = (CellKey, u64)>,
+    ) -> Result<(), RenderError> {
+        let component = world
+            .component_index("Fade")
+            .ok_or_else(|| resource("missing stream column Fade"))?;
+        for (key, version) in members {
+            let ids = self
+                .entities(key, version)
+                .ok_or_else(|| resource("unavailable streamed transition cell"))?;
+            if !world
+                .memberships(component, ids)
+                .map_err(world_error)?
+                .into_iter()
+                .all(|member| member)
+            {
+                return Err(resource("streamed transition cell needs Fade on every row"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn transition(
+        &self,
+        world: &mut World,
+        incoming: &[(CellKey, u64)],
+        outgoing: &[(CellKey, u64)],
+        time: f32,
+    ) -> Result<(), RenderError> {
+        let component = world
+            .component_index("Fade")
+            .ok_or_else(|| resource("missing stream column Fade"))?;
+        for (members, fade) in [(incoming, time), (outgoing, time - 1.0)] {
+            for &(key, version) in members {
+                let Some(ids) = self.entities(key, version) else {
+                    continue;
+                };
+                world
+                    .update_rows(component, ids, ColumnData::F32(vec![fade; ids.len()]))
+                    .map_err(world_error)?;
+            }
+        }
+        Ok(())
+    }
+
     fn stage_terrain(
         &self,
         old: Option<&Cell>,

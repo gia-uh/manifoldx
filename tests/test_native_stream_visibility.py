@@ -346,3 +346,45 @@ def test_native_bulk_retirement_shares_budget_and_cancels_staging(scene):
         assert count() == 0
         receipt = graphics.stream_result(1)
     assert receipt is True
+
+
+
+def test_native_transition_starts_together_and_waits_for_both_versions(monkeypatch):
+    from manifoldx.components import Fade
+
+    native = pytest.importorskip("manifoldx._core_native")
+    if not hasattr(native, "_NativeGraphics"):
+        pytest.skip("native renderer is unavailable")
+    monkeypatch.setenv("MANIFOLDX_CORE", "rust")
+    engine = Engine("Stream transition", width=64, height=64)
+    graphics = engine._graphics
+
+    def frame(time):
+        graphics.animation(time, (0, 0), [])
+        graphics.capture(engine.world._native, 64, 64, None, None)
+        return sorted(engine.world.query(Fade).read().numpy().ravel())
+
+    try:
+        engine._register_component(Fade)
+        old, new = (1, 0, 1, 0), (1, 0, 2, 0)
+        for key, version, fade in [(old, 1, 1.0), (new, 2, 0.0)]:
+            assert graphics.stream_commit(
+                key, version, [], (0, 0, 0), [(2, [("Fade", [fade] * 2, None)])], [], True,
+            )
+        assert frame(1.0) == [0, 0, 1, 1]
+        assert graphics.stream_result(1) and graphics.stream_result(2)
+        assert graphics.stream_transition(3, [(new, 99)], [(old, 1)], 0.25)
+        assert frame(2.0) == [0, 0, 1, 1]
+        with pytest.raises(ValueError, match="unavailable streamed transition cell"):
+            graphics.stream_result(3)
+
+        assert graphics.stream_transition(4, [(new, 2)], [(old, 1)], 0.25)
+        assert frame(3.0) == [-1, -1, 0, 0]
+        assert frame(3.125) == [-0.5, -0.5, 0.5, 0.5]
+        assert graphics.stream_result(4) is None
+        assert frame(3.25) == [0, 0, 1, 1]
+        assert graphics.stream_result(4) is True
+        assert graphics.stream_remove(old, 1)
+        assert frame(3.5) == [1, 1]
+    finally:
+        engine.close()
