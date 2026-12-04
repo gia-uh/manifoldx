@@ -973,6 +973,7 @@ fn _core_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEntitySlots>()?;
     m.add_class::<contact::PyContactTile>()?;
     m.add_class::<contact::PyContactSnapshot>()?;
+    m.add_class::<contact::PyContactFeed>()?;
     m.add_class::<PyNativeWorld>()?;
     m.add_class::<runtime::PyNativeRuntime>()?;
     graphics::register(m)?;

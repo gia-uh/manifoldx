@@ -1,6 +1,7 @@
 //! Fused frame ownership. The GIL is acquired only by explicit participants.
 use super::*;
 use manifoldx_core::clock::{conflicts, Cadence, FrameClock};
+use manifoldx_core::contact::{ContactFeed, ContactSnapshot};
 use manifoldx_core::ecs::{Compare, ComponentReadout, ComponentSchema, Scalar, Selection};
 use manifoldx_core::frame_probe::{self, Site};
 use manifoldx_core::kernel::Program;
@@ -1216,7 +1217,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1233,6 +1234,7 @@ impl FrameLoop {
         pipelined: bool,
         realtime: bool,
         vehicle: Option<DesktopVehicleInput>,
+        vehicle_contact: Option<(Py<crate::contact::PyContactFeed>, f64, f64)>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1293,6 +1295,26 @@ impl FrameLoop {
             .map(|item| prepare(py, item))
             .collect::<PyResult<Vec<_>>>()?;
         *self.metrics.lock().unwrap() = None;
+        if vehicle.is_none() && vehicle_contact.is_some() {
+            return Err(PyValueError::new_err(
+                "vehicle contact requires a vehicle binding",
+            ));
+        }
+        let contact = vehicle_contact
+            .map(|(feed, radius, grip)| {
+                if !(radius.is_finite() && radius > 0.0 && grip.is_finite() && grip >= 0.0) {
+                    return Err(PyValueError::new_err(
+                        "invalid vehicle contact radius or grip",
+                    ));
+                }
+                Ok(DesktopVehicleContact {
+                    feed: Arc::clone(&feed.get().0),
+                    loaded: None,
+                    radius,
+                    grip,
+                })
+            })
+            .transpose()?;
         let vehicle = vehicle
             .map(|(owner, handles, keymap, scale, limit)| {
                 let handles = handles.bind(py);
@@ -1321,6 +1343,7 @@ impl FrameLoop {
                     scale,
                     keymap,
                     pressed: HashSet::new(),
+                    contact,
                 })
             })
             .transpose()?;
@@ -1724,6 +1747,40 @@ type DesktopVehicleInput = (
     u32,
 );
 
+struct DesktopVehicleContact {
+    feed: Arc<ContactFeed>,
+    loaded: Option<(u64, Arc<ContactSnapshot>)>,
+    radius: f64,
+    grip: f64,
+}
+
+impl DesktopVehicleContact {
+    fn ready(
+        &mut self,
+        runtime: &mut Runtime,
+        controller: &mut VehicleController,
+    ) -> Result<bool, String> {
+        let ([x, _, z], _) = runtime.vehicle_pose().unwrap();
+        if let Some((version, snapshot)) = self
+            .feed
+            .newer_than(self.loaded.as_ref().map(|(version, _)| *version))
+        {
+            if snapshot.covers(x, z, self.radius) {
+                let ground = manifoldx_core::vehicles::Ground::contact_snapshot(
+                    Arc::clone(&snapshot),
+                    self.grip,
+                )?;
+                controller.replace_ground(runtime, ground)?;
+                self.loaded = Some((version, snapshot));
+            }
+        }
+        Ok(self
+            .loaded
+            .as_ref()
+            .is_some_and(|(_, snapshot)| snapshot.covers(x, z, self.radius)))
+    }
+}
+
 struct DesktopVehicle {
     owner: Py<crate::vehicles::PyVehicleRuntime>,
     runtime: Option<Runtime>,
@@ -1734,6 +1791,7 @@ struct DesktopVehicle {
     // Left, right, throttle, brake, handbrake. The application supplies the bindings.
     keymap: [Vec<String>; 5],
     pressed: HashSet<String>,
+    contact: Option<DesktopVehicleContact>,
 }
 
 impl DesktopVehicle {
@@ -1765,9 +1823,19 @@ impl DesktopVehicle {
             handbrake,
         };
         let runtime = self.runtime.as_mut().unwrap();
-        self.controller
-            .update(runtime, controls, dt)
-            .map_err(RenderError::Window)?;
+        let ready = match self.contact.as_mut() {
+            Some(contact) => contact
+                .ready(runtime, &mut self.controller)
+                .map_err(RenderError::Window)?,
+            None => true,
+        };
+        if ready {
+            self.controller
+                .update(runtime, controls, dt)
+                .map_err(RenderError::Window)?;
+        } else {
+            self.controller.pause();
+        }
         let (position, rotation) = runtime.vehicle_pose().unwrap();
         let row: Vec<_> = position
             .into_iter()

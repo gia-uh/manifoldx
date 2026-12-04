@@ -24,8 +24,15 @@ def worker(output, positive):
     fixture = runpy.run_path(str(EXAMPLE))
     spec = fixture["public_spec"](mass=1030.0, max_steer=0.48)
     simulation = native._VehicleSim(asdict(spec))
-    simulation.set_flat_ground(grip=0.82)
-    simulation.place(0, 0, 0, 0)
+    tile = native._ContactTile((0, 0), (5, 5), [6.0] * 25, [], [])
+    contact = native._ContactSnapshot(
+        ((-1024, -1024), 512, (5, 5)), (1024, 1e-8, 0.1, 5.5),
+        {(x, z): tile for x in (-1, 0) for z in (-1, 0)},
+    )
+    feed = native._ContactFeed()
+    assert feed.publish(1, contact)
+    simulation.set_contact_snapshot(contact, 0.82)
+    simulation.place(0, 6, 0, 0)
     physics = native._NativeWorld(1)
     runtime = native.NativeVehicleRuntime(physics, fixture["spawn"](physics), simulation)
 
@@ -43,6 +50,7 @@ def worker(output, positive):
         engine._graphics, options, registrations, engine._start, None, None,
         (False, False, False, None),
         vehicle=(runtime, handles, (["a"], ["d"], ["w"], ["s"], ["Space"]), (1, 1, 1), 4),
+        vehicle_contact=(feed, 8, 0.82),
     )
     state = runtime.snapshot()
     position = engine.world.query("Transform").read().numpy()[0, :3].tolist()
@@ -73,6 +81,7 @@ def exercise(output, positive):
     assert report["presented"] == FRAMES, report["presented"]
     assert state["position"][0] > 0.25, state["position"]
     assert sum(state["load"]) > 0, state["load"]
+    np.testing.assert_allclose(state["ground_y"], 6.0, atol=1e-6)
     np.testing.assert_allclose(data["transform"], state["position"], rtol=1e-6)
     probe = report["frame_probe"]
     attach = probe["sites"].index("PythonAttach")
