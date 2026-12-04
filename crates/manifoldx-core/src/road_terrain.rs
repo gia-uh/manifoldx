@@ -294,6 +294,125 @@ impl RoadGraph {
     }
 }
 
+/// Vertical bands over a caller-supplied conforming planar triangulation.
+/// The plan uses shared vertex IDs, including on holes and chunk boundaries.
+/// Heights are packed by vertex, with the same number of levels per vertex.
+pub struct ContourPrisms {
+    points: Vec<Point>,
+    triangles: Vec<[usize; 3]>,
+    neighbors: Vec<[Option<usize>; 3]>,
+    levels: usize,
+}
+
+impl ContourPrisms {
+    pub fn new(
+        plan: Vec<[f32; 2]>,
+        mut triangles: Vec<[usize; 3]>,
+        levels: usize,
+        heights: Vec<f32>,
+    ) -> Result<Self, String> {
+        use std::collections::BTreeMap;
+
+        if levels < 2 || plan.len().checked_mul(levels) != Some(heights.len()) {
+            return Err("supply at least two elevations per contour vertex".into());
+        }
+        let mut points = Vec::with_capacity(heights.len());
+        for ([x, z], ys) in plan.into_iter().zip(heights.chunks_exact(levels)) {
+            if !x.is_finite()
+                || !z.is_finite()
+                || ys.iter().any(|v| !v.is_finite())
+                || ys.windows(2).any(|p| p[0] >= p[1])
+            {
+                return Err("contour columns must be finite with increasing elevations".into());
+            }
+            points.extend(ys.iter().map(|&y| [x, y, z]));
+        }
+        let mut neighbors = vec![[None; 3]; triangles.len()];
+        let mut edges = BTreeMap::new();
+        for (i, face) in triangles.iter_mut().enumerate() {
+            if face.iter().any(|&v| v >= points.len() / levels) {
+                return Err(format!("invalid contour vertex in triangle {i}"));
+            }
+            let [a, b, c] = face.map(|v| points[v * levels]);
+            let area = cross(sub(b, a), sub(c, a))[1];
+            if !area.is_finite() || area == 0.0 {
+                return Err(format!("degenerate contour triangle {i}"));
+            }
+            if area < 0.0 {
+                face.swap(1, 2);
+            }
+            for side in 0..3 {
+                let (a, b) = (face[side], face[(side + 1) % 3]);
+                let entry = edges.entry([a.min(b), a.max(b)]).or_insert((i, side, a));
+                let (other, back, start) = *entry;
+                if other != i {
+                    if neighbors[other][back].is_some() || a == start {
+                        return Err("overlapping or nonmanifold contour triangles".into());
+                    }
+                    neighbors[other][back] = Some(i);
+                    neighbors[i][side] = Some(other);
+                }
+            }
+        }
+        Ok(Self {
+            points,
+            triangles,
+            neighbors,
+            levels,
+        })
+    }
+
+    pub fn positions(&self) -> &[Point] {
+        &self.points
+    }
+
+    /// The three material IDs of each occupied prism are bottom, top and
+    /// walls. Use None for air. Cells are ordered by triangle then band.
+    /// Extraction consults neighbors outside the requested triangle range.
+    pub fn shell(
+        &self,
+        cells: &[Option<[u16; 3]>],
+        triangles: Range<usize>,
+    ) -> Result<Vec<Face>, String> {
+        let bands = self.levels - 1;
+        if self.triangles.len().checked_mul(bands) != Some(cells.len())
+            || triangles.start > triangles.end
+            || triangles.end > self.triangles.len()
+        {
+            return Err("invalid contour prism occupancy or triangle range".into());
+        }
+        let mut faces = Vec::new();
+        for i in triangles {
+            for band in 0..bands {
+                let j = i * bands + band;
+                let Some(ids) = cells[j] else { continue };
+                let low = self.triangles[i].map(|v| v * self.levels + band);
+                let high = low.map(|v| v + 1);
+                let mut emit = |vertices, surface| faces.push(Face { vertices, surface });
+                if band == 0 || cells[j - 1].is_none() {
+                    emit([low[0], low[2], low[1]], ids[0]);
+                }
+                if band + 1 == bands || cells[j + 1].is_none() {
+                    emit(high, ids[1]);
+                }
+                for side in 0..3 {
+                    if self.neighbors[i][side].is_some_and(|n| cells[n * bands + band].is_some()) {
+                        continue;
+                    }
+                    let b = (side + 1) % 3;
+                    emit([high[b], high[side], low[side]], ids[2]);
+                    emit([high[b], low[side], low[b]], ids[2]);
+                }
+            }
+        }
+        Ok(faces)
+    }
+
+    pub fn audit(&self, faces: &[Face]) -> ShellAudit {
+        audit_shell(&self.points, faces)
+    }
+}
+
 /// Defects in the assembled, capped boundary. Lattice positions have canonical
 /// IDs by construction, including where extraction chunks meet.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -308,68 +427,71 @@ pub struct ShellAudit {
 
 impl Lattice {
     pub fn audit(&self, faces: &[Face]) -> ShellAudit {
-        use std::collections::{BTreeMap, BTreeSet};
-
-        let mut audit = ShellAudit::default();
-        let mut triangles = BTreeSet::new();
-        let mut edges = BTreeMap::<_, (usize, i32)>::new();
-        let mut links = BTreeMap::<usize, BTreeMap<usize, Vec<usize>>>::new();
-        for &Face {
-            vertices: [a, b, c],
-            ..
-        } in faces
-        {
-            let (Some(&p), Some(&q), Some(&r)) = (
-                self.positions.get(a),
-                self.positions.get(b),
-                self.positions.get(c),
-            ) else {
-                audit.degenerate_faces += 1;
-                continue;
-            };
-            let area = cross(sub(q, p), sub(r, p));
-            if !area.iter().all(|v| v.is_finite()) || area == [0.0; 3] {
-                audit.degenerate_faces += 1;
-                continue;
-            }
-            let mut key = [a, b, c];
-            key.sort_unstable();
-            if !triangles.insert(key) {
-                audit.duplicate_faces += 1;
-            }
-            for (v, p, q) in [(a, b, c), (b, c, a), (c, a, b)] {
-                let edge = edges.entry([v.min(p), v.max(p)]).or_default();
-                edge.0 += 1;
-                edge.1 += if v < p { 1 } else { -1 };
-                let link = links.entry(v).or_default();
-                link.entry(p).or_default().push(q);
-                link.entry(q).or_default().push(p);
-            }
-        }
-        for (count, orientation) in edges.into_values() {
-            audit.open_edges += usize::from(count == 1);
-            audit.nonmanifold_edges += usize::from(count > 2);
-            audit.unoriented_edges += usize::from(count == 2 && orientation != 0);
-        }
-        for link in links.into_values() {
-            let start = *link
-                .keys()
-                .next()
-                .expect("a triangle contributes two neighbors");
-            let mut visited = BTreeSet::new();
-            let mut pending = vec![start];
-            while let Some(node) = pending.pop() {
-                if visited.insert(node) {
-                    pending.extend(link[&node].iter().copied());
-                }
-            }
-            audit.nonmanifold_vertices += usize::from(
-                visited.len() != link.len() || link.values().any(|neighbors| neighbors.len() != 2),
-            );
-        }
-        audit
+        audit_shell(&self.positions, faces)
     }
+}
 
+fn audit_shell(positions: &[Point], faces: &[Face]) -> ShellAudit {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut audit = ShellAudit::default();
+    let mut triangles = BTreeSet::new();
+    let mut edges = BTreeMap::<_, (usize, i32)>::new();
+    let mut links = BTreeMap::<usize, BTreeMap<usize, Vec<usize>>>::new();
+    for &Face {
+        vertices: [a, b, c],
+        ..
+    } in faces
+    {
+        let (Some(&p), Some(&q), Some(&r)) = (positions.get(a), positions.get(b), positions.get(c))
+        else {
+            audit.degenerate_faces += 1;
+            continue;
+        };
+        let area = cross(sub(q, p), sub(r, p));
+        if !area.iter().all(|v| v.is_finite()) || area == [0.0; 3] {
+            audit.degenerate_faces += 1;
+            continue;
+        }
+        let mut key = [a, b, c];
+        key.sort_unstable();
+        if !triangles.insert(key) {
+            audit.duplicate_faces += 1;
+        }
+        for (v, p, q) in [(a, b, c), (b, c, a), (c, a, b)] {
+            let edge = edges.entry([v.min(p), v.max(p)]).or_default();
+            edge.0 += 1;
+            edge.1 += if v < p { 1 } else { -1 };
+            let link = links.entry(v).or_default();
+            link.entry(p).or_default().push(q);
+            link.entry(q).or_default().push(p);
+        }
+    }
+    for (count, orientation) in edges.into_values() {
+        audit.open_edges += usize::from(count == 1);
+        audit.nonmanifold_edges += usize::from(count > 2);
+        audit.unoriented_edges += usize::from(count == 2 && orientation != 0);
+    }
+    for link in links.into_values() {
+        let start = *link
+            .keys()
+            .next()
+            .expect("a triangle contributes two neighbors");
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![start];
+        while let Some(node) = pending.pop() {
+            if visited.insert(node) {
+                pending.extend(link[&node].iter().copied());
+            }
+        }
+        audit.nonmanifold_vertices += usize::from(
+            visited.len() != link.len() || link.values().any(|neighbors| neighbors.len() != 2),
+        );
+    }
+    audit
+}
+
+impl Lattice {
     /// First intersection distance along a finite, two-sided segment, as a
     /// fraction in 0..=1. A probe consumes the extracted triangles directly.
     pub fn first_hit(&self, faces: &[Face], from: Point, to: Point) -> Option<f32> {
