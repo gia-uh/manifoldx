@@ -853,6 +853,13 @@ impl Runtime {
         self.vehicle.as_ref().map(|vehicle| vehicle.sim.motion())
     }
 
+    /// Driver assistance indicators from the resident vehicle.
+    pub fn vehicle_assist_lamps(&self) -> Option<[bool; 4]> {
+        self.vehicle
+            .as_ref()
+            .map(|vehicle| vehicle.sim.assist_lamps())
+    }
+
     pub fn vehicle_model_part_pose(
         &self,
         offset: [f64; 3],

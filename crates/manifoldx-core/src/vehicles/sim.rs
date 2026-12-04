@@ -440,6 +440,11 @@ impl Sim {
         ))
     }
 
+    /// Driver assistance indicators for a presentation observer.
+    pub fn assist_lamps(&self) -> [bool; 4] {
+        self.state.lit
+    }
+
     pub fn motion(&self) -> (V3, Quaternion, V3, i32, f64, f64) {
         let ground = self.state.ground_y.iter().sum::<f64>() / self.state.ground_y.len() as f64;
         (

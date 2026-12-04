@@ -2204,9 +2204,21 @@ type ViewObservation = (
     Option<(u32, [f64; 5])>,
 );
 
+type VehicleObservation = (
+    u64,
+    f64,
+    [f64; 2],
+    [u32; 2],
+    u32,
+    u64,
+    VehicleMotion,
+    [bool; 4],
+);
+
 struct FeedbackSample {
     frame: FrameObservation,
     view: ViewObservation,
+    vehicle: Option<VehicleObservation>,
 }
 
 #[derive(Default)]
@@ -2265,6 +2277,18 @@ impl DesktopFeedback {
                 .lock()
                 .ok()
                 .and_then(|sample| sample.as_ref().map(|sample| sample.view))
+                .filter(|sample| after.is_none_or(|tick| sample.0 > tick))
+        })
+    }
+
+    /// Frame, time, world origin, viewport, view tag, completed relocation, motion and assist lamps.
+    fn latest_vehicle(&self, py: Python<'_>, after: Option<u64>) -> Option<VehicleObservation> {
+        py.detach(|| {
+            self.state
+                .sample
+                .lock()
+                .ok()
+                .and_then(|sample| sample.as_ref().and_then(|sample| sample.vehicle))
                 .filter(|sample| after.is_none_or(|tick| sample.0 > tick))
         })
     }
@@ -2459,11 +2483,11 @@ impl WindowFrames<'_> {
         let global = |[x, y, z]: [f32; 3]| [f64::from(x) + ox, f64::from(y), f64::from(z) + oz];
         let (eye, target) = (global(scene.camera.position), global(scene.camera.target));
         drop(scene);
-        let motion = self
+        let runtime = self
             .vehicle
             .as_ref()
-            .and_then(|vehicle| vehicle.runtime.as_ref())
-            .and_then(Runtime::vehicle_motion);
+            .and_then(|vehicle| vehicle.runtime.as_ref());
+        let motion = runtime.and_then(Runtime::vehicle_motion);
         if let Ok(mut sample) = feedback.sample.try_lock() {
             let relocation = self
                 .vehicle
@@ -2479,6 +2503,25 @@ impl WindowFrames<'_> {
             *sample = Some(FeedbackSample {
                 frame: (sequence, eye, target, size, motion, relocation),
                 view: (sequence, eye, target, size, [ox, oz], focus, view),
+                vehicle: motion
+                    .zip(runtime.and_then(Runtime::vehicle_assist_lamps))
+                    .map(|(motion, lamps)| {
+                        let tag = policy.map_or(0, |output| output.view_tag);
+                        let placed = self
+                            .vehicle
+                            .as_ref()
+                            .map_or(0, |vehicle| vehicle.relocation_complete);
+                        (
+                            sequence,
+                            self.clock.time(),
+                            [ox, oz],
+                            size,
+                            tag,
+                            placed,
+                            motion,
+                            lamps,
+                        )
+                    }),
             });
         }
     }
