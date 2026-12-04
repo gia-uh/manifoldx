@@ -871,10 +871,17 @@ class QuadStreamer(_Uploads):
     With `root_fallback=True`, a camera inside the root can use one coarse mesh while detail loads.
     Set it to False to build local detail first even when the camera is inside a sparse tree's root.
 
+    To opt into native cut selection for a source with immutable existence and errors, pass
+    `native_cut_keys`, a callback returning the flat uint64 keys `(a << 32) | b` grouped by level
+    and the `levels + 2` offsets delimiting them. Without a budget-capable native extension, the
+    Python selector is used and the callback is skipped.
+
         streamer = QuadStreamer(engine, cell=200.0, origin=(-2048, -1024), levels=13,
                                 exists=tree.exists, build=build_node, error=lambda L: 200.0 * 2**L / 16)
         streamer.focus(cam_x, cam_z, height=cam_y)   # world float64, once a frame
     """
+
+    _cut_selector = None
 
     def __init__(
         self,
@@ -897,7 +904,7 @@ class QuadStreamer(_Uploads):
         cache: int = 256,
         crossfade: float | None = None,
         focus_radius: float | None = None,
-        *, request=False, seed=0, materials=None, convert=None, root_fallback=True,
+        *, request=False, seed=0, materials=None, convert=None, root_fallback=True, native_cut_keys=None,
     ):
         if crossfade and material is None:
             from manifoldx.resources import StandardMaterial
@@ -905,6 +912,19 @@ class QuadStreamer(_Uploads):
             material = StandardMaterial("#ffffff", roughness=0.9, vertex_colors=True, faded=True)
         if crossfade and not getattr(material, "faded", False):
             raise ValueError("crossfade needs a StandardMaterial made with faded=True")
+        # A caller opts in by supplying the immutable tree's packed keys and level offsets.
+        if native_cut_keys is not None:
+            try:
+                from manifoldx._core_native import _CutSelector
+            except ImportError:
+                pass
+            else:
+                if hasattr(_CutSelector, "budget_exhausted"):
+                    keys, offsets = native_cut_keys()
+                    self._cut_selector = _CutSelector(
+                        levels, cell, *origin, keys, offsets, [error(L) for L in range(levels + 1)],
+                        cell / 8 if move is None else move,
+                    )
         self._start(engine, build, None, upload_bytes_per_frame, workers, material, builders, warm,
                     request=request, seed=seed, materials=materials, convert=convert)
         self.in_flight, self.cache = 2 * self.builders, int(cache)
@@ -978,8 +998,29 @@ class QuadStreamer(_Uploads):
         Without a budget, passes run until one changes nothing, which is the full walk's answer: a
         parent's error is at least twice its child's, so a fixed point of these two rules is the walk's."""
         cam = self.engine.camera
-        focal = self.engine.h / (2.0 * math.tan(math.radians(cam.fov) / 2.0))
         here = (x, z, height, cam.fov, cam.far, self.engine.h, self.tau)
+        selector = self._cut_selector
+        if selector is not None:
+            try:
+                cut = selector.select(*here, self.merge, budget_ms=self.refine_ms)
+            except ValueError:  # Python also accepts parameters outside the native selector's domain.
+                self._cut_selector = None
+                self._pass_started = False
+                self._native_cut_bytes = None
+            else:
+                self._pass_started = selector.pass_started
+                if cut != getattr(self, "_native_cut_bytes", None):
+                    self._native_cut_bytes = cut
+                    self._cut = {tuple(node) for node in np.frombuffer(cut, np.uint32).reshape(-1, 3).tolist()}
+                    self._cut_changed = True
+                return self._order_selection(here)
+
+        self._refine_python(here)
+        return self._order_selection(here)
+
+    def _refine_python(self, here):
+        x, z, height, fov, far, viewport, _ = here
+        focal = viewport / (2.0 * math.tan(math.radians(fov) / 2.0))
         first = self._cut is None
         if first:  # refined to the end: the first frame asks for the nodes it will draw, not for coarser ones
             root = (self.levels, 0, 0)
@@ -1001,15 +1042,18 @@ class QuadStreamer(_Uploads):
                     break
             if stop is not None and checked >= 16 and perf_counter() > stop:
                 break
-            self._check(self._queue.pop(), x, z, height, focal, cam.far)
+            self._check(self._queue.pop(), x, z, height, focal, far)
             checked += 1
+
+    def _order_selection(self, here) -> list:
+        x, z, height, _, far, _, _ = here
         if self._cut_changed or self._order is None:
             self._order = list(self._cut)
             self._order_boxes = self._boxes(self._order) if len(self._order) >= _VECTOR_FROM else None
             self._cut_changed, self._sel = False, None
         if self._sel is None or self._moved(self._sel_at, here):
             d = self._distances(self._order, x, z, height, self._order_boxes)
-            near = np.flatnonzero(d <= cam.far)
+            near = np.flatnonzero(d <= far)
             self._sel = [self._order[k] for k in near[np.argsort(d[near], kind="stable")]]
             self._sel_at = here
         return self._sel
