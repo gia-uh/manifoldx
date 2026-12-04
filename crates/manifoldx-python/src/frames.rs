@@ -20,7 +20,8 @@ use manifoldx_render::{
     },
     FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
-use pyo3::types::{PyTracebackMethods, PyTuple};
+use manifoldx_sdk::{FrameInput, FrameOutput, FramePolicyFn, FRAME_POLICY_NAME};
+use pyo3::types::{PyCapsule, PyTracebackMethods, PyTuple};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -1217,7 +1218,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1236,6 +1237,7 @@ impl FrameLoop {
         vehicle: Option<DesktopVehicleInput>,
         vehicle_contact: Option<(Py<crate::contact::PyContactFeed>, f64, f64)>,
         native_only: bool,
+        frame_policy: Option<(Bound<'py, PyCapsule>, Vec<String>)>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1327,6 +1329,9 @@ impl FrameLoop {
                 })
             })
             .transpose()?;
+        let frame_policy = frame_policy
+            .map(|(capsule, keys)| NativeFramePolicy::new(capsule, keys))
+            .transpose()?;
         let vehicle = vehicle
             .map(|(owner, handles, keymap, scale, limit)| {
                 let handles = handles.bind(py);
@@ -1362,6 +1367,7 @@ impl FrameLoop {
         let mut frames = WindowFrames {
             owner: self,
             native_only,
+            frame_policy,
             vehicle,
             registrations: Some(registrations),
             startup,
@@ -1760,6 +1766,116 @@ type DesktopVehicleInput = (
     u32,
 );
 
+struct NativeFramePolicy {
+    _capsule: Py<PyCapsule>,
+    function: FramePolicyFn,
+    context: usize,
+    buttons: HashMap<String, u64>,
+    input: FrameInput,
+}
+
+impl NativeFramePolicy {
+    fn new(capsule: Bound<'_, PyCapsule>, keys: Vec<String>) -> PyResult<Self> {
+        if keys.len() > u64::BITS as usize || keys.iter().any(String::is_empty) {
+            return Err(PyValueError::new_err(
+                "native frame policy needs at most 64 named buttons",
+            ));
+        }
+        let count = keys.len();
+        let buttons: HashMap<_, _> = keys
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| (key, 1 << index))
+            .collect();
+        if buttons.len() != count {
+            return Err(PyValueError::new_err(
+                "duplicate native frame policy button",
+            ));
+        }
+        let pointer = capsule
+            .pointer_checked(Some(FRAME_POLICY_NAME))
+            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v1"))?;
+        let context = capsule.context()? as usize;
+        Ok(Self {
+            function: unsafe {
+                std::mem::transmute::<*mut std::ffi::c_void, FramePolicyFn>(pointer.as_ptr())
+            },
+            _capsule: capsule.unbind(),
+            context,
+            buttons,
+            input: FrameInput::default(),
+        })
+    }
+
+    fn event(&mut self, kind: &str, key: &str, data: [f64; 4], button: u16) {
+        if kind == "focus_lost" {
+            self.input.held = 0;
+            self.input.pressed = 0;
+        }
+        let button = match kind {
+            "key_down" | "key_up" => self.buttons.get(key).copied(),
+            "pointer_down" | "pointer_up" => self.buttons.get(&format!("Mouse{button}")).copied(),
+            _ => None,
+        };
+        if let Some(bit) = button {
+            if matches!(kind, "key_down" | "pointer_down") {
+                self.input.pressed |= bit & !self.input.held;
+                self.input.held |= bit;
+            } else {
+                self.input.held &= !bit;
+            }
+        }
+        if kind == "pointer_move" {
+            self.input.pointer = [data[0], data[1]];
+            self.input.pointer_delta[0] += data[2];
+            self.input.pointer_delta[1] += data[3];
+        } else if kind == "wheel" {
+            self.input.pointer = [data[0], data[1]];
+            self.input.wheel[0] += data[2];
+            self.input.wheel[1] += data[3];
+        }
+    }
+
+    fn step(
+        &mut self,
+        clock: &FrameClock,
+        size: [u32; 2],
+        dpi: f64,
+        vehicle: Option<&DesktopVehicle>,
+    ) -> Result<FrameOutput, RenderError> {
+        self.input.tick = clock.tick();
+        self.input.dt = clock.dt();
+        self.input.size = size;
+        self.input.dpi = dpi;
+        if let Some((position, rotation)) = vehicle
+            .and_then(|vehicle| vehicle.runtime.as_ref())
+            .and_then(Runtime::vehicle_pose)
+        {
+            self.input.vehicle_present = 1;
+            self.input.vehicle_position = position;
+            self.input.vehicle_rotation = rotation;
+        }
+        let mut output = FrameOutput::default();
+        // Registration validated the capsule name, and the capsule outlives the policy.
+        let status = unsafe {
+            (self.function)(
+                self.context as *mut std::ffi::c_void,
+                &self.input,
+                &mut output,
+            )
+        };
+        self.input.pressed = 0;
+        self.input.pointer_delta = [0.0; 2];
+        self.input.wheel = [0.0; 2];
+        if status != 0 || output.drive > 1 || output.set_camera > 1 {
+            return Err(RenderError::Window(format!(
+                "invalid native frame policy output (status {status})"
+            )));
+        }
+        Ok(output)
+    }
+}
+
 struct DesktopVehicleContact {
     feed: Arc<ContactFeed>,
     loaded: Option<(u64, Arc<ContactSnapshot>)>,
@@ -1824,16 +1940,27 @@ impl DesktopVehicle {
         Ok(())
     }
 
-    fn update(&mut self, world: &mut World, dt: Duration) -> Result<(), RenderError> {
-        let [left, right, throttle, brake, handbrake] = self
-            .keymap
-            .each_ref()
-            .map(|keys| f64::from(u8::from(keys.iter().any(|key| self.pressed.contains(key)))));
-        let controls = manifoldx_core::vehicles::Controls {
-            steer: right - left,
-            throttle,
-            brake,
-            handbrake,
+    fn update(
+        &mut self,
+        world: &mut World,
+        dt: Duration,
+        policy: Option<&FrameOutput>,
+    ) -> Result<(), RenderError> {
+        let controls = if let Some(policy) = policy {
+            let [steer, throttle, brake, handbrake] = policy.controls;
+            manifoldx_core::vehicles::Controls::new(steer, throttle, brake, handbrake)
+                .map_err(RenderError::Window)?
+        } else {
+            let [left, right, throttle, brake, handbrake] = self
+                .keymap
+                .each_ref()
+                .map(|keys| f64::from(u8::from(keys.iter().any(|key| self.pressed.contains(key)))));
+            manifoldx_core::vehicles::Controls {
+                steer: right - left,
+                throttle,
+                brake,
+                handbrake,
+            }
         };
         let runtime = self.runtime.as_mut().unwrap();
         let ready = match self.contact.as_mut() {
@@ -1842,7 +1969,7 @@ impl DesktopVehicle {
                 .map_err(RenderError::Window)?,
             None => true,
         };
-        if ready {
+        if ready && policy.is_none_or(|policy| policy.drive != 0) {
             self.controller
                 .update(runtime, controls, dt)
                 .map_err(RenderError::Window)?;
@@ -1878,6 +2005,7 @@ impl Drop for DesktopVehicle {
 struct WindowFrames<'a> {
     owner: &'a FrameLoop,
     native_only: bool,
+    frame_policy: Option<NativeFramePolicy>,
     vehicle: Option<DesktopVehicle>,
     registrations: Option<Vec<Prepared>>,
     startup: Py<PyAny>,
@@ -2062,9 +2190,33 @@ impl WindowFrames<'_> {
                 )));
             }
         }
+        let policy = self
+            .frame_policy
+            .as_mut()
+            .map(|policy| policy.step(&self.clock, size, dpi, self.vehicle.as_ref()))
+            .transpose()?;
         if let Some(vehicle) = &mut self.vehicle {
             let world = self.world.as_mut().expect("desktop start owns the World");
-            vehicle.update(world, Duration::from_secs_f64(self.clock.dt()))?;
+            vehicle.update(
+                world,
+                Duration::from_secs_f64(self.clock.dt()),
+                policy.as_ref(),
+            )?;
+        }
+        if let Some(policy) = policy.filter(|policy| policy.set_camera != 0) {
+            let camera = graphics::camera_from_input((
+                policy.eye,
+                policy.target,
+                policy.up,
+                policy.fov,
+                policy.near,
+                policy.far,
+                policy.vertical_scale,
+            ))
+            .map_err(|error| RenderError::Window(error.into()))?;
+            frame_probe::lock(&self.scene, Site::SceneLock)
+                .unwrap()
+                .camera = camera;
         }
         if let Some((_, after)) = &self.application {
             let _entry = frame_probe::span(Site::Prepare);
@@ -2307,6 +2459,9 @@ impl DesktopApplication for WindowFrames<'_> {
             }
             _ => return Ok(()),
         };
+        if let Some(policy) = &mut self.frame_policy {
+            policy.event(name, &key, data, button);
+        }
         if let Some(vehicle) = &mut self.vehicle {
             match name {
                 "focus_lost" => vehicle.pressed.clear(),

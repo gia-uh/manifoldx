@@ -125,7 +125,7 @@ enum Upload {
 }
 
 pub(crate) struct Scene {
-    camera: Camera,
+    pub(crate) camera: Camera,
     background: [f32; 3],
     lights: Vec<PointLight>,
     sun: Option<DirectionalLight>,
@@ -503,7 +503,7 @@ fn skin_entity(
     }
 }
 
-fn camera_from_input(args: CameraInput) -> PyResult<Camera> {
+pub(crate) fn camera_from_input(args: CameraInput) -> Result<Camera, &'static str> {
     let (position, target, up, fov_y_degrees, near, far, vertical_scale) = args;
     if position
         .iter()
@@ -518,7 +518,7 @@ fn camera_from_input(args: CameraInput) -> PyResult<Camera> {
         || !vertical_scale.is_finite()
         || vertical_scale <= 0.0
     {
-        return Err(PyValueError::new_err("invalid perspective camera"));
+        return Err("invalid perspective camera");
     }
     Ok(Camera {
         position,
@@ -594,7 +594,7 @@ impl NativeGraphics {
     fn camera(&self, args: CameraInput) -> PyResult<()> {
         frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
-            .camera = camera_from_input(args)?;
+            .camera = camera_from_input(args).map_err(PyValueError::new_err)?;
         Ok(())
     }
 

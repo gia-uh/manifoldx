@@ -134,3 +134,50 @@ where
         }
     }
 }
+
+/// A desktop application exports a policy for the owner thread under this name.
+pub const FRAME_POLICY_NAME: &CStr = c"manifoldx.frame_policy.v1";
+
+/// Inputs sampled at one frame boundary. Bit positions match the application's
+/// registered list of keys. Pointer values are in physical pixels.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FrameInput {
+    pub tick: u64,
+    pub dt: f64,
+    pub size: [u32; 2],
+    pub dpi: f64,
+    pub held: u64,
+    pub pressed: u64,
+    pub pointer: [f64; 2],
+    pub pointer_delta: [f64; 2],
+    pub wheel: [f64; 2],
+    pub vehicle_present: u32,
+    pub vehicle_position: [f64; 3],
+    pub vehicle_rotation: [f64; 4],
+}
+
+/// Commands for this frame. Flags are 0 or 1. Camera coordinates are relative
+/// to the current scene origin. Invalid commands fail the desktop session.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FrameOutput {
+    pub drive: u32,
+    /// Steer, throttle, brake, handbrake, using the native solver's ranges.
+    pub controls: [f64; 4],
+    pub set_camera: u32,
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub up: [f32; 3],
+    pub fov: f32,
+    pub near: f32,
+    pub far: f32,
+    pub vertical_scale: f32,
+}
+
+/// Uses the opaque context of the capsule. The context and executable must
+/// remain alive for the capsule's lifetime. A policy owns only its context,
+/// runs without Python, and returns zero on success. Pointers to the input
+/// and output expire when the call returns. Unwinding across the ABI is invalid.
+pub type FramePolicyFn =
+    unsafe extern "C" fn(*mut c_void, *const FrameInput, *mut FrameOutput) -> i32;
