@@ -10,6 +10,7 @@ use manifoldx_core::runtime::{
 };
 use manifoldx_render::{
     desktop::{self, DesktopApplication, DesktopInfo, DesktopOptions, PresentedFrame},
+    gui::Pointer,
     resident::{PositionSpec, ResidentKernel},
     wgpu,
     winit::{
@@ -1794,7 +1795,7 @@ impl NativeFramePolicy {
         }
         let pointer = capsule
             .pointer_checked(Some(FRAME_POLICY_NAME))
-            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v1"))?;
+            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v2"))?;
         let context = capsule.context()? as usize;
         Ok(Self {
             function: unsafe {
@@ -1865,9 +1866,10 @@ impl NativeFramePolicy {
             )
         };
         self.input.pressed = 0;
+        self.input.gui_click_present = 0;
         self.input.pointer_delta = [0.0; 2];
         self.input.wheel = [0.0; 2];
-        if status != 0 || output.drive > 1 || output.set_camera > 1 {
+        if status != 0 || output.drive > 1 || output.set_camera > 1 || output.set_gui_page > 1 {
             return Err(RenderError::Window(format!(
                 "invalid native frame policy output (status {status})"
             )));
@@ -2203,6 +2205,14 @@ impl WindowFrames<'_> {
                 policy.as_ref(),
             )?;
         }
+        if let Some(policy) = &policy {
+            let page = (policy.set_gui_page != 0).then_some(policy.gui_page);
+            frame_probe::lock(&self.scene, Site::SceneLock)
+                .unwrap()
+                .gui
+                .show_page(page, size, dpi)
+                .map_err(|error| RenderError::Window(error.into()))?;
+        }
         if let Some(policy) = policy.filter(|policy| policy.set_camera != 0) {
             let camera = graphics::camera_from_input((
                 policy.eye,
@@ -2460,7 +2470,35 @@ impl DesktopApplication for WindowFrames<'_> {
             _ => return Ok(()),
         };
         if let Some(policy) = &mut self.frame_policy {
-            policy.event(name, &key, data, button);
+            let phase = match name {
+                "pointer_down" if button == 1 => Some(Pointer::Down),
+                "pointer_up" if button == 1 => Some(Pointer::Up),
+                "pointer_move" => Some(Pointer::Move),
+                "wheel" => Some(Pointer::Wheel),
+                _ => None,
+            };
+            let (consumed, click) = if let Some(phase) = phase {
+                frame_probe::lock(&self.scene, Site::SceneLock)
+                    .unwrap()
+                    .gui
+                    .route_native(phase, [data[0], data[1]])
+            } else {
+                (false, None)
+            };
+            if let Some(id) = click {
+                policy.input.gui_click_present = 1;
+                policy.input.gui_click = id;
+            }
+            if name == "focus_lost" {
+                frame_probe::lock(&self.scene, Site::SceneLock)
+                    .unwrap()
+                    .gui
+                    .reset();
+            }
+            // Always release the application's own button state even if the pointer has crossed onto GUI.
+            if !consumed || name == "pointer_up" {
+                policy.event(name, &key, data, button);
+            }
         }
         if let Some(vehicle) = &mut self.vehicle {
             match name {

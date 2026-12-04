@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use manifoldx_render::gui::{Box2, Gui, Node, Pointer};
@@ -21,12 +22,22 @@ type Content = (u8, Option<Label>, f32, [f32; 2], Option<Image>);
 pub(crate) type Declaration = (u64, Option<usize>, Layout, Appearance, Content);
 pub(crate) type Hit = Option<(u64, Box2)>;
 
+struct Page {
+    rows: Vec<Declaration>,
+    design_height: Option<f32>,
+    scale: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct GuiState {
     layout: Gui,
     painter: Painter,
     pub(crate) frame: Arc<Frame>,
     pub(crate) before_post: bool,
+    pages: HashMap<u32, Page>,
+    selected: Option<(u32, [u32; 2], f64)>,
+    scale: f32,
+    down: Option<u64>,
 }
 
 impl GuiState {
@@ -36,21 +47,21 @@ impl GuiState {
 
     pub(crate) fn update(
         &mut self,
-        rows: Vec<Declaration>,
+        rows: &[Declaration],
         viewport: [f32; 2],
         scale: f32,
         exact: bool,
-    ) -> PyResult<()> {
+    ) -> Result<(), &'static str> {
         if !scale.is_finite() || scale <= 0.0 || rows.len() > 4096 {
-            return Err(PyValueError::new_err("invalid GUI scale or widget count"));
+            return Err("invalid GUI scale or widget count");
         }
         let mut nodes = Vec::with_capacity(rows.len());
         let mut widgets = Vec::with_capacity(rows.len());
-        for (id, parent, layout, appearance, content) in rows {
+        for (id, parent, layout, appearance, content) in rows.iter().cloned() {
             let (anchor, offset, horizontal, padding, gap, size, flex) = layout;
             let (bg, fg, border_color, border, radius) = appearance;
             let (kind, label, value, stick, image) = content;
-            let invalid = || PyValueError::new_err("invalid native GUI widget");
+            let invalid = || "invalid native GUI widget";
             let label = label.map(|(value, font, size)| Text { value, font, size });
             let widget = match kind {
                 0 => Widget::Panel,
@@ -68,7 +79,7 @@ impl GuiState {
             if let Widget::Text(text, _) | Widget::Button(text) | Widget::Toggle(text, _) = &widget
             {
                 if !self.painter.has_font(&text.font) || !(1.0..=512.0).contains(&text.size) {
-                    return Err(PyValueError::new_err("invalid native GUI font or size"));
+                    return Err("invalid native GUI font or size");
                 }
             }
             nodes.push(Node {
@@ -96,14 +107,89 @@ impl GuiState {
                 },
             ));
         }
-        self.layout
-            .set_tree(nodes, viewport.map(|v| v / scale))
-            .map_err(PyValueError::new_err)?;
+        self.layout.set_tree(nodes, viewport.map(|v| v / scale))?;
+        self.scale = scale;
         self.frame = Arc::new(
             self.painter
                 .paint(&widgets, self.layout.placements(), scale, exact),
         );
         Ok(())
+    }
+
+    pub(crate) fn declare_page(
+        &mut self,
+        id: u32,
+        rows: Vec<Declaration>,
+        design_height: Option<f32>,
+        scale: f32,
+    ) -> Result<(), &'static str> {
+        if rows.len() > 4096
+            || !(scale.is_finite() && scale > 0.0)
+            || design_height.is_some_and(|height| !height.is_finite() || height <= 0.0)
+        {
+            return Err("invalid GUI page");
+        }
+        if self.pages.contains_key(&id) {
+            return Err("duplicate GUI page");
+        }
+        self.pages.insert(
+            id,
+            Page {
+                rows,
+                design_height,
+                scale,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn show_page(
+        &mut self,
+        requested: Option<u32>,
+        size: [u32; 2],
+        dpi: f64,
+    ) -> Result<(), &'static str> {
+        let Some(id) = requested.or(self.selected.map(|(id, _, _)| id)) else {
+            return Ok(());
+        };
+        let selection = (id, size, dpi);
+        if self.selected == Some(selection) {
+            return Ok(());
+        }
+        let page = self.pages.remove(&id).ok_or("unknown native GUI page")?;
+        let viewport = size.map(|value| value as f32);
+        let scale = page
+            .design_height
+            .map_or(page.scale * dpi as f32, |height| viewport[1] / height);
+        let result = self.update(&page.rows, viewport, scale, false);
+        self.pages.insert(id, page);
+        result?;
+        if self.selected.is_none_or(|(previous, _, _)| previous != id) {
+            self.reset();
+        }
+        self.selected = Some(selection);
+        Ok(())
+    }
+
+    pub(crate) fn route_native(&mut self, phase: Pointer, point: [f64; 2]) -> (bool, Option<u64>) {
+        if self.selected.is_none() {
+            return (false, None);
+        }
+        let point = point.map(|point| point as f32 / self.scale);
+        let route = self.layout.route(0, phase, point);
+        let target = route.target.map(|(id, _)| id);
+        let click = match phase {
+            Pointer::Down => {
+                self.down = target;
+                None
+            }
+            Pointer::Up => target.filter(|id| self.down.take() == Some(*id)),
+            _ => None,
+        };
+        if phase == Pointer::Up {
+            self.down = None;
+        }
+        (route.consumed, click)
     }
 
     pub(crate) fn pointer(
@@ -133,6 +219,7 @@ impl GuiState {
 
     pub(crate) fn reset(&mut self) {
         self.layout.reset_input();
+        self.down = None;
     }
 
     pub(crate) fn boxes(&self) -> Vec<(Box2, Box2)> {

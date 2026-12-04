@@ -136,7 +136,7 @@ where
 }
 
 /// A desktop application exports a policy for the owner thread under this name.
-pub const FRAME_POLICY_NAME: &CStr = c"manifoldx.frame_policy.v1";
+pub const FRAME_POLICY_NAME: &CStr = c"manifoldx.frame_policy.v2";
 
 /// Inputs sampled at one frame boundary. Bit positions match the application's
 /// registered list of keys. Pointer values are in physical pixels.
@@ -152,6 +152,8 @@ pub struct FrameInput {
     pub pointer: [f64; 2],
     pub pointer_delta: [f64; 2],
     pub wheel: [f64; 2],
+    pub gui_click_present: u32,
+    pub gui_click: u64,
     pub vehicle_present: u32,
     pub vehicle_position: [f64; 3],
     pub vehicle_rotation: [f64; 4],
@@ -173,6 +175,8 @@ pub struct FrameOutput {
     pub near: f32,
     pub far: f32,
     pub vertical_scale: f32,
+    pub set_gui_page: u32,
+    pub gui_page: u32,
 }
 
 /// Uses the opaque context of the capsule. The context and executable must

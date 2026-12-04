@@ -135,7 +135,7 @@ pub(crate) struct Scene {
     fog: Option<([f32; 2], [f32; 3])>,
     shadows: Option<ShadowOptions>,
     rects: Arc<[RectRow]>,
-    gui: GuiState,
+    pub(crate) gui: GuiState,
     lines: Option<Arc<LineOptions>>,
     rect_before_post: bool,
     layers: Option<Arc<BTreeSet<i32>>>,
@@ -857,7 +857,13 @@ impl NativeGraphics {
         frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .gui
-            .update(rows, viewport, scale, exact)
+            .update(&rows, viewport, scale, exact)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn gui_page(&self, id: u32, rows: Vec<Declaration>, design_height: Option<f32>, scale: f32) -> PyResult<()> {
+        frame_probe::lock(&self.scene, Site::SceneLock).unwrap().gui
+            .declare_page(id, rows, design_height, scale).map_err(PyValueError::new_err)
     }
 
     fn gui_pointer(&self, pointer: u64, phase: &str, point: [f32; 2]) -> PyResult<(bool, Hit)> {
