@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import asdict
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -56,11 +57,14 @@ def worker(output, positive):
             assert "cannot use synchronous Python hooks" in str(error)
         else:
             raise AssertionError("native-only registration accepted a Python callback")
+    policy_module = os.environ.get("MANIFOLDX_FIXTURE_FRAME_POLICY")
+    policy = import_module(policy_module).frame_policy() if policy_module else None
     report = run_desktop(
         engine._graphics, options, registrations, engine._start, None, None,
         diagnostics, native_only=not positive,
         vehicle=(runtime, handles, (["a"], ["d"], ["w"], ["s"], ["Space"]), (1, 1, 1), 4),
         vehicle_contact=(feed, 8, 0.82),
+        frame_policy=policy,
     )
     state = runtime.snapshot()
     position = engine.world.query("Transform").read().numpy()[0, :3].tolist()
