@@ -25,9 +25,13 @@ initialization. A selection accepts a finite camera, vertical FOV in
 `manifoldx._core_native._CutSelector.select` returns the complete candidate
 cut as native-endian `uint32` triples `(level, a, b)`, in key order.
 The oracle compares against the Python streamer's internal `_cut`.
-Python's `_select` also returns a far-filtered, nearest-first list.
-The Rust return value still needs that step before use by the drawn-set
-planner. Production selection still runs in Python.
+In production, `QuadStreamer._select` turns either selector's cut into
+the same far-filtered, nearest-first list for the drawn-set planner.
+Python is the default. An application can pass `native_cut_keys`, a
+callback returning the flat `uint64` keys `(a << 32) | b` grouped by level
+and their level offsets. The callback runs only with a budget-capable
+native extension. It must describe the same immutable tree as `exists`;
+`error` must be immutable for the life of the streamer.
 
 ## The budget
 
@@ -76,20 +80,12 @@ also includes preparing its nearest-first, far-filtered list when invalidated.
 Native wall time includes packing the full cut into bytes. These timings
 cover the two callable interfaces and their different return values.
 
-## What remains
-
-Selection only is ported. Still on the Python side, in the order a migration
-needs them:
+## What remains in Python
 
 1. the drawn set (`_plan`): parent fallback until replacements are built,
    incomplete child groups and crossfade, using the filtered, ordered
    selection from Python;
 2. build scheduling and in-flight ordering by screen error;
 3. uploads, texture-layer baking, cache eviction and retirement;
-4. the pack adapter that turns terrain bounds, sample spacing and an elevation
-   source into existence keys and per-level errors (Contravia supplies this);
-5. switching `QuadStreamer` to the native selector, behind a gate that compares
-   node keys on the live camera before the switch.
-
-The `refine_ms` budget is no longer on this list: the native selector carries a
-pass across frames itself (`select_budgeted`, above).
+4. source-specific adapters that provide the tree's existence keys and
+   per-level errors.
