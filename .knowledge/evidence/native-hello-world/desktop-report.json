@@ -1,0 +1,31 @@
+{
+  "tested_commit": "7009c05a7217c39c58d67c8d3c1ce6a436063c4c",
+  "adapter": {
+    "name": "NVIDIA GeForce RTX 3060",
+    "backend": "Vulkan",
+    "device_type": "DiscreteGpu",
+    "driver": "NVIDIA",
+    "driver_info": "595.99.02",
+    "vendor": 4318,
+    "device": 9476
+  },
+  "initial_px": [
+    1080,
+    720
+  ],
+  "present_mode": "Fifo",
+  "presented": 300,
+  "scheduler_frames": 300,
+  "elapsed": 5.0000001,
+  "python_frame_entries": 0,
+  "instances_per_frame": [
+    3
+  ],
+  "reported_samples": 300,
+  "gpu_timings": {
+    "state": "measured",
+    "pass": "main",
+    "unit": "ns",
+    "frames": 300
+  }
+}
