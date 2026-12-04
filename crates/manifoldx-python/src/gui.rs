@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use manifoldx_render::gui::{Box2, Gui, Node, Pointer};
 use manifoldx_render::gui_paint::{Frame, Painter, Style, Text, Widget};
 use pyo3::exceptions::PyValueError;
-use pyo3::PyResult;
+use pyo3::prelude::*;
 
 type Layout = (
     [i8; 2],
@@ -28,6 +29,77 @@ struct Page {
     scale: f32,
 }
 
+impl Page {
+    fn new(
+        rows: Vec<Declaration>,
+        design_height: Option<f32>,
+        scale: f32,
+    ) -> Result<Self, &'static str> {
+        if rows.len() > 4096
+            || !(scale.is_finite() && scale > 0.0)
+            || design_height.is_some_and(|height| !height.is_finite() || height <= 0.0)
+        {
+            return Err("invalid GUI page");
+        }
+        Ok(Self {
+            rows,
+            design_height,
+            scale,
+        })
+    }
+}
+
+/// One latest prepared GUI update. The renderer never waits on the producer.
+#[pyclass(name = "_DesktopGuiFeed", module = "manifoldx._core_native", frozen)]
+pub(crate) struct DesktopGuiFeed {
+    pub(crate) latest: Arc<GuiMailbox>,
+}
+
+#[derive(Default)]
+pub(crate) struct GuiMailbox {
+    ready: AtomicBool,
+    slot: Mutex<Option<(u32, Page)>>,
+}
+
+impl GuiMailbox {
+    pub(crate) fn complete(&self) {
+        self.ready.store(false, Ordering::Release);
+    }
+}
+
+
+#[pymethods]
+impl DesktopGuiFeed {
+    #[new]
+    fn new() -> Self {
+        Self {
+            latest: Arc::new(GuiMailbox::default()),
+        }
+    }
+
+    fn publish(
+        &self,
+        py: Python<'_>,
+        id: u32,
+        rows: Vec<Declaration>,
+        design_height: Option<f32>,
+        scale: f32,
+    ) -> PyResult<bool> {
+        let page = Page::new(rows, design_height, scale).map_err(PyValueError::new_err)?;
+        py.detach(|| {
+            if self.latest.ready.swap(true, Ordering::AcqRel) {
+                return Ok(false);
+            }
+            let Ok(mut slot) = self.latest.slot.lock() else {
+                self.latest.complete();
+                return Err("GUI feed lock poisoned");
+            };
+            *slot = Some((id, page));
+            Ok(true)
+        }).map_err(pyo3::exceptions::PyRuntimeError::new_err)
+
+}
+
 #[derive(Default)]
 pub(crate) struct GuiState {
     layout: Gui,
@@ -36,6 +108,7 @@ pub(crate) struct GuiState {
     pub(crate) before_post: bool,
     pages: HashMap<u32, Page>,
     selected: Option<(u32, [u32; 2], f64)>,
+    dirty: bool,
     scale: f32,
     down: Option<u64>,
 }
@@ -123,24 +196,25 @@ impl GuiState {
         design_height: Option<f32>,
         scale: f32,
     ) -> Result<(), &'static str> {
-        if rows.len() > 4096
-            || !(scale.is_finite() && scale > 0.0)
-            || design_height.is_some_and(|height| !height.is_finite() || height <= 0.0)
-        {
-            return Err("invalid GUI page");
-        }
+        let page = Page::new(rows, design_height, scale)?;
         if self.pages.contains_key(&id) {
             return Err("duplicate GUI page");
         }
-        self.pages.insert(
-            id,
-            Page {
-                rows,
-                design_height,
-                scale,
-            },
-        );
+        self.pages.insert(id, page);
         Ok(())
+    }
+
+    pub(crate) fn accept_page_update(&mut self, mailbox: &GuiMailbox) -> Result<bool, &'static str> {
+        let Some((id, page)) = mailbox.slot.try_lock().ok().and_then(|mut slot| slot.take()) else {
+            return Ok(false);
+        };
+        let current = self
+            .pages
+            .get_mut(&id)
+            .ok_or("GUI feed updated an undeclared page")?;
+        *current = page;
+        self.dirty = true;
+        Ok(true)
     }
 
     pub(crate) fn show_page(
@@ -153,7 +227,7 @@ impl GuiState {
             return Ok(());
         };
         let selection = (id, size, dpi);
-        if self.selected == Some(selection) {
+        if self.selected == Some(selection) && !self.dirty {
             return Ok(());
         }
         let page = self.pages.remove(&id).ok_or("unknown native GUI page")?;
@@ -168,6 +242,7 @@ impl GuiState {
             self.reset();
         }
         self.selected = Some(selection);
+        self.dirty = false;
         Ok(())
     }
 

@@ -1713,7 +1713,7 @@ class _NativeEngine:
         self._run_desktop(None)
 
     def run_native(self, frame_policy, *, vehicle=None, vehicle_parts=None,
-                   vehicle_contact=None, feedback=None):
+                   vehicle_contact=None, feedback=None, gui_feed=None):
         """Run the desktop window with a native frame policy and declared bindings.
 
         Startup and shutdown still run normally. Frame callbacks, Python scene
@@ -1721,7 +1721,7 @@ class _NativeEngine:
         Native kernels and asynchronous registrations use the regular scheduler.
         """
         native = dict(frame_policy=frame_policy, vehicle=vehicle, vehicle_parts=vehicle_parts,
-                      vehicle_contact=vehicle_contact, feedback=feedback, native_only=True)
+                      vehicle_contact=vehicle_contact, feedback=feedback, gui_feed=gui_feed, native_only=True)
         self._run_desktop(native)
 
     def _run_desktop(self, native):

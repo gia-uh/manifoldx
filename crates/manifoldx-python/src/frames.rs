@@ -1219,7 +1219,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None, feedback=None))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None, feedback=None, gui_feed=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1241,6 +1241,7 @@ impl FrameLoop {
         frame_policy: Option<(Bound<'py, PyCapsule>, Vec<String>)>,
         vehicle_parts: Option<Vec<DesktopPartInput>>,
         feedback: Option<Py<DesktopFeedback>>,
+        gui_feed: Option<Py<crate::gui::DesktopGuiFeed>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1406,6 +1407,7 @@ impl FrameLoop {
             native_only,
             frame_policy,
             feedback: feedback.map(|feed| Arc::clone(&feed.get().sample)),
+            gui_feed: gui_feed.map(|feed| Arc::clone(&feed.get().latest)),
             vehicle,
             registrations: Some(registrations),
             startup,
@@ -2162,6 +2164,7 @@ struct WindowFrames<'a> {
     native_only: bool,
     frame_policy: Option<NativeFramePolicy>,
     feedback: Option<Arc<Mutex<Option<FrameObservation>>>>,
+    gui_feed: Option<Arc<crate::gui::GuiMailbox>>,
     vehicle: Option<DesktopVehicle>,
     registrations: Option<Vec<Prepared>>,
     startup: Py<PyAny>,
@@ -2403,11 +2406,19 @@ impl WindowFrames<'_> {
         }
         if let Some(policy) = &policy {
             let page = (policy.set_gui_page != 0).then_some(policy.gui_page);
-            frame_probe::lock(&self.scene, Site::SceneLock)
-                .unwrap()
-                .gui
-                .show_page(page, size, dpi)
-                .map_err(|error| RenderError::Window(error.into()))?;
+            let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+            let applied = match &self.gui_feed {
+                Some(feed) => scene
+                    .gui
+                    .accept_page_update(feed)
+                    .map_err(|error| RenderError::Window(error.into()))?,
+                None => false,
+            };
+            let shown = scene.gui.show_page(page, size, dpi);
+            if applied {
+                self.gui_feed.as_ref().unwrap().complete();
+            }
+            shown.map_err(|error| RenderError::Window(error.into()))?;
         }
         if let Some(policy) = policy.filter(|policy| policy.set_camera != 0) {
             let camera = graphics::camera_from_input((
@@ -2841,5 +2852,6 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<FrameSnapshot>()?;
     module.add_class::<FrameCommands>()?;
     module.add_class::<DesktopFeedback>()?;
+    module.add_class::<crate::gui::DesktopGuiFeed>()?;
     Ok(())
 }

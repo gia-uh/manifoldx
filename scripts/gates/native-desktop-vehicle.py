@@ -62,6 +62,7 @@ def worker(output, positive):
             raise AssertionError("native-only registration accepted a Python callback")
     policy_module = os.environ.get("MANIFOLDX_FIXTURE_FRAME_POLICY")
     policy = None
+    gui_feed = None
     if policy_module:
         load_policy = import_module(policy_module).frame_policy
         if os.environ.get("MANIFOLDX_FIXTURE_GUI"):
@@ -70,7 +71,12 @@ def worker(output, positive):
             paused = ((0, 1, 0, 1), *appearance[1:])
             slider = (3, None, 0.5, (0, 0), None)
             panel = (0, None, 0, (0, 0), None)
-            engine._graphics.gui_page(1, [(10, None, layout, appearance, slider)], None, 1)
+            initial = (appearance[0], (0, 0, 1, 1), *appearance[2:])
+            engine._graphics.gui_page(1, [(10, None, layout, initial, slider)], None, 1)
+            gui_feed = native._DesktopGuiFeed()
+            rows = [(10, None, layout, appearance, slider)]
+            assert gui_feed.publish(1, rows, None, 1)
+            assert not gui_feed.publish(1, rows, None, 1)
             engine._graphics.gui_page(2, [(20, None, layout, appearance, slider),
                                          (21, None, layout, paused, panel)], None, 1)
             policy = load_policy(pages=(1, 2, 10, 20))
@@ -83,6 +89,7 @@ def worker(output, positive):
         vehicle_contact=(feed, 8, 0.82),
         vehicle_parts=[(wheel_handle, (0, 0, 0), (0, (1, 0, 0.7)), (1, 1, 1))],
         feedback=feedback,
+        gui_feed=gui_feed,
     )
     if positive:
         report = run_desktop(engine._graphics, options, registrations, engine._start, None, None,
@@ -93,6 +100,8 @@ def worker(output, positive):
         engine.set_fixed_timestep(1 / 120)
         engine.run_native(policy, **bindings)
         report = engine.desktop_report
+    if gui_feed is not None:
+        assert gui_feed.publish(1, rows, None, 1)
     state = runtime.snapshot()
     sample = feedback.latest(None)
     assert feedback.latest(sample[0]) is None

@@ -26,6 +26,7 @@ class _NativeGui:
         self._widgets = {}
         self._fonts = set()
         self._images = {}
+        self._native_pages = {}
         self.scale = 1.0
         self.dpi = 1.0
         self.getter_calls = 0
@@ -34,10 +35,7 @@ class _NativeGui:
         self._hud_panel = None
         self._hud_texts = []
 
-    def sync(self, supersample=1, *, refresh=False):
-        engine = self._engine
-        scale = engine.gui.effective_scale(engine.h) if engine.gui.design_height else engine.gui.scale * self.dpi
-        self.scale = scale
+    def _describe(self, panels, scale, supersample, refresh):
         declarations = []
         widgets = {}
         used_images = set()
@@ -97,10 +95,18 @@ class _NativeGui:
                 for child in widget.children:
                     visit(child, index, visit)
 
-        for panel in engine.gui:
+        for panel in panels:
             add(panel, None, add)
+        return declarations, widgets, used_images
+
+    def sync(self, supersample=1, *, refresh=False):
+        engine = self._engine
+        scale = engine.gui.effective_scale(engine.h) if engine.gui.design_height else engine.gui.scale * self.dpi
+        self.scale = scale
+        panels = list(engine.gui)
         if getattr(engine, "_debug_hud", False):
-            add(self._hud(engine), None, add)
+            panels.append(self._hud(engine))
+        declarations, widgets, used_images = self._describe(panels, scale, supersample, refresh)
         self._images = {key: handle for key, handle in self._images.items() if key in used_images}
         engine._graphics.gui_tree(
             declarations, (engine.w * supersample, engine.h * supersample),
@@ -108,6 +114,38 @@ class _NativeGui:
         )
         self._widgets = widgets
         self.getter_total += self.getter_calls
+
+    def prepare_page(self, id, panels):
+        """Compile the same widgets used by a Python GUI into a native page."""
+        engine = self._engine
+        style = (engine.gui.design_height, engine.gui.scale)
+        scale = engine.gui.effective_scale(engine.h) if style[0] else style[1] * self.dpi
+        rows, widgets, images = self._describe(panels, scale, 1, False)
+        engine._graphics.gui_page(id, rows, *style)
+        self._retain_page(id, widgets, images)
+
+    def publish_page(self, feed, id, panels, viewport):
+        """Publish updated declarations from the application's GUI producer."""
+        engine = self._engine
+        style = (engine.gui.design_height, engine.gui.scale)
+        scale = engine.gui.effective_scale(viewport[1]) if style[0] else style[1] * self.dpi
+        rows, widgets, images = self._describe(panels, scale, 1, False)
+        accepted = feed.publish(id, rows, *style)
+        if accepted:
+            self._retain_page(id, widgets, images)
+        active = set(images)
+        for _, handles, previous in self._native_pages.values():
+            active.update(handles)
+            if previous:
+                active.update(previous[1])
+        self._images = {key: handle for key, handle in self._images.items() if key in active}
+        return accepted
+
+    def _retain_page(self, id, widgets, images):
+        # A page may be inactive for several frames and still reference images.
+        handles = {key: self._images[key] for key in images}
+        previous = self._native_pages.get(id)
+        self._native_pages[id] = (widgets, handles, None if previous is None else previous[:2])
 
     def _hud(self, engine):
         """The `--debug` overlay: native GUI paint and font, outside engine.gui."""
@@ -153,6 +191,9 @@ class _NativeGui:
         if isinstance(handle, TextureHandle):
             if not self._engine._owns_texture(handle):
                 raise ValueError("GUI texture belongs to a different or closed graphics owner")
+            key = ("texture", handle.id)
+            used.add(key)
+            self._images[key] = handle
             return handle
         from PIL import Image as PillowImage
         from manifoldx.svg import rasterize_digest
