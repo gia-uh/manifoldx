@@ -332,6 +332,7 @@ class _NativeEngine:
         self._material_ids = count(1)
         self._cell_versions = count(1)
         self._streamers = WeakSet()
+        self._stream_producers = []
         self._executor = None
         self._process_executor = None
         self._pending_tasks = []
@@ -1714,13 +1715,20 @@ class _NativeEngine:
         if self._world._running or self._desktop_ran:
             self._world.stop()
 
+    def manage_stream_producer(self, close):
+        """Stop a producer before its native stream declarations are closed."""
+        self._stream_producers.append(close)
+
     def close(self):
         from manifoldx.engine import Engine
 
         if self._closed:
             return
-        self._closed = True
         self.quit()
+        for close in reversed(self._stream_producers):
+            close()
+        self._stream_producers.clear()
+        self._closed = True
         self._fail_looks(RuntimeError("the native window closed before a frame was presented"))
         self._finish_texture_reads()
         for _, future in self._texture_reads.values():
