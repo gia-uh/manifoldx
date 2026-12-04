@@ -637,7 +637,7 @@ impl NativeGraphics {
             texture_id,
             size,
             layers: Some(layers.into_iter().collect()),
-            camera: camera_from_input(camera)?,
+            camera: camera_from_input(camera).map_err(PyValueError::new_err)?,
             clear: [clear[0], clear[1], clear[2], 1.0],
             fog: true,
             order,
@@ -665,7 +665,7 @@ impl NativeGraphics {
             texture_id,
             size,
             layers: layers.map(|layers| layers.into_iter().collect()),
-            camera: camera_from_input(camera)?,
+            camera: camera_from_input(camera).map_err(PyValueError::new_err)?,
             clear,
             fog,
             order: ViewOrder::BeforeMain,
@@ -688,7 +688,7 @@ impl NativeGraphics {
     ) -> PyResult<()> {
         let command = Upload::ViewUpdate(
             id,
-            camera_from_input(camera)?,
+            camera_from_input(camera).map_err(PyValueError::new_err)?,
             layers.map(|layers| layers.into_iter().collect()),
             live,
             refresh,
