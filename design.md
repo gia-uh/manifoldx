@@ -13,6 +13,10 @@ The core of ManifoldX is a Rust crate that owns the rendering loop, physics simu
 - Code that runs asyncronously to the rendering/physics loop, e.g., to launch events, generate assets, simulate agents, etc.
 - Code that runs synchronously via hooks into the Rust core to modify entities and states in real time. This should be minimized and is always opt-in.
 
+## Default material and lighting
+
+A mesh without an explicit material uses a simple physically based (PBR) material. A supplied `color` sets its base color. When the scene contains no lights, a directional light shines along the active camera’s viewing direction and follows its orientation. When the scene contains a light, the camera light is disabled. Removing the last scene light restores it.
+
 ## Hello World
 
 The startup handler runs once in Python. Each entity system is compiled to IR at registration and runs in Rust. From the end of startup through the last frame, this example requires zero synchronous entries into Python. `clock.time` is elapsed simulation time in seconds and `clock.dt` is the duration of the simulation step in seconds.
