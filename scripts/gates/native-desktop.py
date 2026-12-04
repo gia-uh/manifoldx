@@ -163,16 +163,10 @@ class _Keyboard:
         ]
         self.xlib.XWarpPointer(self.display, 0, self.window, 0, 0, 0, 0, x, y)
         self.xlib.XSync(self.display, 0)
-        for kind, mask in ((4, 4), (5, 8)):
-            # XButtonEvent has the same layout as XKeyEvent, with a button in
-            # place of the keycode.
-            event = _Event()
-            event.key = _KeyEvent(
-                type=kind, display=self.display, window=self.window,
-                root=self.xlib.XDefaultRootWindow(self.display), keycode=1,
-                x=x, y=y, same_screen=1,
-            )
-            assert self.xlib.XSendEvent(self.display, self.window, 0, mask, c.byref(event))
+        xtest = c.CDLL("libXtst.so.6")
+        xtest.XTestFakeButtonEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
+        for pressed in (1, 0):
+            assert xtest.XTestFakeButtonEvent(self.display, 1, pressed, 0)
         self.xlib.XSync(self.display, 0)
 
     def close(self):
