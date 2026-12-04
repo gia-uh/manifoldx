@@ -120,16 +120,20 @@ class _Compiler:
     def resolve(self, name):
         return self.namespace.get(name, self.function.__globals__.get(name))
 
-    def compile(self):
-        from manifoldx.components import Component
-
+    def parse(self):
         try:
             self.lines, self.start = inspect.getsourcelines(self.function)
             source = textwrap.dedent("".join(self.lines))
             self.source = source.splitlines()
             (fn,) = ast.parse(source).body
+            return fn
         except (OSError, TypeError, ValueError, SyntaxError) as error:
             self.fail(None, f"cannot parse kernel source: {error}")
+
+    def compile(self):
+        from manifoldx.components import Component
+
+        fn = self.parse()
         if not isinstance(fn, ast.FunctionDef) or len(fn.decorator_list) != 1:
             self.fail(fn, "expected a plain function with a single @kernel decorator")
         args = fn.args
@@ -368,6 +372,79 @@ def kernel(function):
     return _Compiler(function, _getframe(1).f_locals).compile()
 
 
+class _EntityCompiler(_Compiler):
+    def compile(self):
+        from manifoldx.components import Transform
+
+        fn = self.parse()
+        if not isinstance(fn, ast.FunctionDef):
+            self.fail(fn, "expected a plain entity system function")
+        args = fn.args
+        if (
+            len(args.args) != 2 or args.posonlyargs or args.kwonlyargs
+            or args.vararg or args.kwarg or args.defaults
+        ):
+            self.fail(fn, "entity system requires entity and clock arguments")
+        self.entity, self.clock = (arg.arg for arg in args.args)
+        self.layout = Transform._layout
+        body = tuple(self.statement(node) for node in fn.body)
+        width = sum(size for _, size in self.layout.values())
+        return _Kernel(
+            _VERSION, self.function.__qualname__, "Transform", width, (),
+            ("dt", "time"), frozenset(), frozenset(self.writes), self.filename, body, 0,
+        )
+
+    def member(self, node, root):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == root:
+                return node.attr
+        return None
+
+    def expr(self, node, locals_):
+        span = self.span(node)
+        uniform = self.member(node, self.clock)
+        if uniform in ("dt", "time"):
+            return _Expr("uniform", 1, span, (uniform,))
+        if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
+            callee = node.func
+            if (isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name)
+                    and callee.attr == "sin" and self.resolve(callee.value.id) is math):
+                return _Expr("sin", 1, span, (self.expr(node.args[0], {}),))
+        if not isinstance(node, (ast.Constant, ast.Attribute, ast.UnaryOp, ast.BinOp)):
+            self.fail(node, "unsupported entity expression")
+        return super().expr(node, locals_)
+
+    def field(self, node):
+        field = self.member(node.value, self.entity)
+        storage = {"position": "pos", "scale": "scale"}.get(field)
+        if storage is None or node.attr not in ("x", "y", "z"):
+            self.fail(node, "expected an entity position or scale coordinate")
+        offset, _ = self.layout[storage]
+        return _Expr("field", 1, self.span(node), (storage, 0, offset + "xyz".index(node.attr)))
+
+    def statement(self, node):
+        span = self.span(node)
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Attribute):
+                field = self.field(target)
+                self.writes.add(field.args[0])
+                return _Statement("assign", span, (field, self.expr(node.value, {})))
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            call = node.value
+            if self.member(call.func, self.entity) == "rotate_y" and len(call.args) == 1 and not call.keywords:
+                self.writes.add("rot")
+                return _Statement("rotate_y", span, (self.layout["rot"][0], self.expr(call.args[0], {})))
+        self.fail(node, "expected a scalar transform assignment or rotate_y call")
+
+
+def _compile_entity(function):
+    if not inspect.isfunction(function):
+        raise TypeError("entity.system requires a Python function")
+    namespace = inspect.getclosurevars(function).nonlocals
+    return _EntityCompiler(function, namespace).compile()
+
+
 def _native_words(ir):
     words = []
     next_value = ir.locals + 1
@@ -378,13 +455,17 @@ def _native_words(ir):
     def address(expr):
         nonlocal next_value
         op, args = expr.op, expr.args
-        if op == "uniform":
+        if op == "uniform" and args[0] == "dt":
             return 0
         if op == "local":
             return args[0] + 1
         out = next_value
         next_value += 1
-        if op == "literal":
+        if op == "uniform":
+            emit("time", out)
+        elif op == "sin":
+            emit("sin", out, address(args[0]))
+        elif op == "literal":
             emit(op, out, literal=args[0])
         elif op == "field":
             emit("load", out, args[2], expr.width)
@@ -416,6 +497,9 @@ def _native_words(ir):
                 continue
             target, value = statement.args
             src = address(value)
+            if statement.op == "rotate_y":
+                emit("rotate_y", src, target)
+                continue
             if target.op == "local":
                 emit("copy", address(target), src)
             else:

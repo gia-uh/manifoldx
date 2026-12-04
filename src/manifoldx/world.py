@@ -437,7 +437,7 @@ class World:
 
         return (callback.__qualname__, hz, reads, writes, invoke)
 
-    def _compile_kernel(self, program, target):
+    def _compile_kernel(self, program, target, entity=None):
         from manifoldx.compute.kernel import _Kernel, _native_words
 
         self._owner()
@@ -453,7 +453,11 @@ class World:
         program_type = getattr(native, "_KernelProgram", None)
         if program_type is None:
             raise RuntimeError("Rust CPU kernel backend is unavailable")
-        compiled = program_type(program.version, program.name, name, width, _native_words(program))
+        identity = None
+        if entity is not None:
+            self._handles((entity,))
+            identity = (entity.slot, entity.generation)
+        compiled = program_type(program.version, program.name, name, width, _native_words(program), identity)
         return column, compiled
 
     def dispatch_kernel(self, program, *, dt, target):
@@ -463,10 +467,13 @@ class World:
 
     def kernel(self, program, *, target):
         """Schedule a compiled kernel on this World's native CPU frame lane."""
+        return self._register_kernel(program, target)
+
+    def _register_kernel(self, program, target, entity=None):
         self._owner()
         if self._started:
             raise RuntimeError("registration closes when the runtime starts")
-        column, compiled = self._compile_kernel(program, target)
+        column, compiled = self._compile_kernel(program, target, entity)
         writes = [column] if program.writes else []
         self._systems.append((program.name, None, [], writes, (column, compiled)))
         return program

@@ -538,6 +538,33 @@ impl World {
         })
     }
 
+    pub(crate) fn visit_kernel_entity(
+        &mut self,
+        index: usize,
+        entity: EntityId,
+        writes: bool,
+        visit: impl FnOnce(&mut [f32]),
+    ) -> Result<usize, &'static str> {
+        if self.live_identity(entity.slot()) != Some(entity) {
+            return Ok(0);
+        }
+        let column = self.columns.get_mut(index).ok_or("unknown kernel column")?;
+        if !column.is_member(entity.slot()) {
+            return Ok(0);
+        }
+        let ColumnData::F32(data) = &mut column.data else {
+            return Err("kernel column requires float32 rows");
+        };
+        let width = column.schema.width as usize;
+        let start = entity.slot() as usize * width;
+        visit(&mut data[start..start + width]);
+        if writes {
+            self.version += 1;
+            column.version = self.version;
+        }
+        Ok(1)
+    }
+
     /// Visit contiguous runs of native members, in ascending slot order.
     pub(crate) fn visit_kernel_runs(
         &mut self,

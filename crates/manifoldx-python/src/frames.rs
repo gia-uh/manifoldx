@@ -27,6 +27,23 @@ const MAX_SYSTEMS: usize = 32;
 const MAX_QUEUE: usize = 64;
 const MAX_PREDICATES: usize = 16;
 const STRUCTURAL: usize = usize::MAX;
+thread_local! {
+    static DESKTOP_PYTHON_ENTRIES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Count synchronous Python attachments on the desktop owner thread.
+pub(crate) fn attach_frame_python<F, R>(call: F) -> R
+where
+    F: for<'py> FnOnce(Python<'py>) -> R,
+{
+    DESKTOP_PYTHON_ENTRIES.with(|entries| {
+        if let Some(count) = entries.get() {
+            entries.set(Some(count + 1));
+        }
+    });
+    Python::attach(call)
+}
+
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FRAMES: u64 = 1_000_000;
 // Leave a short tail for the clock instead of letting a timed wait overshoot
@@ -372,7 +389,7 @@ fn nanos(duration: Duration) -> u64 {
 
 fn call(callback: &Py<PyAny>, snapshot: Snapshot, access: &Access, state: &CallState) -> Completed {
     let start = Instant::now();
-    let batch = Python::attach(|py| {
+    let batch = attach_frame_python(|py| {
         let snapshot = Bound::new(
             py,
             FrameSnapshot {
@@ -394,7 +411,7 @@ fn call(callback: &Py<PyAny>, snapshot: Snapshot, access: &Access, state: &CallS
         let batch = commands.get().live.lock().unwrap().take().unwrap();
         result.map(|_| batch)
     });
-    let batch = batch.map_err(|error| Python::attach(|_| error.to_string()));
+    let batch = batch.map_err(|error| attach_frame_python(|_| error.to_string()));
     Completed {
         batch,
         ns: nanos(start.elapsed()),
@@ -482,7 +499,7 @@ impl Worker {
                 }
             }
             // Drop Python references while attached on this worker, never on the frame lane.
-            Python::attach(|py| callback.drop_ref(py));
+            attach_frame_python(|py| callback.drop_ref(py));
         })?;
         Ok(Self {
             sender: Some(sender),
@@ -690,7 +707,7 @@ impl Bridge {
             .map(|(_, readout)| readout_bytes(readout))
             .sum();
         let start = Instant::now();
-        Python::attach(|py| {
+        attach_frame_python(|py| {
             let result = (|| -> PyResult<_> {
                 let snapshot = Bound::new(
                     py,
@@ -859,7 +876,7 @@ impl Loop {
                 // The application owns the World for this callback. Return it
                 // before any other system, even when Python raises.
                 *self.owner.lock().unwrap() = world.take();
-                let result = Python::attach(|py| {
+                let result = attach_frame_python(|py| {
                     let clock = (clock.tick(), clock.time(), clock.dt());
                     callback
                         .call1(py, (clock, py.None()))
@@ -885,8 +902,14 @@ impl Loop {
             let (ready, current) = match &mut system.work {
                 Work::Kernel(column, program) => {
                     let start = Instant::now();
+                    // Entity systems produce the state at the end of this step.
                     let rows = program
-                        .dispatch(world, *column, clock.dt() as f32)
+                        .dispatch_at(
+                            world,
+                            *column,
+                            clock.dt() as f32,
+                            (clock.time() + clock.dt()) as f32,
+                        )
                         .map_err(|err| format!("Rust CPU kernel {}: {err}", program.name()))?;
                     report.kernel_dispatches += 1;
                     report.kernel_rows += rows as u64;
@@ -1205,8 +1228,8 @@ impl FrameLoop {
         graphics: &graphics::NativeGraphics,
         options: DesktopInput,
         registrations: Vec<Registration>,
-        startup: Py<PyAny>,
-        keyboard: Py<PyAny>,
+        startup: Option<Py<PyAny>>,
+        keyboard: Option<Py<PyAny>>,
         position: Option<PositionInput>,
         diagnostics: DesktopDiagnostics,
         application: Option<ApplicationInput>,
@@ -1291,6 +1314,7 @@ impl FrameLoop {
             scene: Arc::clone(&graphics.scene),
             clock: FrameClock::new(Duration::from_secs_f64(1.0 / hz)),
             report: Report::default(),
+            report_python_entries: 0,
             cache: Cache::new(),
             due: Vec::new(),
             display: None,
@@ -1322,6 +1346,8 @@ impl FrameLoop {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 desktop::run_desktop(options, &mut frames)
             }));
+            let entries = DESKTOP_PYTHON_ENTRIES.with(|counter| counter.replace(None));
+            frames.report_python_entries = entries.unwrap_or(0);
             frames.finish();
             let (presented, gpu_ns, gpu_state) = result
                 .map_err(|_| PyRuntimeError::new_err("native desktop frame loop panicked"))?
@@ -1343,6 +1369,7 @@ impl FrameLoop {
         result.set_item("scheduler_frames", self.control.stats().frames)?;
         result.set_item("elapsed", frames.clock.time())?;
         result.set_item("bridge_calls", frames.report.bridge_calls)?;
+        result.set_item("python_frame_entries", frames.report_python_entries)?;
         result.set_item("system_commands", frames.report.system_commands)?;
         result.set_item("snapshot_bytes", frames.report.snapshot_bytes)?;
         if let Some((info, adapter)) = frames.display {
@@ -1627,8 +1654,8 @@ type WindowInput = (&'static str, String, [f64; 4], u16, Vec<&'static str>);
 struct WindowFrames<'a> {
     owner: &'a FrameLoop,
     registrations: Option<Vec<Prepared>>,
-    startup: Py<PyAny>,
-    keyboard: Py<PyAny>,
+    startup: Option<Py<PyAny>>,
+    keyboard: Option<Py<PyAny>>,
     application: Option<ApplicationInput>,
     events: Vec<WindowInput>,
     cursor: Option<[f64; 2]>,
@@ -1642,6 +1669,7 @@ struct WindowFrames<'a> {
     scene: Arc<Mutex<graphics::Scene>>,
     clock: FrameClock,
     report: Report,
+    report_python_entries: u64,
     cache: Cache,
     due: Vec<(Option<u64>, usize)>,
     display: Option<(DesktopInfo, String)>,
@@ -1668,7 +1696,7 @@ impl WindowFrames<'_> {
             *self.owner.owner.lock().unwrap() = self.world.take();
         }
         let events = std::mem::take(&mut self.events);
-        let updates = Python::attach(|py| {
+        let updates = attach_frame_python(|py| {
             let elapsed = self.clock.time();
             let result = if self.realtime {
                 begin.call1(
@@ -1804,7 +1832,7 @@ impl WindowFrames<'_> {
             }
         }
         if let Some((_, after)) = &self.application {
-            Python::attach(|py| after.call0(py))
+            attach_frame_python(|py| after.call0(py))
                 .map_err(|error| RenderError::Window(error.to_string()))?;
         }
         self.report.events.clear();
@@ -1857,10 +1885,12 @@ impl DesktopApplication for WindowFrames<'_> {
         _: &wgpu::Adapter,
     ) -> Result<bool, RenderError> {
         self.display = Some((info.clone(), renderer.adapter().to_json()));
-        let active = Python::attach(|py| self.startup.call0(py)?.extract::<bool>(py))
-            .map_err(|error| RenderError::Window(error.to_string()))?;
-        if !active {
-            return Ok(false);
+        if let Some(startup) = &self.startup {
+            let active = attach_frame_python(|py| startup.call0(py)?.extract::<bool>(py))
+                .map_err(|error| RenderError::Window(error.to_string()))?;
+            if !active {
+                return Ok(false);
+            }
         }
         let registrations = self
             .registrations
@@ -1896,6 +1926,7 @@ impl DesktopApplication for WindowFrames<'_> {
             )
             .map_err(|error| RenderError::Window(error.to_string()))?,
         );
+        DESKTOP_PYTHON_ENTRIES.with(|counter| counter.set(Some(0)));
         Ok(true)
     }
 
@@ -2048,9 +2079,11 @@ impl DesktopApplication for WindowFrames<'_> {
             .collect();
             self.events.push((name, key, data, button, modifiers));
         } else if matches!(name, "focus_lost" | "key_down" | "key_up") {
-            let key = (name != "focus_lost").then_some(key);
-            Python::attach(|py| self.keyboard.call1(py, (key, name == "key_down")))
-                .map_err(|error| RenderError::Window(error.to_string()))?;
+            if let Some(keyboard) = &self.keyboard {
+                let key = (name != "focus_lost").then_some(key);
+                attach_frame_python(|py| keyboard.call1(py, (key, name == "key_down")))
+                    .map_err(|error| RenderError::Window(error.to_string()))?;
+            }
         }
         Ok(())
     }

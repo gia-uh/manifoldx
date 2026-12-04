@@ -127,6 +127,7 @@ pub(crate) struct Scene {
     camera: Camera,
     background: [f32; 3],
     lights: Vec<PointLight>,
+    camera_light: bool,
     sun: Option<DirectionalLight>,
     spot: Option<SpotLight>,
     post: Option<Arc<PostOptions>>,
@@ -163,6 +164,7 @@ impl Scene {
             camera: Camera::new([0.0, 1.0, 2.0], [0.0; 3]),
             background: [0.1, 0.1, 0.2],
             lights: Vec::new(),
+            camera_light: false,
             sun: None,
             spot: None,
             post: None,
@@ -194,6 +196,21 @@ impl Scene {
         }
     }
 
+    fn directional_light(&self) -> Option<DirectionalLight> {
+        if self.camera_light && self.lights.is_empty() && self.sun.is_none() && self.spot.is_none()
+        {
+            let direction =
+                std::array::from_fn(|i| self.camera.target[i] - self.camera.position[i]);
+            Some(DirectionalLight {
+                direction,
+                color: [1.0; 3],
+                intensity: 1.0,
+            })
+        } else {
+            self.sun
+        }
+    }
+
     pub(crate) fn apply(
         &mut self,
         renderer: &mut NativeRenderer,
@@ -201,7 +218,7 @@ impl Scene {
     ) -> Result<Camera, RenderError> {
         renderer.set_background(self.background);
         renderer.set_point_lights(&self.lights);
-        renderer.set_direct_lights(self.sun, self.spot);
+        renderer.set_direct_lights(self.directional_light(), self.spot);
         renderer.set_post(self.post.clone());
         renderer.set_shadows(self.shadows);
         renderer.set_environment(self.environment);
@@ -431,7 +448,7 @@ pub(crate) fn compute_overrides(scene: &Mutex<Scene>) -> Result<HashMap<u32, u32
     if scene.lock().unwrap().compute_callbacks.is_empty() {
         return Ok(HashMap::new());
     }
-    Python::attach(|py| {
+    super::frames::attach_frame_python(|py| {
         let callbacks: Vec<_> = scene
             .lock()
             .unwrap()
@@ -717,6 +734,10 @@ impl NativeGraphics {
                     .map_err(PyRuntimeError::new_err)
             }
         }
+    }
+
+    fn enable_camera_light(&self) {
+        self.scene.lock().unwrap().camera_light = true;
     }
 
     #[pyo3(signature = (background, lights, sun=None, spot=None))]
@@ -1590,4 +1611,41 @@ pub(crate) fn render_error(error: RenderError) -> PyErr {
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeGraphics>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_light_follows_camera_and_yields_to_scene_lights() {
+        let mut scene = Scene::new();
+        assert!(scene.directional_light().is_none());
+
+        scene.camera_light = true;
+        scene.camera = Camera::new([0.0, 0.0, 2.0], [0.0; 3]);
+        assert_eq!(scene.directional_light().unwrap().direction, [0.0, 0.0, -2.0]);
+        scene.camera = Camera::new([2.0, 0.0, 0.0], [0.0; 3]);
+        assert_eq!(scene.directional_light().unwrap().direction, [-2.0, 0.0, 0.0]);
+
+        scene.lights.push(PointLight {
+            position: [1.0; 3],
+            color: [1.0; 3],
+            intensity: 1.0,
+        });
+        assert!(scene.directional_light().is_none());
+
+        scene.sun = Some(DirectionalLight {
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0; 3],
+            intensity: 2.0,
+        });
+        let explicit = scene.directional_light().unwrap();
+        assert_eq!(explicit.direction, [0.0, -1.0, 0.0]);
+        assert_eq!(explicit.intensity, 2.0);
+
+        scene.sun = None;
+        scene.lights.clear();
+        assert_eq!(scene.directional_light().unwrap().direction, [-2.0, 0.0, 0.0]);
+    }
 }
