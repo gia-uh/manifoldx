@@ -26,6 +26,7 @@ class _NativeGui:
         self._widgets = {}
         self._fonts = set()
         self._images = {}
+        self._native_pages = {}
         self.scale = 1.0
         self.dpi = 1.0
         self.getter_calls = 0
@@ -34,13 +35,10 @@ class _NativeGui:
         self._hud_panel = None
         self._hud_texts = []
 
-    def sync(self, supersample=1, *, refresh=False):
-        engine = self._engine
-        scale = engine.gui.effective_scale(engine.h) if engine.gui.design_height else engine.gui.scale * self.dpi
-        self.scale = scale
+    def _describe(self, panels, scale, supersample, refresh):
         declarations = []
         widgets = {}
-        used_images = set()
+        used_images = {}
         self.getter_calls = 0
 
         # Pass recursion explicitly so each frame's GUI tree is freed by reference counting.
@@ -81,6 +79,8 @@ class _NativeGui:
                     texture.id, image_size, style.get("flex") is not None,
                     style.get("uv") or (0, 0, 1, 1),
                 )
+            elif isinstance(widget, Panel) and getattr(widget, "_is_gui_interactive", False):
+                kind = 7
             elif not isinstance(widget, Panel):
                 raise NotImplementedError(f"native GUI widget {type(widget).__name__}")
             index = len(declarations)
@@ -97,17 +97,71 @@ class _NativeGui:
                 for child in widget.children:
                     visit(child, index, visit)
 
-        for panel in engine.gui:
+        for panel in panels:
             add(panel, None, add)
+        return declarations, widgets, used_images
+
+    def sync(self, supersample=1, *, refresh=False):
+        engine = self._engine
+        scale = engine.gui.effective_scale(engine.h) if engine.gui.design_height else engine.gui.scale * self.dpi
+        self.scale = scale
+        panels = list(engine.gui)
         if getattr(engine, "_debug_hud", False):
-            add(self._hud(engine), None, add)
-        self._images = {key: handle for key, handle in self._images.items() if key in used_images}
+            panels.append(self._hud(engine))
+        declarations, widgets, used_images = self._describe(panels, scale, supersample, refresh)
+        self._images = used_images
         engine._graphics.gui_tree(
             declarations, (engine.w * supersample, engine.h * supersample),
             scale * supersample, engine.gui.exact_colors,
         )
         self._widgets = widgets
         self.getter_total += self.getter_calls
+
+    def page_fragment(self, panels, viewport):
+        """Prepare immutable rows and retain their widget and texture handles."""
+        gui = self._engine.gui
+        scale = gui.effective_scale(viewport[1]) if gui.design_height else gui.scale * self.dpi
+        return self._describe(panels, scale, 1, False)
+
+    def prepare_page(self, id, panels):
+        """Compile the same widgets used by a Python GUI into a native page."""
+        engine = self._engine
+        style = (engine.gui.design_height, engine.gui.scale)
+        rows, widgets, images = self.page_fragment(panels, (engine.w, engine.h))
+        engine._graphics.gui_page(id, rows, *style)
+        self._retain_page(id, widgets, images)
+
+    def publish_page(self, feed, id, panels, viewport):
+        """Publish updated declarations from the application's GUI producer."""
+        return self.publish_page_fragments(feed, id, (self.page_fragment(panels, viewport),))
+
+    def publish_page_fragments(self, feed, id, fragments):
+        if len(fragments) == 1:
+            (rows, widgets, images), = fragments
+        else:
+            rows, widgets, images = [], {}, {}
+            for fragment, bindings, textures in fragments:
+                offset = len(rows)
+                rows.extend((identifier, None if parent is None else parent + offset, *rest)
+                            for identifier, parent, *rest in fragment)
+                widgets.update(bindings)
+                images.update(textures)
+        gui = self._engine.gui
+        accepted = feed.publish(id, rows, gui.design_height, gui.scale)
+        if accepted:
+            self._retain_page(id, widgets, images)
+        active = dict(images)
+        for _, handles, previous in self._native_pages.copy().values():
+            active.update(handles)
+            if previous:
+                active.update(previous[1])
+        self._images = active
+        return accepted
+
+    def _retain_page(self, id, widgets, images):
+        # A page may be inactive for several frames and still reference images.
+        previous = self._native_pages.get(id)
+        self._native_pages[id] = (widgets, images, None if previous is None else previous[:2])
 
     def _hud(self, engine):
         """The `--debug` overlay: native GUI paint and font, outside engine.gui."""
@@ -153,32 +207,49 @@ class _NativeGui:
         if isinstance(handle, TextureHandle):
             if not self._engine._owns_texture(handle):
                 raise ValueError("GUI texture belongs to a different or closed graphics owner")
+            key = ("texture", handle.id)
+            used[key] = handle
+            self._images[key] = handle
             return handle
         from PIL import Image as PillowImage
         from manifoldx.svg import rasterize_digest
 
         pixels = tuple(min(4096, max(1, round(v * scale))) for v in size)
         key = (widget.svg_digest, *pixels)
-        used.add(key)
-        if key not in self._images:
+        handle = self._images.get(key)
+        if handle is None:
             rgba = rasterize_digest(widget.svg_data, widget.svg_digest, *pixels)
-            self._images[key] = self._engine._upload_native_albedo(PillowImage.fromarray(rgba), None)
-        return self._images[key]
+            handle = self._engine._upload_native_albedo(PillowImage.fromarray(rgba), None)
+            self._images[key] = handle
+        used[key] = handle
+        return handle
+
+    def _interaction_widgets(self):
+        page = self._engine._hosted_gui_page
+        if page is None:
+            return self._widgets, self.scale
+        declaration = self._native_pages.get(page)
+        widgets = declaration[0] if declaration is not None else {}
+        gui = self._engine.gui
+        scale = gui.effective_scale(self._engine.h) if gui.design_height else gui.scale * self.dpi
+        return widgets, scale
 
     def pointer(self, event, phase):
         self.last_target = None
         engine = self._engine
         if engine.input.pointer_captured:
             return False
-        if not self._widgets:
+        widgets, scale = self._interaction_widgets()
+        if not widgets:
             return False
-        scale = self.scale
         x, y = event.x / scale, event.y / scale
         consumed, hit = engine._graphics.gui_pointer(getattr(event, "pointer_id", 0), phase, (x, y))
         engine.gui.pointer_over_gui |= consumed
         if hit is not None:
             identifier, box = hit
-            widget = self._widgets[identifier]
+            widget = widgets.get(identifier)
+            if widget is None:
+                return consumed
             self.last_target = getattr(widget, "name", None)
             widget._layout_box = LayoutBox(*box)
             hook = getattr(widget, f"_on_pointer_{phase}", None)
@@ -189,7 +260,8 @@ class _NativeGui:
     def key(self, event):
         self.last_target = None
         sign = STEPS.get(event.key)
-        widget = self._widgets.get(self._engine._graphics.gui_focus()) if sign is not None else None
+        widgets, _ = self._interaction_widgets()
+        widget = widgets.get(self._engine._graphics.gui_focus()) if sign is not None else None
         if isinstance(widget, Slider):
             self.last_target = widget.name
             widget._on_step(sign, self._engine)

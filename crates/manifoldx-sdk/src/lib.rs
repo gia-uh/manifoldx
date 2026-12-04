@@ -134,3 +134,90 @@ where
         }
     }
 }
+
+/// A desktop application exports a policy for the owner thread under this name.
+pub const FRAME_POLICY_NAME: &CStr = c"manifoldx.frame_policy.v7";
+
+/// Optional surface and roof under one camera sample. Bit 0 marks a known
+/// ground height, bit 1 a known roof. The caller supplies both vertical hints.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ContactSample {
+    pub flags: u32,
+    pub height: f64,
+    pub roof: f64,
+}
+
+/// Live only during the policy invocation, with its input's contact context.
+pub type FrameContactFn = unsafe extern "C" fn(usize, f64, f64, f64, f64, *mut ContactSample);
+
+/// Inputs sampled at one frame boundary. Bit positions match the application's
+/// registered list of keys. Pointer values are in physical pixels.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FrameInput {
+    pub tick: u64,
+    pub dt: f64,
+    pub size: [u32; 2],
+    pub dpi: f64,
+    pub held: u64,
+    pub pressed: u64,
+    pub pointer: [f64; 2],
+    pub pointer_delta: [f64; 2],
+    pub wheel: [f64; 2],
+    pub gui_click_present: u32,
+    pub gui_click: u64,
+    pub relocation_complete: u64,
+    pub vehicle_present: u32,
+    pub vehicle_position: [f64; 3],
+    pub vehicle_rotation: [f64; 4],
+    pub vehicle_velocity: [f64; 3],
+    pub vehicle_ground_height: f64,
+    pub scene_origin: [f64; 2],
+    pub contact_context: usize,
+    pub contact_query: Option<FrameContactFn>,
+    /// Highest application action acknowledged by the external consumer.
+    pub action_ack: u64,
+}
+
+/// Commands for this frame. Flags are 0 or 1. Camera coordinates are relative
+/// to the current scene origin. Invalid commands fail the desktop session.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FrameOutput {
+    pub drive: u32,
+    /// Steer, throttle, brake, handbrake, using the native solver's ranges.
+    pub controls: [f64; 4],
+    pub set_camera: u32,
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub up: [f32; 3],
+    pub fov: f32,
+    pub near: f32,
+    pub far: f32,
+    pub vertical_scale: f32,
+    pub set_gui_page: u32,
+    pub gui_page: u32,
+    /// A positive, increasing request ID. Hold the request until acknowledged.
+    pub relocate: u64,
+    /// World X, world Z, height hint (NaN selects the top surface), and yaw.
+    pub relocation: [f64; 4],
+    pub set_terrain_focus: u32,
+    /// World X, world Z, height, vertical FOV in degrees, and far plane.
+    pub terrain_focus: [f64; 5],
+    /// A positive, increasing serial. Repeat until `action_ack` reaches it.
+    pub action_id: u64,
+    /// An application-defined action and finite numeric arguments.
+    pub action_kind: u32,
+    pub action_data: [f64; 4],
+    /// Optional application-defined view tag and finite view values for producers.
+    pub view_tag: u32,
+    pub view_data: [f64; 5],
+}
+
+/// Uses the opaque context of the capsule. The context and executable must
+/// remain alive for the capsule's lifetime. A policy owns only its context,
+/// runs without Python, and returns zero on success. Pointers to the input
+/// and output expire when the call returns. Unwinding across the ABI is invalid.
+pub type FramePolicyFn =
+    unsafe extern "C" fn(*mut c_void, *const FrameInput, *mut FrameOutput) -> i32;

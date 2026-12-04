@@ -25,12 +25,23 @@ pub enum Site {
     Teardown,
     CallbackRelease,
     WorkerCallbackRelease,
+    PythonAttach,
+    NativeGuiClick,
+    NativeCut,
+    NativeLines,
+    NativeOrigin,
+    NativeGuiPage,
+    NativeVehicleRig,
     PublishRejected,
     Hide,
+    BeginAttach,
+    BeginCallback,
+    BeginRegistration,
+    BeginDetach,
 }
 
 impl Site {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 30] = [
         Self::Startup,
         Self::Input,
         Self::Update,
@@ -48,8 +59,19 @@ impl Site {
         Self::Teardown,
         Self::CallbackRelease,
         Self::WorkerCallbackRelease,
+        Self::PythonAttach,
+        Self::NativeGuiClick,
+        Self::NativeCut,
+        Self::NativeLines,
+        Self::NativeOrigin,
+        Self::NativeGuiPage,
+        Self::NativeVehicleRig,
         Self::PublishRejected,
         Self::Hide,
+        Self::BeginAttach,
+        Self::BeginCallback,
+        Self::BeginRegistration,
+        Self::BeginDetach,
     ];
 }
 

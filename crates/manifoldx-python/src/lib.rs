@@ -18,7 +18,21 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 mod contact;
+mod cut;
 mod frames;
+
+// Record the attachment itself, including any wait before Python starts. The
+// thread-local probe counts owner-thread entries without counting workers.
+pub(crate) fn attach_python<F, R>(f: F) -> R
+where
+    F: for<'py> FnOnce(Python<'py>) -> R + pyo3::marker::Ungil,
+    R: pyo3::marker::Ungil,
+{
+    use manifoldx_core::frame_probe::{self, Site};
+    let _entry = frame_probe::span(Site::PythonAttach);
+    Python::attach(f)
+}
+
 mod graphics;
 mod gui;
 mod kernel;
@@ -960,12 +974,14 @@ fn _core_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEntitySlots>()?;
     m.add_class::<contact::PyContactTile>()?;
     m.add_class::<contact::PyContactSnapshot>()?;
+    m.add_class::<contact::PyContactFeed>()?;
     m.add_class::<PyNativeWorld>()?;
     m.add_class::<runtime::PyNativeRuntime>()?;
     graphics::register(m)?;
     stream_builder::register(m)?;
     frames::register(m)?;
     kernel::register(m)?;
+    cut::register(m)?;
     m.add_class::<vehicles::PyVehicleSim>()?;
     m.add_class::<vehicles::PyVehicleFleet>()?;
     m.add_class::<vehicles::PyFleetCheckpoint>()?;

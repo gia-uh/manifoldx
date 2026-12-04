@@ -284,6 +284,10 @@ class _NativeEngine:
         self.state = State()
         self.gui = _GuiRoot()
         self._gui_runtime = _NativeGui(self)
+        self._hosted_cut_feed = None
+        self._hosted_cut = None
+        self._hosted_gui_feed = None
+        self._hosted_gui_page = None
         self._event_bus = EventBus()
         self._dev_channel = None
         self._looks = []  # futures waiting for the next presented frame as PNG bytes (the dev server's look)
@@ -294,6 +298,7 @@ class _NativeEngine:
         self._task_errors = []
         self._frame_waiters = FrameWaiters(self._get_active_loop)
         self._application_systems = {}
+        self._desktop_native_only = False
         self._warned_serial_systems = False
         self._systems_changed = False
         self._registration_reload = None
@@ -327,6 +332,7 @@ class _NativeEngine:
         self._material_ids = count(1)
         self._cell_versions = count(1)
         self._streamers = WeakSet()
+        self._stream_producers = []
         self._executor = None
         self._process_executor = None
         self._pending_tasks = []
@@ -456,6 +462,8 @@ class _NativeEngine:
 
     def on(self, event):
         def register(callback):
+            if self._desktop_native_only and event not in ("startup", "shutdown"):
+                raise RuntimeError(f"native-only desktop cannot dispatch Python event {event!r}")
             if _parse_query_components(callback):
                 raise NotImplementedError("native event handlers use typed payloads without World queries")
             return self._event_bus.on(event)(callback)
@@ -672,7 +680,7 @@ class _NativeEngine:
                 resize = ResizeEvent(round(self.w / dpi), round(self.h / dpi), dpi)
                 self.input._record_resize(resize)
                 self.emit("resize", resize)
-                if self.gui or self._debug_hud:
+                if self._hosted_gui_page is None and (self.gui or self._debug_hud):
                     self._gui_runtime.sync()
             self._window_events(events)
             self._begin_application_frame(self._last_dt)
@@ -730,9 +738,34 @@ class _NativeEngine:
         return registrations
 
     def _desktop_finish_frame(self):
-        if self.gui or self._gui_runtime._widgets or self._debug_hud:
+        if self._hosted_gui_page is None and (self.gui or self._gui_runtime._widgets or self._debug_hud):
             self._gui_runtime.sync(refresh=True)
         self._sync_scene()
+
+    def host_terrain_selector(self, selector, *, native_rules=None):
+        """Use the native window loop to advance one packed terrain selector."""
+        if self._hosted_cut_feed is None:
+            if self._desktop_ran:
+                raise RuntimeError("install the terrain selector before opening the window")
+            from manifoldx._core_native import _DesktopCutFeed
+
+            self._hosted_cut_feed = _DesktopCutFeed()
+        if selector is not None and native_rules is not None:
+            selector.configure_native(*native_rules)
+        self._hosted_cut_feed.set_selector(selector)
+        self._hosted_cut = selector
+
+    def host_gui_feed(self, feed):
+        """Use a native GUI feed for predeclared pages selected by the application."""
+        if self._desktop_ran:
+            raise RuntimeError("install the GUI feed before opening the window")
+        self._hosted_gui_feed = feed
+
+    def select_host_gui_page(self, id):
+        if id == self._hosted_gui_page:
+            return
+        self._graphics.host_gui_page(id)
+        self._hosted_gui_page = id
 
     def component(self, cls):
         cls = _make_component_class(cls, None)
@@ -1046,7 +1079,7 @@ class _NativeEngine:
         others = {int(index) for entity, (has_mesh, index) in owners.items()
                   if has_mesh and entity not in owned}
         registry = self._registries["Mesh"]
-        original = next((obj for mesh, obj in registry.values() if mesh in old), None)
+        original = next((obj for mesh, obj in registry.copy().values() if mesh in old), None)
         if original is not None and "positions" in original:
             n_old = len(original["positions"])
             n_new = len(np.asarray(geometry.get("positions", [])).reshape(-1, 3))
@@ -1626,7 +1659,7 @@ class _NativeEngine:
             ]
             self._graphics.lines(lines.visible, lines.bias, lines.feather, layers)
             self._line_rows = lines.layers
-        for _, material, version in self._registries["Material"].values():
+        for _, material, version in self._registries["Material"].copy().values():
             if material._version.value != version:
                 self._material(material)
         self._graphics.layers(_camera_layers(self.camera))
@@ -1682,13 +1715,20 @@ class _NativeEngine:
         if self._world._running or self._desktop_ran:
             self._world.stop()
 
+    def manage_stream_producer(self, close):
+        """Stop a producer before its native stream declarations are closed."""
+        self._stream_producers.append(close)
+
     def close(self):
         from manifoldx.engine import Engine
 
         if self._closed:
             return
-        self._closed = True
         self.quit()
+        for close in reversed(self._stream_producers):
+            close()
+        self._stream_producers.clear()
+        self._closed = True
         self._fail_looks(RuntimeError("the native window closed before a frame was presented"))
         self._finish_texture_reads()
         for _, future in self._texture_reads.values():
@@ -1710,10 +1750,40 @@ class _NativeEngine:
                 registry.clear()
 
     def run(self):
+        self._run_desktop(None)
+
+    def run_native(self, frame_policy, *, vehicle=None, vehicle_parts=None,
+                   vehicle_contact=None, feedback=None, gui_feed=None, recenter=None, vehicle_feed=None):
+        """Run the desktop window with a native frame policy and declared bindings.
+
+        Startup and shutdown still run normally. Frame callbacks, Python scene
+        systems, Python GUI trees, and the Python development channel require
+        the regular run path. Declare native pages for desktop UI.
+        Native kernels and asynchronous registrations use the regular scheduler.
+        """
+        native = dict(frame_policy=frame_policy, vehicle=vehicle, vehicle_parts=vehicle_parts,
+                      vehicle_contact=vehicle_contact, feedback=feedback, gui_feed=gui_feed,
+                      recenter=recenter, vehicle_feed=vehicle_feed, native_only=True)
+        self._run_desktop(native)
+
+    def _run_desktop(self, native):
         if current_thread() is not main_thread():
             raise RuntimeError("run the native desktop Engine on the main thread")
         if self.last_frame is not None or self._desktop_ran:
             raise RuntimeError("native desktop Engine requires a fresh window session")
+        def reject_python_frame_hooks():
+            if self._application_systems or self._registration_reload is not None or self._dev_channel is not None:
+                raise RuntimeError("native-only desktop cannot use Python scene systems or development hooks")
+            events = sorted(name for name, handlers in self._event_bus._handlers.items()
+                            if handlers and name not in ("startup", "shutdown"))
+            if events:
+                raise RuntimeError(f"native-only desktop cannot dispatch Python events: {', '.join(events)}")
+            if self.gui:
+                raise RuntimeError("native-only desktop requires native pages for GUI widgets")
+
+        if native is not None:
+            reject_python_frame_hooks()
+            self._desktop_native_only = True
         self._desktop_ran = True
         frames = os.environ.get("MANIFOLDX_DESKTOP_FRAMES")
         monitor = self.monitor if self.monitor is not None else os.environ.get("MANIFOLDX_MONITOR")
@@ -1735,6 +1805,8 @@ class _NativeEngine:
 
         def startup():
             ready = self._start()
+            if native is not None:
+                reject_python_frame_hooks()
             self._world._running = ready
             return ready
 
@@ -1744,13 +1816,15 @@ class _NativeEngine:
                 options,
                 self._world._systems,
                 startup,
-                self._desktop_key,
+                self._desktop_key if native is None else None,
                 self._position_binding,
                 self._desktop_probe,
-                (self._desktop_begin_frame, self._desktop_finish_frame),
+                (self._desktop_begin_frame, self._desktop_finish_frame) if native is None else None,
                 debug=debug,
                 pipelined=bool(self.pipelined),
                 realtime=self._fixed_dt is None and self.pipelined is not None,
+                cut_feed=self._hosted_cut_feed,
+                **(native if native is not None else {"gui_feed": self._hosted_gui_feed}),
             )
             self.elapsed = self.desktop_report["elapsed"]
             self.desktop_report["gui_getter_calls"] = self._gui_runtime.getter_total

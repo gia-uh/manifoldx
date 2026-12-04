@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use manifoldx_core::contact::{
-    ContactRules, ContactSnapshot, ContactTile, GroundGrid, GroundWindow, HeightTriangle, TileKey,
-    Uncovered,
+    ContactFeed, ContactRules, ContactSnapshot, ContactTile, GroundGrid, GroundWindow,
+    HeightTriangle, TileKey, Uncovered,
 };
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
@@ -46,7 +46,7 @@ impl PyContactTile {
 }
 
 #[pyclass(name = "_ContactSnapshot", module = "manifoldx._core_native", frozen)]
-pub struct PyContactSnapshot(ContactSnapshot);
+pub struct PyContactSnapshot(pub(crate) Arc<ContactSnapshot>);
 
 fn uncovered(_: Uncovered) -> PyErr {
     PyKeyError::new_err("outside resident contact coverage")
@@ -74,7 +74,7 @@ impl PyContactSnapshot {
             .into_iter()
             .map(|(key, tile)| (key, tile.get().0.clone()))
             .collect();
-        Ok(Self(ContactSnapshot::new(
+        Ok(Self(Arc::new(ContactSnapshot::new(
             GroundGrid {
                 origin,
                 step,
@@ -87,7 +87,7 @@ impl PyContactSnapshot {
                 roof_range,
             },
             tiles,
-        )))
+        ))))
     }
 
     fn covers(&self, x: f64, z: f64, radius: f64) -> bool {
@@ -111,5 +111,20 @@ impl PyContactSnapshot {
 
     fn roof(&self, py: Python<'_>, x: f64, z: f64, above: f64) -> PyResult<Option<f64>> {
         py.detach(|| self.0.roof(x, z, above)).map_err(uncovered)
+    }
+}
+
+#[pyclass(name = "_ContactFeed", module = "manifoldx._core_native", frozen)]
+pub struct PyContactFeed(pub(crate) Arc<ContactFeed>);
+
+#[pymethods]
+impl PyContactFeed {
+    #[new]
+    fn new() -> Self {
+        Self(Arc::new(ContactFeed::default()))
+    }
+
+    fn publish(&self, py: Python<'_>, version: u64, snapshot: &PyContactSnapshot) -> bool {
+        py.detach(|| self.0.publish(version, Arc::clone(&snapshot.0)))
     }
 }

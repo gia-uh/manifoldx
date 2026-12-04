@@ -1,11 +1,12 @@
 //! Immutable heightfield, road and roof contact for a streamed world.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub type TileKey = (i64, i64);
 
 /// Precomputed triangle in the horizontal plane, with vertical interpolation.
+#[derive(Debug)]
 pub struct HeightTriangle {
     pub origin: [f64; 2],
     pub u: [f64; 2],
@@ -27,6 +28,7 @@ impl HeightTriangle {
 }
 
 /// A copied rectangular window of heightfield samples in row-major order.
+#[derive(Debug)]
 pub struct GroundWindow {
     offset: [usize; 2],
     shape: [usize; 2],
@@ -63,18 +65,21 @@ impl GroundWindow {
     }
 }
 
+#[derive(Debug)]
 pub struct ContactTile {
     pub ground: GroundWindow,
     pub roads: Vec<HeightTriangle>,
     pub roofs: Vec<HeightTriangle>,
 }
 
+#[derive(Debug)]
 pub struct GroundGrid {
     pub origin: [f64; 2],
     pub step: f64,
     pub shape: [usize; 2],
 }
 
+#[derive(Debug)]
 pub struct ContactRules {
     pub tile_size: f64,
     pub edge_epsilon: f64,
@@ -83,10 +88,43 @@ pub struct ContactRules {
 }
 
 /// Pin a snapshot for a whole step. Its tile data survives producer eviction.
+#[derive(Debug)]
 pub struct ContactSnapshot {
     grid: GroundGrid,
     rules: ContactRules,
     tiles: HashMap<TileKey, Arc<ContactTile>>,
+}
+
+/// A single latest snapshot from a producer. The frame reader never waits for
+/// an in-progress publication and can keep using its already pinned snapshot.
+#[derive(Default)]
+pub struct ContactFeed {
+    current: Mutex<Option<(u64, Arc<ContactSnapshot>)>>,
+}
+
+impl ContactFeed {
+    pub fn publish(&self, version: u64, snapshot: Arc<ContactSnapshot>) -> bool {
+        let mut current = self.current.lock().unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|(previous, _)| version <= *previous)
+        {
+            return false;
+        }
+        let retired = current.replace((version, snapshot));
+        drop(current);
+        drop(retired);
+        true
+    }
+
+    pub fn newer_than(&self, previous: Option<u64>) -> Option<(u64, Arc<ContactSnapshot>)> {
+        let current = self.current.try_lock().ok()?;
+        let (version, snapshot) = current.as_ref()?;
+        if previous.is_some_and(|previous| *version <= previous) {
+            return None;
+        }
+        Some((*version, Arc::clone(snapshot)))
+    }
 }
 
 /// The requested point or its required seam neighbors are outside coverage.
@@ -214,6 +252,58 @@ mod tests {
             },
             tiles,
         )
+    }
+
+    #[test]
+    fn a_contact_reader_never_waits_on_the_producer() {
+        let feed = ContactFeed::default();
+        assert!(feed.publish(3, Arc::new(snapshot(HashMap::new()))));
+        assert!(!feed.publish(2, Arc::new(snapshot(HashMap::new()))));
+        let (version, pinned) = feed.newer_than(None).unwrap();
+        assert_eq!(version, 3);
+        let producer = feed.current.lock().unwrap();
+        assert!(feed.newer_than(None).is_none());
+        drop(producer);
+        assert!(feed.newer_than(Some(version)).is_none());
+        assert!(feed.publish(4, Arc::new(snapshot(HashMap::new()))));
+        assert_eq!(feed.newer_than(Some(version)).unwrap().0, 4);
+        assert_eq!(Arc::strong_count(&pinned), 1);
+    }
+
+    #[test]
+    fn vehicle_load_and_motion_follow_the_selected_deck() {
+        use crate::vehicles::{sim::test_car, Controls, Ground, Sim};
+
+        let tile = Arc::new(ContactTile {
+            ground: GroundWindow::new([0, 0], [2, 2], vec![0.0; 4]).unwrap(),
+            roads: vec![triangle(0.0), triangle(6.0)],
+            roofs: vec![],
+        });
+        let contact = Arc::new(snapshot(HashMap::from([((0, 0), tile)])));
+        let mut specification = test_car();
+        specification.mass *= 1.15;
+        let mut sim = Sim::new(specification).unwrap();
+        sim.set_ground(Ground::contact_snapshot(contact, 0.85).unwrap());
+        sim.place(3.0, 6.0, 3.0, 0.0).unwrap();
+        let start = sim.pose().0;
+        sim.set_controls(Controls {
+            throttle: 1.0,
+            ..Controls::default()
+        })
+        .unwrap();
+        for _ in 0..48 {
+            sim.step();
+        }
+        let state = sim.snapshot();
+        let position = sim.pose().0;
+        assert!((position[0] - start[0]).hypot(position[2] - start[2]) > 0.05);
+        assert!(state
+            .ground_y
+            .iter()
+            .all(|height| (*height - 6.0).abs() < 1e-6));
+        assert!(state.load.iter().sum::<f64>() > 0.0);
+        assert!(sim.place(40.0, 6.0, 40.0, 0.0).is_err());
+        assert_eq!(sim.pose().0, position);
     }
 
     #[test]

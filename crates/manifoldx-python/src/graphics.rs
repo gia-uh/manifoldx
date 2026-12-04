@@ -9,6 +9,7 @@ use manifoldx_render::desktop::PresentedCapture;
 use manifoldx_render::environment::EnvironmentData;
 use manifoldx_render::fragment::FragmentData;
 use manifoldx_render::frame_compute::{ComputeBinding, ComputeProgram, FrameCompute};
+use manifoldx_render::gui_paint::Source;
 use manifoldx_render::lines::{LineLayer, LineOptions, LineRow};
 use manifoldx_render::manual::ManualData;
 use manifoldx_render::rect::RectRow;
@@ -90,13 +91,12 @@ type PostInput = (
 enum Upload {
     StreamBegin(u32, [[f32; 3]; 2], u64, u64),
     StreamWrite(u32, bool, Vec<u8>),
-    StreamCommit(CellCommit, bool),
-    StreamDiscardResults(Vec<u64>),
-    StreamHide(CellKey, u64),
+    StreamCommit(CellCommit, bool, usize),
+    StreamHide(CellKey, u64, Option<bool>),
     StreamFade(CellKey, usize, f32),
     StreamRetire(u32),
     Terrain(f64),
-    RetireScene(Vec<u32>, Vec<u32>),
+    RetireScene(VecDeque<u32>, VecDeque<u32>),
     Mesh(u32, MeshData, Vec<[f32; 2]>, VertexInput),
     Material(u32, [f32; 3], Shading, StandardEffects, bool),
     Surface(u32, Box<[[f32; 5]; 9]>, bool),
@@ -124,8 +124,110 @@ enum Upload {
     Axis(u32, [[f32; 3]; 2]),
 }
 
+// Only independent mesh staging runs here. Visible cell transitions retain the
+// scene queue's ordering and can reference a mesh after its staging receipt.
+const STAGE_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const STAGE_QUEUE_COMMANDS: usize = 128;
+const STAGE_MESH_SLOTS: usize = 16384;
+const RETIRE_FRAME_COMMANDS: usize = 32;
+const RETIRE_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(1);
+const STAGE_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const STAGE_FRAME_COMMANDS: usize = 24;
+const STAGE_CHUNK_BYTES: usize = 256 * 1024;
+const STAGE_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+
+// Charge whole commits at the scene barrier. The first commit may exceed a
+// frame target so a large atomic cell can always make progress.
+const VISIBILITY_FRAME_COMMANDS: usize = 16;
+const VISIBILITY_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const VISIBILITY_FRAME_ROWS: u64 = 4096;
+const VISIBILITY_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+const VISIBILITY_QUEUE_SLOTS: usize = 256;
+const VISIBILITY_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+
+enum MeshStage {
+    Begin(u32, [[f32; 3]; 2], u64, u64),
+    Write(u32, bool, Vec<u8>),
+    Ready(u32),
+}
+
+impl MeshStage {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Begin(id, ..) | Self::Write(id, ..) | Self::Ready(id) => *id,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Write(_, _, bytes) => bytes.len(),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct MeshStaging {
+    queue: VecDeque<MeshStage>,
+    bytes: usize,
+    ready: BTreeSet<u32>,
+    live: BTreeSet<u32>,
+}
+
+impl MeshStaging {
+    fn has_room(&self, bytes: usize) -> bool {
+        self.queue.len() < STAGE_QUEUE_COMMANDS && self.bytes + bytes <= STAGE_QUEUE_BYTES
+    }
+
+    fn push(&mut self, command: MeshStage) {
+        self.bytes += command.bytes();
+        self.queue.push_back(command);
+    }
+
+    fn cancel(&mut self, id: u32) {
+        self.ready.remove(&id);
+        self.queue.retain(|command| {
+            if command.id() != id {
+                return true;
+            }
+            self.bytes -= command.bytes();
+            false
+        });
+    }
+
+    fn apply(&mut self, renderer: &mut NativeRenderer) -> Result<(), RenderError> {
+        let started = std::time::Instant::now();
+        let mut bytes = 0;
+        for count in 0..STAGE_FRAME_COMMANDS {
+            let Some(front) = self.queue.front() else {
+                break;
+            };
+            if (count > 0 && started.elapsed() >= STAGE_FRAME_TIME)
+                || bytes + front.bytes() > STAGE_FRAME_BYTES
+            {
+                break;
+            }
+            let command = self.queue.pop_front().unwrap();
+            bytes += command.bytes();
+            self.bytes -= command.bytes();
+            match command {
+                MeshStage::Begin(id, bounds, vertices, indices) => {
+                    renderer.begin_stream_mesh(id, bounds, vertices, indices)?;
+                }
+                MeshStage::Write(id, vertex, data) => {
+                    renderer.write_stream_mesh(id, vertex, &data)?
+                }
+                MeshStage::Ready(id) => {
+                    self.ready.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Scene {
-    camera: Camera,
+    pub(crate) camera: Camera,
     background: [f32; 3],
     lights: Vec<PointLight>,
     sun: Option<DirectionalLight>,
@@ -135,15 +237,17 @@ pub(crate) struct Scene {
     fog: Option<([f32; 2], [f32; 3])>,
     shadows: Option<ShadowOptions>,
     rects: Arc<[RectRow]>,
-    gui: GuiState,
+    pub(crate) gui: GuiState,
+    pub(crate) hosted_gui_page: Option<u32>,
     lines: Option<Arc<LineOptions>>,
     rect_before_post: bool,
     layers: Option<Arc<BTreeSet<i32>>>,
     time: f64,
-    origin: [f64; 2],
+    pub(crate) origin: [f64; 2],
     benders: Vec<[f64; 4]>,
     clips: HashMap<u32, usize>,
     uploads: VecDeque<Upload>,
+    mesh_staging: MeshStaging,
     offscreen: Option<NativeRenderer>,
     view_materials: BTreeSet<u32>,
     view_material_revision: Option<(u64, u64)>,
@@ -151,7 +255,12 @@ pub(crate) struct Scene {
     view_reads: HashMap<u64, ViewRead>,
     next_read: u64,
     stream_cells: StreamCells,
+    visibility_pending: usize,
+    visibility_bytes: usize,
     stream_results: HashMap<u64, Result<(), String>>,
+    visibility_peak_slots: usize,
+    visibility_peak_bytes: usize,
+    visibility_cancelled: usize,
     fixture_fault: Option<FixtureRenderFault>,
     compute: Option<FrameCompute>,
     compute_pending: VecDeque<ComputeProgram>,
@@ -172,6 +281,7 @@ impl Scene {
             shadows: None,
             rects: Arc::default(),
             gui: GuiState::default(),
+            hosted_gui_page: None,
             lines: None,
             rect_before_post: false,
             layers: None,
@@ -180,6 +290,7 @@ impl Scene {
             benders: Vec::new(),
             clips: HashMap::new(),
             uploads: VecDeque::new(),
+            mesh_staging: MeshStaging::default(),
             offscreen: None,
             view_materials: BTreeSet::new(),
             view_material_revision: None,
@@ -187,12 +298,123 @@ impl Scene {
             view_reads: HashMap::new(),
             next_read: 0,
             stream_cells: StreamCells::default(),
+            visibility_pending: 0,
+            visibility_bytes: 0,
             stream_results: HashMap::new(),
+            visibility_peak_slots: 0,
+            visibility_peak_bytes: 0,
+            visibility_cancelled: 0,
             fixture_fault: None,
             compute: None,
             compute_pending: VecDeque::new(),
             compute_callbacks: Vec::new(),
         }
+    }
+
+    fn queue_visibility(&mut self, upload: Upload, size: usize) -> bool {
+        let slots = self.visibility_pending + self.stream_results.len();
+        if slots >= VISIBILITY_QUEUE_SLOTS || self.visibility_bytes + size > VISIBILITY_QUEUE_BYTES
+        {
+            return false;
+        }
+        self.visibility_pending += 1;
+        self.visibility_bytes += size;
+        self.visibility_peak_slots = self.visibility_peak_slots.max(slots + 1);
+        self.visibility_peak_bytes = self.visibility_peak_bytes.max(self.visibility_bytes);
+        self.uploads.push_back(upload);
+        true
+    }
+
+    fn cancel_publication(&mut self, key: CellKey, version: u64) -> bool {
+        let Some(index) = self.uploads.iter().position(|upload| {
+            matches!(upload, Upload::StreamCommit(commit, _, _)
+                if commit.key == key && commit.version == version)
+        }) else {
+            return false;
+        };
+        let Some(Upload::StreamCommit(_, _, size)) = self.uploads.remove(index) else {
+            unreachable!()
+        };
+        self.visibility_pending -= 1;
+        self.visibility_bytes -= size;
+        self.visibility_cancelled += 1;
+        true
+    }
+
+    pub(crate) fn streamed_entities(&self, key: CellKey, version: u64) -> Option<&[EntityId]> {
+        self.stream_cells.entities(key, version)
+    }
+
+    pub(crate) fn hide_streamed(
+        &mut self,
+        world: &mut World,
+        key: CellKey,
+        version: u64,
+    ) -> Result<(), RenderError> {
+        self.stream_cells.hide(world, key, version)
+    }
+
+    pub(crate) fn recenter(&mut self, world: &mut World, radius: f64) -> Result<(), RenderError> {
+        let [x, _, z] = self.camera.position.map(f64::from);
+        if x.hypot(z) <= radius {
+            return Ok(());
+        }
+        let _shift = frame_probe::span(Site::NativeOrigin);
+        let offset = [-x, -z];
+        if let Some(column) = world.component_index("Transform") {
+            let ids = world
+                .select_members(&[column])
+                .map_err(|error| RenderError::Resource(error.to_string()))?;
+            if !ids.is_empty() {
+                let read = world
+                    .read_component(column, Some(&ids))
+                    .map_err(|error| RenderError::Resource(error.to_string()))?;
+                let ColumnData::F32(mut rows) = read.data else {
+                    return Err(RenderError::Resource(
+                        "native recentering needs F32 transforms".into(),
+                    ));
+                };
+                if read.schema.width != 10 {
+                    return Err(RenderError::Resource(
+                        "native recentering needs width 10 transforms".into(),
+                    ));
+                }
+                for row in rows.chunks_exact_mut(10) {
+                    shift_xz(row, offset);
+                }
+                world
+                    .update_rows(column, &ids, ColumnData::F32(rows))
+                    .map_err(|error| RenderError::Resource(error.to_string()))?;
+            }
+        }
+        shift_xz(&mut self.camera.position, offset);
+        shift_xz(&mut self.camera.target, offset);
+        for light in &mut self.lights {
+            shift_xz(&mut light.position, offset);
+        }
+        if let Some(light) = self.spot.as_mut() {
+            shift_xz(&mut light.position, offset);
+        }
+        if let Some(shadows) = self.shadows.as_mut() {
+            shift_xz(&mut shadows.target, offset);
+        }
+        if let Some(lines) = self.lines.take() {
+            self.lines = Some(shifted_lines(lines, offset));
+        }
+        self.origin[0] += x;
+        self.origin[1] += z;
+        Ok(())
+    }
+
+    pub(crate) fn accept_lines(&mut self, (lines, origin): LinePublication) {
+        self.lines = Some(match origin {
+            Some([x, z]) => shifted_lines(lines, [x - self.origin[0], z - self.origin[1]]),
+            None => lines,
+        });
+    }
+
+    pub(crate) fn animate(&mut self, time: f64) {
+        self.time = time;
     }
 
     pub(crate) fn apply(
@@ -208,11 +430,76 @@ impl Scene {
         renderer.set_environment(self.environment);
         renderer.set_fog(self.fog);
         renderer.set_rects(self.rects.clone(), self.rect_before_post);
-        renderer.set_gui(self.gui.frame.clone(), self.gui.before_post);
         renderer.set_layers(self.layers.clone());
         renderer.set_animation(self.time, self.origin, &self.benders);
         renderer.set_lines(self.lines.clone());
-        while let Some(upload) = self.uploads.pop_front() {
+        self.mesh_staging.apply(renderer)?;
+        let (mut commands, mut bytes, mut rows) = (0, 0, 0);
+        let mut started = None;
+        let mut retirements = 0;
+        let mut retirement_started = None;
+        while let Some(front) = self.uploads.front() {
+            let cost = match front {
+                Upload::StreamCommit(commit, _, size) => Some((
+                    *size,
+                    commit.entity_count() + self.stream_cells.entity_count(commit.key, None),
+                )),
+                Upload::StreamHide(key, version, _) => {
+                    Some((0, self.stream_cells.entity_count(*key, Some(*version))))
+                }
+                Upload::StreamRetire(_) | Upload::RetireScene(..) => Some((0, 0)),
+                _ => None,
+            };
+            if let Some((size, edit_rows)) = cost {
+                let start = started.get_or_insert_with(std::time::Instant::now);
+                if commands > 0
+                    && (commands >= VISIBILITY_FRAME_COMMANDS
+                        || bytes + size > VISIBILITY_FRAME_BYTES
+                        || rows + edit_rows > VISIBILITY_FRAME_ROWS
+                        || start.elapsed() >= VISIBILITY_FRAME_TIME)
+                {
+                    break;
+                }
+                commands += 1;
+                bytes += size;
+                rows += edit_rows;
+            }
+            // Keep a partial retirement at the head so later commands
+            // cannot overtake it, including commands that reuse an ID.
+            if matches!(front, Upload::StreamRetire(_) | Upload::RetireScene(..)) {
+                let start = retirement_started.get_or_insert_with(std::time::Instant::now);
+                let can_retire = |count| {
+                    count < RETIRE_FRAME_COMMANDS
+                        && (count == 0 || start.elapsed() < RETIRE_FRAME_TIME)
+                };
+                if !can_retire(retirements) {
+                    break;
+                }
+                if let Some(Upload::RetireScene(meshes, materials)) = self.uploads.front_mut() {
+                    while can_retire(retirements) {
+                        let _retire = frame_probe::span(Site::Retire);
+                        if let Some(id) = meshes.pop_front() {
+                            renderer.retire_stream_mesh(id);
+                            self.mesh_staging.live.remove(&id);
+                        } else if let Some(id) = materials.pop_front() {
+                            renderer.retire_material(id);
+                            self.view_materials.remove(&id);
+                        } else {
+                            break;
+                        }
+                        retirements += 1;
+                    }
+                    if !meshes.is_empty() || !materials.is_empty() {
+                        break;
+                    }
+                    self.uploads.pop_front();
+                    continue;
+                }
+                retirements += 1;
+            }
+            // Keep the remaining FIFO intact: later hides, texture writes and
+            // retirements can depend on publication of this exact version.
+            let upload = self.uploads.pop_front().unwrap();
             match upload {
                 Upload::StreamBegin(id, bounds, vertices, indices) => {
                     renderer.begin_stream_mesh(id, bounds, vertices, indices)?
@@ -220,7 +507,9 @@ impl Scene {
                 Upload::StreamWrite(id, vertex, bytes) => {
                     renderer.write_stream_mesh(id, vertex, &bytes)?
                 }
-                Upload::StreamCommit(commit, receipt) => {
+                Upload::StreamCommit(commit, receipt, size) => {
+                    self.visibility_pending -= 1;
+                    self.visibility_bytes -= size;
                     let _publication = frame_probe::span(Site::Publish);
                     let version = commit.version;
                     let result = self
@@ -236,14 +525,18 @@ impl Scene {
                         result?;
                     }
                 }
-                Upload::StreamDiscardResults(versions) => {
-                    for version in versions {
-                        self.stream_results.remove(&version);
-                    }
-                }
-                Upload::StreamHide(key, version) => {
+                Upload::StreamHide(key, version, receipt) => {
                     let _hide = frame_probe::span(Site::Hide);
-                    self.stream_cells.hide(world, key, version)?;
+                    let result = self.stream_cells.hide(world, key, version);
+                    if receipt.is_some() {
+                        self.visibility_pending -= 1;
+                    }
+                    if receipt == Some(true) {
+                        self.stream_results
+                            .insert(version, result.map_err(|error| error.to_string()));
+                    } else {
+                        result?;
+                    }
                 }
                 Upload::StreamFade(key, part, value) => {
                     self.stream_cells.fade(world, key, part, value)?
@@ -251,15 +544,10 @@ impl Scene {
                 Upload::StreamRetire(id) => {
                     let _retire = frame_probe::span(Site::Retire);
                     renderer.retire_stream_mesh(id);
+                    self.mesh_staging.live.remove(&id);
                 }
                 Upload::Terrain(size) => self.stream_cells.configure(size)?,
-                Upload::RetireScene(meshes, materials) => {
-                    let _retire = frame_probe::span(Site::Retire);
-                    renderer.retire_scene(&meshes, &materials);
-                    for id in materials {
-                        self.view_materials.remove(&id);
-                    }
-                }
+                Upload::RetireScene(..) => unreachable!("bulk retirements drain at the queue head"),
                 Upload::Axis(id, points) => renderer.upload_axis(id, points)?,
                 Upload::Volume(id, dims, bytes) => renderer.upload_volume(id, dims, &bytes)?,
                 Upload::VolumeMaterial(id, data) => renderer.upload_volume_material(id, data)?,
@@ -336,8 +624,53 @@ impl Scene {
                 )?,
             }
         }
+        self.prepare_gui_textures(renderer)?;
+        renderer.set_gui(self.gui.frame.clone(), self.gui.before_post);
         self.find_unused_view_materials(world)?;
         Ok(self.camera)
+    }
+
+    fn prepare_gui_textures(&mut self, renderer: &mut NativeRenderer) -> Result<(), RenderError> {
+        if self.uploads.is_empty() {
+            return Ok(());
+        }
+        let images: BTreeSet<_> = self
+            .gui
+            .frame
+            .quads
+            .iter()
+            .filter_map(|quad| match quad.source {
+                Source::Image(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+
+        // The current GUI frame is submitted independently of scene visibility.
+        // Pull forward only creation of the textures it references. These
+        // uploads have fresh IDs and do not depend on prior scene commands.
+        let mut index = 0;
+        while !images.is_empty() && index < self.uploads.len() {
+            let needed = match &self.uploads[index] {
+                Upload::Albedo(id, ..) => images.contains(id),
+                Upload::View(options, _) => images.contains(&options.texture_id),
+                _ => false,
+            };
+            if !needed {
+                index += 1;
+                continue;
+            }
+            match self.uploads.remove(index).unwrap() {
+                Upload::Albedo(id, width, height, levels) => renderer.upload_albedo(
+                    id,
+                    width,
+                    height,
+                    &levels.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                )?,
+                Upload::View(options, live) => renderer.create_view(options, live)?,
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
     }
 
     fn track_view_material(&mut self, id: u32, samples_view: bool) {
@@ -439,7 +772,10 @@ impl Scene {
     }
 }
 
-pub(crate) fn compute_overrides(scene: &Mutex<Scene>) -> Result<HashMap<u32, u32>, RenderError> {
+pub(crate) fn compute_overrides(
+    scene: &Mutex<Scene>,
+    allow_python: bool,
+) -> Result<HashMap<u32, u32>, RenderError> {
     if frame_probe::lock(scene, Site::SceneLock)
         .unwrap()
         .compute_callbacks
@@ -447,7 +783,12 @@ pub(crate) fn compute_overrides(scene: &Mutex<Scene>) -> Result<HashMap<u32, u32
     {
         return Ok(HashMap::new());
     }
-    Python::attach(|py| {
+    if !allow_python {
+        return Err(RenderError::Resource(
+            "native-only desktop cannot use Python compute callbacks".into(),
+        ));
+    }
+    crate::attach_python(|py| {
         let callbacks: Vec<_> = frame_probe::lock(scene, Site::SceneLock)
             .unwrap()
             .compute_callbacks
@@ -500,7 +841,7 @@ fn skin_entity(
     }
 }
 
-fn camera_from_input(args: CameraInput) -> PyResult<Camera> {
+pub(crate) fn camera_from_input(args: CameraInput) -> Result<Camera, &'static str> {
     let (position, target, up, fov_y_degrees, near, far, vertical_scale) = args;
     if position
         .iter()
@@ -515,7 +856,7 @@ fn camera_from_input(args: CameraInput) -> PyResult<Camera> {
         || !vertical_scale.is_finite()
         || vertical_scale <= 0.0
     {
-        return Err(PyValueError::new_err("invalid perspective camera"));
+        return Err("invalid perspective camera");
     }
     Ok(Camera {
         position,
@@ -538,15 +879,74 @@ pub(crate) fn source(world: &World) -> Result<manifoldx_render::InstanceSource, 
     )?)
 }
 
+fn shift_xz(row: &mut [f32], [x, z]: [f64; 2]) {
+    row[0] = (f64::from(row[0]) + x) as f32;
+    row[2] = (f64::from(row[2]) + z) as f32;
+}
+
+fn shifted_lines(lines: Arc<LineOptions>, offset: [f64; 2]) -> Arc<LineOptions> {
+    if offset == [0.0; 2] {
+        return lines;
+    }
+    Arc::new(LineOptions {
+        visible: lines.visible,
+        bias: lines.bias,
+        feather: lines.feather,
+        layers: lines
+            .layers
+            .iter()
+            .map(|layer| {
+                let mut rows = layer.rows.to_vec();
+                for row in &mut rows {
+                    shift_xz(row, offset);
+                    shift_xz(&mut row[4..], offset);
+                }
+                LineLayer {
+                    key: layer.key.clone(),
+                    rows: Arc::from(rows),
+                    look: layer.look,
+                }
+            })
+            .collect(),
+    })
+}
+
+pub(crate) type LinePublication = (Arc<LineOptions>, Option<[f64; 2]>);
+
+/// Complete line layers prepared outside the desktop frame lane.
+#[derive(Default)]
+pub(crate) struct LineMailbox(Mutex<Option<LinePublication>>);
+
+impl LineMailbox {
+    pub(crate) fn take(&self) -> Option<LinePublication> {
+        self.0.try_lock().ok()?.take()
+    }
+}
+
 #[pyclass(frozen, module = "manifoldx._core_native", name = "_NativeGraphics")]
 pub(crate) struct NativeGraphics {
     pub(crate) scene: Arc<Mutex<Scene>>,
     presented: Arc<PresentedCapture>,
+    pub(crate) hosted_lines: std::sync::OnceLock<Arc<LineMailbox>>,
 }
 
 impl NativeGraphics {
     pub(crate) fn presented(&self) -> Arc<PresentedCapture> {
         Arc::clone(&self.presented)
+    }
+}
+
+impl NativeGraphics {
+    fn submit_commit(&self, commit: CellCommit, receipt: bool) -> PyResult<bool> {
+        let size = commit.heap_bytes();
+        if size > VISIBILITY_QUEUE_BYTES {
+            return Err(PyValueError::new_err(
+                "streamed cell exceeds the visibility queue byte limit",
+            ));
+        }
+        Ok(frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .queue_visibility(Upload::StreamCommit(commit, receipt, size), size))
     }
 }
 
@@ -557,6 +957,7 @@ impl NativeGraphics {
         Self {
             scene: Arc::new(Mutex::new(Scene::new())),
             presented: Arc::new(PresentedCapture::default()),
+            hosted_lines: std::sync::OnceLock::new(),
         }
     }
 
@@ -591,7 +992,7 @@ impl NativeGraphics {
     fn camera(&self, args: CameraInput) -> PyResult<()> {
         frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
-            .camera = camera_from_input(args)?;
+            .camera = camera_from_input(args).map_err(PyValueError::new_err)?;
         Ok(())
     }
 
@@ -634,7 +1035,7 @@ impl NativeGraphics {
             texture_id,
             size,
             layers: Some(layers.into_iter().collect()),
-            camera: camera_from_input(camera)?,
+            camera: camera_from_input(camera).map_err(PyValueError::new_err)?,
             clear: [clear[0], clear[1], clear[2], 1.0],
             fog: true,
             order,
@@ -662,7 +1063,7 @@ impl NativeGraphics {
             texture_id,
             size,
             layers: layers.map(|layers| layers.into_iter().collect()),
-            camera: camera_from_input(camera)?,
+            camera: camera_from_input(camera).map_err(PyValueError::new_err)?,
             clear,
             fog,
             order: ViewOrder::BeforeMain,
@@ -685,7 +1086,7 @@ impl NativeGraphics {
     ) -> PyResult<()> {
         let command = Upload::ViewUpdate(
             id,
-            camera_from_input(camera)?,
+            camera_from_input(camera).map_err(PyValueError::new_err)?,
             layers.map(|layers| layers.into_iter().collect()),
             live,
             refresh,
@@ -837,6 +1238,56 @@ impl NativeGraphics {
         Ok(())
     }
 
+    fn host_lines(&self) -> PyResult<()> {
+        self.hosted_lines
+            .set(Arc::new(LineMailbox::default()))
+            .map_err(|_| PyValueError::new_err("desktop line hosting already configured"))
+    }
+
+    /// Publish all hosted line layers in draw order from an asynchronous producer.
+    #[pyo3(signature = (visible, bias, feather, layers, origin=None))]
+    fn publish_lines(
+        &self,
+        visible: bool,
+        bias: f32,
+        feather: f32,
+        layers: Vec<(String, [f32; 2], Vec<LineRow>)>,
+        origin: Option<[f64; 2]>,
+    ) -> PyResult<()> {
+        if origin.is_some_and(|origin| !origin.iter().all(|value| value.is_finite())) {
+            return Err(PyValueError::new_err("invalid line origin"));
+        }
+        if !bias.is_finite() || !feather.is_finite() || bias < 0.0 || feather < 0.0 {
+            return Err(PyValueError::new_err("invalid line settings"));
+        }
+        let feed = self.hosted_lines.get().ok_or_else(|| {
+            PyValueError::new_err("configure desktop line hosting before publishing")
+        })?;
+        let mut next = Vec::with_capacity(layers.len());
+        for (key, look, rows) in layers {
+            if look.iter().any(|x| !x.is_finite()) {
+                return Err(PyValueError::new_err("invalid line layer look"));
+            }
+            if rows.len() > 1_000_000 || rows.iter().flatten().any(|x| !x.is_finite()) {
+                return Err(PyValueError::new_err("invalid line segments"));
+            }
+            next.push(LineLayer {
+                key,
+                rows: Arc::from(rows),
+                look,
+            });
+        }
+        let frame = Arc::new(LineOptions {
+            visible,
+            bias,
+            feather,
+            layers: next,
+        });
+        let old = feed.0.lock().unwrap().replace((frame, origin));
+        drop(old);
+        Ok(())
+    }
+
     fn gui_font(&self, key: String, data: &Bound<'_, PyBytes>) -> PyResult<()> {
         frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
@@ -851,10 +1302,32 @@ impl NativeGraphics {
         scale: f32,
         exact: bool,
     ) -> PyResult<()> {
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        scene.gui.use_legacy_tree();
+        scene
+            .gui
+            .update(&rows, viewport, scale, exact)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn host_gui_page(&self, page: Option<u32>) {
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .hosted_gui_page = page;
+    }
+
+    fn gui_page(
+        &self,
+        id: u32,
+        rows: Vec<Declaration>,
+        design_height: Option<f32>,
+        scale: f32,
+    ) -> PyResult<()> {
         frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
             .gui
-            .update(rows, viewport, scale, exact)
+            .declare_page(id, rows, design_height, scale)
+            .map_err(PyValueError::new_err)
     }
 
     fn gui_pointer(&self, pointer: u64, phase: &str, point: [f32; 2]) -> PyResult<(bool, Hit)> {
@@ -1010,10 +1483,13 @@ impl NativeGraphics {
     }
 
     fn retire_scene(&self, meshes: Vec<u32>, materials: Vec<u32>) {
-        frame_probe::lock(&self.scene, Site::SceneLock)
-            .unwrap()
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        for &id in &meshes {
+            scene.mesh_staging.cancel(id);
+        }
+        scene
             .uploads
-            .push_back(Upload::RetireScene(meshes, materials));
+            .push_back(Upload::RetireScene(meshes.into(), materials.into()));
     }
 
     fn take_unused_view_materials(&self) -> Vec<u32> {
@@ -1022,6 +1498,55 @@ impl NativeGraphics {
                 .unwrap()
                 .unused_view_materials,
         )
+    }
+
+    fn try_stage_mesh_begin(
+        &self,
+        id: u32,
+        bounds: [[f32; 3]; 2],
+        vertices: u64,
+        indices: u64,
+    ) -> bool {
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        let staging = &mut scene.mesh_staging;
+        if staging.live.len() >= STAGE_MESH_SLOTS || !staging.has_room(0) {
+            return false;
+        }
+        staging.live.insert(id);
+        staging.push(MeshStage::Begin(id, bounds, vertices, indices));
+        true
+    }
+
+    fn try_stage_mesh_write(&self, id: u32, vertex: bool, data: &Bound<'_, PyBytes>) -> bool {
+        let bytes = data.as_bytes();
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        if bytes.len() > STAGE_CHUNK_BYTES || !scene.mesh_staging.has_room(bytes.len()) {
+            return false;
+        }
+        scene
+            .mesh_staging
+            .push(MeshStage::Write(id, vertex, bytes.to_vec()));
+        true
+    }
+
+    fn try_stage_mesh_finish(&self, id: u32) -> bool {
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        if !scene.mesh_staging.has_room(0) {
+            return false;
+        }
+        scene.mesh_staging.push(MeshStage::Ready(id));
+        true
+    }
+
+    fn take_staged_meshes(&self, ids: Vec<u32>) -> bool {
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        if !ids.iter().all(|id| scene.mesh_staging.ready.contains(id)) {
+            return false;
+        }
+        for id in ids {
+            scene.mesh_staging.ready.remove(&id);
+        }
+        true
     }
 
     fn stream_begin(&self, id: u32, bounds: [[f32; 3]; 2], vertices: u64, indices: u64) {
@@ -1048,19 +1573,61 @@ impl NativeGraphics {
         rows: Vec<CellBatch>,
         tiles: Vec<TileInput>,
         receipt: bool,
-    ) {
+    ) -> PyResult<bool> {
         let commit = CellCommit {
             key,
             version,
             meshes,
             origin: pos,
             rows,
+            instance_mesh: None,
             tiles: tile_inputs(tiles),
         };
-        frame_probe::lock(&self.scene, Site::SceneLock)
-            .unwrap()
-            .uploads
-            .push_back(Upload::StreamCommit(commit, receipt));
+        self.submit_commit(commit, receipt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_instances(
+        &self,
+        key: CellKey,
+        version: u64,
+        mesh: u32,
+        material: u32,
+        pos: [f64; 3],
+        transforms: Vec<f32>,
+        layer: f32,
+        tint: Option<Vec<f32>>,
+    ) -> PyResult<bool> {
+        let count = transforms.len() / 10;
+        if count == 0
+            || count as u64 > VISIBILITY_FRAME_ROWS
+            || !transforms.len().is_multiple_of(10)
+            || !layer.is_finite()
+            || tint
+                .as_ref()
+                .is_some_and(|values| values.len() != count * 3)
+        {
+            return Err(PyValueError::new_err("invalid streamed instance batch"));
+        }
+        let mut columns = vec![
+            ("Transform".into(), Some(transforms), None),
+            ("Layer".into(), Some(vec![layer; count]), None),
+        ];
+        if let Some(tint) = tint {
+            columns.push(("Tint".into(), Some(tint), None));
+        }
+        self.submit_commit(
+            CellCommit {
+                key,
+                version,
+                meshes: Vec::new(),
+                origin: pos,
+                rows: vec![(count as u32, columns)],
+                instance_mesh: Some((mesh, material)),
+                tiles: Vec::new(),
+            },
+            true,
+        )
     }
 
     fn stream_result(&self, version: u64) -> PyResult<Option<bool>> {
@@ -1073,17 +1640,54 @@ impl NativeGraphics {
     }
 
     fn stream_discard_results(&self, versions: Vec<u64>) {
-        frame_probe::lock(&self.scene, Site::SceneLock)
-            .unwrap()
-            .uploads
-            .push_back(Upload::StreamDiscardResults(versions));
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        let versions: BTreeSet<_> = versions.into_iter().collect();
+        for version in &versions {
+            scene.stream_results.remove(version);
+        }
+        for upload in &mut scene.uploads {
+            match upload {
+                Upload::StreamCommit(commit, receipt, _) if versions.contains(&commit.version) => {
+                    *receipt = false;
+                }
+                Upload::StreamHide(_, version, Some(receipt)) if versions.contains(version) => {
+                    *receipt = false;
+                }
+                _ => {}
+            }
+        }
     }
 
     fn stream_hide(&self, key: CellKey, version: u64) {
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        if !scene.cancel_publication(key, version) {
+            scene
+                .uploads
+                .push_back(Upload::StreamHide(key, version, None));
+        }
+    }
+
+    fn stream_cancel(&self, key: CellKey, version: u64) -> bool {
         frame_probe::lock(&self.scene, Site::SceneLock)
             .unwrap()
-            .uploads
-            .push_back(Upload::StreamHide(key, version));
+            .cancel_publication(key, version)
+    }
+
+    fn stream_remove(&self, key: CellKey, version: u64) -> bool {
+        frame_probe::lock(&self.scene, Site::SceneLock)
+            .unwrap()
+            .queue_visibility(Upload::StreamHide(key, version, Some(true)), 0)
+    }
+
+    fn stream_visibility_stats(&self) -> [usize; 5] {
+        let scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        [
+            scene.visibility_pending + scene.stream_results.len(),
+            scene.visibility_bytes,
+            scene.visibility_peak_slots,
+            scene.visibility_peak_bytes,
+            scene.visibility_cancelled,
+        ]
     }
 
     fn stream_fade(&self, key: CellKey, part: usize, value: f32) {
@@ -1116,10 +1720,9 @@ impl NativeGraphics {
     }
 
     fn stream_retire(&self, id: u32) {
-        frame_probe::lock(&self.scene, Site::SceneLock)
-            .unwrap()
-            .uploads
-            .push_back(Upload::StreamRetire(id));
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        scene.mesh_staging.cancel(id);
+        scene.uploads.push_back(Upload::StreamRetire(id));
     }
 
     fn joint_poses(&self, poses: Vec<PoseInput>) -> PyResult<()> {
@@ -1519,7 +2122,7 @@ impl NativeGraphics {
         dt: Option<f32>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let dispatch = if labels.is_none() && dt.is_some() {
-            compute_overrides(&self.scene).map_err(render_error)?
+            compute_overrides(&self.scene, true).map_err(render_error)?
         } else {
             HashMap::new()
         };
