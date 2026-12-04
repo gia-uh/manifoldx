@@ -92,7 +92,7 @@ def main() -> int:
                    "hold": args.hold, "rounds": args.rounds},
         "configs": [],
     }
-    print(f"# Native cut selection, offline microbenchmark\n")
+    print("# Native cut selection, offline microbenchmark\n")
     print(f"Machine: {results['machine']}\n")
     print("| config | frames | equal | cut max | py p50 ms | rs p50 ms | p50 | "
           "py p95 ms | rs p95 ms | p95 | py p99 ms | rs p99 ms | p99 |")

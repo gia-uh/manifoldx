@@ -9,6 +9,8 @@ cut must be the same set of `(level, a, b)` keys.
 This is selection only: no builds, uploads, draws or player frames.
 """
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -99,3 +101,40 @@ def test_native_cut_rejects_malformed_tree_data():
         module._CutSelector(3, 200.0, 0, 0, keys, [0, 0], [1.0] * 4, 25.0)
     with pytest.raises(ValueError):
         module._CutSelector(3, 0.0, 0, 0, keys, [0, 0, 0, 0, 0], [1.0] * 4, 25.0)
+
+
+def test_motion_gate_preserves_coarse_coverage_and_reopens_on_projection_change():
+    # One side has a real hole, and the other only has coarse data.
+    tree = H.KeyTree(2, 1.0, (0, 0), [{(0, 0)}, {(0, 0), (1, 1)}, {(0, 0)}],
+                     [0.0, 1.0, 2.0])
+    root = {(2, 0, 0)}
+    detail = {(0, 0, 0), (1, 1, 1)}
+    high = H.Frame(0.5, 0.5, 100.0, 60.0, 5.0, 600.0, 1.5, 1.5)
+    low = replace(high, height=-1.0)
+    open_far = replace(low, far=150.0)
+    python, rust = H.PythonCut(tree, 110.0), H.RustCut(tree, 110.0)
+    for frame, expected in [(high, root), (low, root), (open_far, detail),
+                            (replace(open_far, height=10_000.0), root), (open_far, detail)]:
+        assert python.select(frame) == rust.select(frame) == expected
+        assert H.covers(expected, tree)
+    assert not H.covers({(0, 0, 0)}, tree)
+    assert not H.covers(root | detail, tree)
+
+
+def test_native_cut_supports_depth_31_and_large_signed_heights():
+    leaf = (2**31 - 1, 2**31 - 1)
+    keys = [{(leaf[0] >> level, leaf[1] >> level)} for level in range(32)]
+    tree = H.KeyTree(31, 0.125, (-(2**31), -(2**31)), keys, [2.0**i for i in range(32)])
+    frame = H.Frame(-0.0625, -0.0625, -0.01, 60.0, 1e15, 600.0, 1.5, 1.5)
+    python, rust = H.PythonCut(tree, 0.125), H.RustCut(tree, 0.125)
+    for camera, expected in [(frame, {(0, *leaf)}),
+                             (replace(frame, height=1e15), {(31, 0, 0)}),
+                             (frame, {(0, *leaf)})]:
+        assert python.select(camera) == rust.select(camera) == expected
+
+
+def test_native_cut_rejects_an_oscillating_merge_ratio():
+    tree = H.KeyTree(1, 1.0, (0, 0), [{(0, 0)}, {(0, 0)}], [0.0, 1.0])
+    selector = H.RustCut(tree, 0.0).native
+    with pytest.raises(ValueError, match="merge at least 1"):
+        selector.select(0.0, 0.0, 500.0, 60.0, 1000.0, 600.0, 1.0, 0.5)

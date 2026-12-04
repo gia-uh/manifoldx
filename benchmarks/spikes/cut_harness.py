@@ -61,14 +61,18 @@ class KeyTree:
         if len(self.sets) != self.levels + 1 or len(self.errors) != self.levels + 1:
             raise ValueError("a tree needs levels + 1 existence sets and errors")
 
-    def leaf_counts(self) -> list[dict[tuple[int, int], int]]:
-        """How many existing level-0 cells sit under each node, by level."""
+    def terminal_counts(self) -> list[dict[tuple[int, int], int]]:
+        """Count terminal nodes under each existing node, including coarse leaves."""
         if self._counts is None:
-            counts: list[dict[tuple[int, int], int]] = [{} for _ in range(self.levels + 1)]
-            for i, j in self.sets[0]:
-                for level in range(self.levels + 1):
-                    node = (i >> level, j >> level)
-                    counts[level][node] = counts[level].get(node, 0) + 1
+            counts: list[dict[tuple[int, int], int]] = [{} for _ in self.sets]
+            for level, nodes in enumerate(self.sets):
+                parents = {(a >> 1, b >> 1) for a, b in self.sets[level - 1]} if level else set()
+                for a, b in nodes:
+                    if (a, b) in parents:
+                        continue
+                    for up in range(level, self.levels + 1):
+                        node = (a >> (up - level), b >> (up - level))
+                        counts[up][node] = counts[up].get(node, 0) + 1
             self._counts = counts
         return self._counts
 
@@ -400,16 +404,9 @@ class RustCut:
 
 
 def covers(cut: set[tuple[int, int, int]], tree: KeyTree) -> bool:
-    """Whether a cut tiles every existing level-0 cell exactly once.
-
-    A tree may have holes (sea, or the empty part of a sparse corridor), so the
-    target is the existing leaves, not the whole root. Quadtree squares are
-    either disjoint or nested, so checking that no node is the descendant of
-    another plus the existing-leaf areas adding up to every existing leaf is
-    enough, and costs O(nodes * levels) instead of a grid walk.
-    """
-    counts = tree.leaf_counts()
-    total = len(tree.sets[0])
+    """Check that the cut covers every terminal node once, without overlap."""
+    counts = tree.terminal_counts()
+    total = counts[-1].get((0, 0), 0)
     area = 0
     for level, a, b in cut:
         if not (0 <= level <= tree.levels):
@@ -418,7 +415,7 @@ def covers(cut: set[tuple[int, int, int]], tree: KeyTree) -> bool:
         if not (0 <= a < bound and 0 <= b < bound):
             return False
         under = counts[level].get((a, b), 0)
-        if under == 0:
+        if under == 0 or not tree.exists(level, a, b):
             return False
         area += under
         for up in range(level + 1, tree.levels + 1):
