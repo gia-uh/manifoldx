@@ -1781,6 +1781,7 @@ impl DesktopVehicle {
                 &[self.target],
                 ColumnData::F32(row),
             )
+            .map(|_| ())
             .map_err(|error| RenderError::Window(error.to_string()))
     }
 }
