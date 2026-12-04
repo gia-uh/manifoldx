@@ -68,7 +68,7 @@ struct Cell {
 pub(crate) struct StreamCells {
     cells: HashMap<CellKey, Cell>,
     terrain: Option<Terrain>,
-    last_version: u64,
+    last_versions: HashMap<u64, u64>,
 }
 
 impl StreamCells {
@@ -112,7 +112,14 @@ impl StreamCells {
             tiles,
         } = commit;
         let old = self.cells.get(&key);
-        if version <= self.last_version {
+        // Independent producers can finish preparing their already allocated
+        // versions in either order. The first key field identifies the producer.
+        if version == 0
+            || self
+                .last_versions
+                .get(&key.0)
+                .is_some_and(|last| version <= *last)
+        {
             return Err(resource("stale streamed cell version"));
         }
         let staged = self.stage_terrain(old, tiles, version)?;
@@ -208,7 +215,7 @@ impl StreamCells {
             self.terrain = Some(terrain);
             tiles = ids;
         }
-        self.last_version = version;
+        self.last_versions.insert(key.0, version);
         self.cells.insert(
             key,
             Cell {

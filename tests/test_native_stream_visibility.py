@@ -48,6 +48,18 @@ def test_native_visibility_burst_is_drained_across_frames(scene):
     print(f"130 commits by frame: {frames}")
 
 
+def test_native_visibility_orders_versions_within_each_producer(scene):
+    graphics, world = scene
+    assert submit(graphics, 4, key=(1, 0, 0, 0))
+    assert submit(graphics, 2, key=(2, 0, 0, 0))
+    assert submit(graphics, 3, key=(1, 0, 0, 0))
+    assert graphics.capture(world, 64, 64, None, None)["streamed_cells"] == 2
+    assert graphics.stream_result(4) is True
+    assert graphics.stream_result(2) is True
+    with pytest.raises(ValueError, match="stale streamed cell version"):
+        graphics.stream_result(3)
+
+
 def test_native_visibility_backpressure_and_cancelled_replacement(scene):
     graphics, world = scene
     key = (1, 0, 0, 0)
