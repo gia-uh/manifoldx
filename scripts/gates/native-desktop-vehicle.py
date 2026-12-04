@@ -78,15 +78,21 @@ def worker(output, positive):
             policy = load_policy()
     feedback = native._DesktopFeedback()
     assert feedback.latest(None) is None
-    report = run_desktop(
-        engine._graphics, options, registrations, engine._start, None, None,
-        diagnostics, native_only=not positive,
+    bindings = dict(
         vehicle=(runtime, handles, (["a"], ["d"], ["w"], ["s"], ["Space"]), (1, 1, 1), 4),
         vehicle_contact=(feed, 8, 0.82),
-        frame_policy=policy,
         vehicle_parts=[(wheel_handle, (0, 0, 0), (0, (1, 0, 0.7)), (1, 1, 1))],
         feedback=feedback,
     )
+    if positive:
+        report = run_desktop(engine._graphics, options, registrations, engine._start, None, None,
+                             diagnostics, frame_policy=policy, **bindings)
+    else:
+        os.environ["MANIFOLDX_DESKTOP_FRAMES"] = str(FRAMES)
+        os.environ["MANIFOLDX_GPU_TIMINGS"] = "0"
+        engine.set_fixed_timestep(1 / 120)
+        engine.run_native(policy, **bindings)
+        report = engine.desktop_report
     state = runtime.snapshot()
     sample = feedback.latest(None)
     assert feedback.latest(sample[0]) is None

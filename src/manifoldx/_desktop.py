@@ -1710,10 +1710,31 @@ class _NativeEngine:
                 registry.clear()
 
     def run(self):
+        self._run_desktop(None)
+
+    def run_native(self, frame_policy, *, vehicle=None, vehicle_parts=None,
+                   vehicle_contact=None, feedback=None):
+        """Run the desktop window with a native frame policy and declared bindings.
+
+        Startup and shutdown still run normally. Frame callbacks, Python scene
+        systems, and the Python development channel require the regular run path.
+        Native kernels and asynchronous registrations use the regular scheduler.
+        """
+        native = dict(frame_policy=frame_policy, vehicle=vehicle, vehicle_parts=vehicle_parts,
+                      vehicle_contact=vehicle_contact, feedback=feedback, native_only=True)
+        self._run_desktop(native)
+
+    def _run_desktop(self, native):
         if current_thread() is not main_thread():
             raise RuntimeError("run the native desktop Engine on the main thread")
         if self.last_frame is not None or self._desktop_ran:
             raise RuntimeError("native desktop Engine requires a fresh window session")
+        def reject_python_frame_hooks():
+            if self._application_systems or self._registration_reload is not None or self._dev_channel is not None:
+                raise RuntimeError("native-only desktop cannot use Python scene systems or development hooks")
+
+        if native is not None:
+            reject_python_frame_hooks()
         self._desktop_ran = True
         frames = os.environ.get("MANIFOLDX_DESKTOP_FRAMES")
         monitor = self.monitor if self.monitor is not None else os.environ.get("MANIFOLDX_MONITOR")
@@ -1735,6 +1756,8 @@ class _NativeEngine:
 
         def startup():
             ready = self._start()
+            if native is not None:
+                reject_python_frame_hooks()
             self._world._running = ready
             return ready
 
@@ -1744,13 +1767,14 @@ class _NativeEngine:
                 options,
                 self._world._systems,
                 startup,
-                self._desktop_key,
+                self._desktop_key if native is None else None,
                 self._position_binding,
                 self._desktop_probe,
-                (self._desktop_begin_frame, self._desktop_finish_frame),
+                (self._desktop_begin_frame, self._desktop_finish_frame) if native is None else None,
                 debug=debug,
                 pipelined=bool(self.pipelined),
                 realtime=self._fixed_dt is None and self.pipelined is not None,
+                **(native or {}),
             )
             self.elapsed = self.desktop_report["elapsed"]
             self.desktop_report["gui_getter_calls"] = self._gui_runtime.getter_total
