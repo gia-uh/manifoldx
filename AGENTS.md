@@ -64,6 +64,8 @@ Procedure docs in `know-how/` encode how to do things in this repo. Match the cu
 
 - [benchmarking](know-how/benchmarking.md) — making something faster or proving a performance change in a PR: `manifoldx bench` scenarios and micro suites, `--against <a copy of main>` before/after tables.
 
+- [native-cut-selection](know-how/native-cut-selection.md) — the native quadtree cut selection: what it decides, how to run the differential against the Python streamer and the offline benchmark, and what remains on the Python side.
+
 - [hot-reload](know-how/hot-reload.md) — running an app with `manifoldx run`, keeping state across reloads in `engine.state`, the gotchas of rerunning app code, and keeping reloads fast.
 
 - [making-an-asset](know-how/making-an-asset.md) — making a model with `manifoldx asset`: `Parts` and an open `Asset`, the draw, build, lint and inspect loop, how to read each lint code, the cache and the paid calls, and LOD.
