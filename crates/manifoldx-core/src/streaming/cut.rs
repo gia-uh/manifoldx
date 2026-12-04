@@ -1,15 +1,16 @@
-//! Selection of the quadtree cut a camera draws.
+//! Selection of the candidate quadtree cut for a camera.
 //!
 //! A streamed heightfield is a quadtree of square nodes: node `(L, a, b)` covers
 //! `2^L` level-0 cells starting at `(a * 2^L, b * 2^L)`, and the root is
-//! `(levels, 0, 0)`. The nodes drawn at one camera form a *cut*: they tile the
-//! tree, each cell under exactly one node. This module decides that cut with
+//! `(levels, 0, 0)`. The candidate nodes form a *cut*: they cover the
+//! existing tree, with each terminal node under exactly one cut node. This module decides that cut with
 //! the same two rules and the same hysteresis the Python streamer uses
 //! (`manifoldx.streaming.QuadStreamer._select`):
 //!
 //! - a node splits into its existing children while its error seen from the
-//!   camera, `error * focal / distance`, is above `tau` pixels;
-//! - four siblings merge into their parent only once the parent's error is at
+//!   camera, `error * focal / distance`, is above `tau` pixels and the node
+//!   is within the far plane;
+//! - all existing siblings merge into their parent once the parent's error is at
 //!   or below `tau / merge` pixels.
 //!
 //! The gap between `tau` and `tau / merge` is the hysteresis: a camera that
