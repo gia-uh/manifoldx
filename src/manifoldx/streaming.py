@@ -1385,7 +1385,11 @@ class QuadStreamer(_Uploads):
         """Whether each node's square reaches into the camera's view, seen from above: within the horizontal
         field of view round the way the camera looks, or under it (within `height` metres of the point below
         it, which a camera looking down sees). A camera looking straight down sees every way."""
-        fov, _, (width, viewport), (fx, fy, fz) = self._projection()
+        fov, _, (width, viewport), direction = self._projection()
+        if direction is None:
+            cam = self.engine.camera
+            direction = cam.target - cam.position
+        fx, fy, fz = direction
         flat = math.hypot(fx, fz)
         if flat < 1e-6 * max(math.hypot(fx, fy, fz), 1e-9):
             return np.ones(len(nodes), bool)
