@@ -439,13 +439,16 @@ impl Scene {
     }
 }
 
-pub(crate) fn compute_overrides(scene: &Mutex<Scene>) -> Result<HashMap<u32, u32>, RenderError> {
+pub(crate) fn compute_overrides(scene: &Mutex<Scene>, allow_python: bool) -> Result<HashMap<u32, u32>, RenderError> {
     if frame_probe::lock(scene, Site::SceneLock)
         .unwrap()
         .compute_callbacks
         .is_empty()
     {
         return Ok(HashMap::new());
+    }
+    if !allow_python {
+        return Err(RenderError::Resource("native-only desktop cannot use Python compute callbacks".into()));
     }
     crate::attach_python(|py| {
         let callbacks: Vec<_> = frame_probe::lock(scene, Site::SceneLock)
@@ -1519,7 +1522,7 @@ impl NativeGraphics {
         dt: Option<f32>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let dispatch = if labels.is_none() && dt.is_some() {
-            compute_overrides(&self.scene).map_err(render_error)?
+            compute_overrides(&self.scene, true).map_err(render_error)?
         } else {
             HashMap::new()
         };

@@ -1217,7 +1217,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1235,6 +1235,7 @@ impl FrameLoop {
         realtime: bool,
         vehicle: Option<DesktopVehicleInput>,
         vehicle_contact: Option<(Py<crate::contact::PyContactFeed>, f64, f64)>,
+        native_only: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1295,6 +1296,17 @@ impl FrameLoop {
             .map(|item| prepare(py, item))
             .collect::<PyResult<Vec<_>>>()?;
         *self.metrics.lock().unwrap() = None;
+        if native_only
+            && (application.is_some()
+                || keyboard.is_some()
+                || registrations.iter().any(|(_, rate, _, _, participant)| {
+                    rate.is_none() && !matches!(participant, Participant::Kernel(..))
+                }))
+        {
+            return Err(PyValueError::new_err(
+                "native-only desktop cannot use synchronous Python hooks",
+            ));
+        }
         if vehicle.is_none() && vehicle_contact.is_some() {
             return Err(PyValueError::new_err(
                 "vehicle contact requires a vehicle binding",
@@ -1349,6 +1361,7 @@ impl FrameLoop {
             .transpose()?;
         let mut frames = WindowFrames {
             owner: self,
+            native_only,
             vehicle,
             registrations: Some(registrations),
             startup,
@@ -1864,6 +1877,7 @@ impl Drop for DesktopVehicle {
 
 struct WindowFrames<'a> {
     owner: &'a FrameLoop,
+    native_only: bool,
     vehicle: Option<DesktopVehicle>,
     registrations: Option<Vec<Prepared>>,
     startup: Py<PyAny>,
@@ -2180,7 +2194,7 @@ impl DesktopApplication for WindowFrames<'_> {
         let world = self.world.as_mut().expect("desktop start owns the World");
         let _render = frame_probe::span(Site::Render);
         let render_start = Instant::now();
-        let dispatch = graphics::compute_overrides(&self.scene)?;
+        let dispatch = graphics::compute_overrides(&self.scene, !self.native_only)?;
         let camera = {
             let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
             scene.run_compute(renderer, world, self.clock.dt() as f32, &dispatch)?;

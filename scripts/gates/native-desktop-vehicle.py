@@ -46,9 +46,19 @@ def worker(output, positive):
 
     registrations = [("injected callback", None, [], [], injected_callback)] if positive else []
     options = (TITLE, 320, 240, False, None, "fifo", 120, FRAMES, False)
-    report = engine._world._loop.run_desktop(
+    run_desktop = engine._world._loop.run_desktop
+    diagnostics = (False, False, False, None)
+    if positive:
+        try:
+            run_desktop(engine._graphics, options, registrations, engine._start, None, None,
+                        diagnostics, native_only=True)
+        except ValueError as error:
+            assert "cannot use synchronous Python hooks" in str(error)
+        else:
+            raise AssertionError("native-only registration accepted a Python callback")
+    report = run_desktop(
         engine._graphics, options, registrations, engine._start, None, None,
-        (False, False, False, None),
+        diagnostics, native_only=not positive,
         vehicle=(runtime, handles, (["a"], ["d"], ["w"], ["s"], ["Space"]), (1, 1, 1), 4),
         vehicle_contact=(feed, 8, 0.82),
     )
