@@ -411,6 +411,35 @@ impl Sim {
         (self.state.position, self.state.rotation)
     }
 
+    /// Pose a model-space part. Wheel meshes are authored at their rest pivot;
+    /// the world transform rotates them about that pivot and adds suspension travel.
+    pub fn model_part_pose(
+        &self,
+        offset: V3,
+        wheel: Option<(usize, V3)>,
+    ) -> Option<(V3, Quaternion)> {
+        let (position, body) = self.pose();
+        let (offset, local) = if let Some((index, pivot)) = wheel {
+            let wheel = self.spec.wheels.get(index)?;
+            let steering = self.state.steer_angle[index] / 2.0;
+            let spin = -self.state.wheel_turn[index] / 2.0;
+            let steer = [0.0, steering.sin(), 0.0, steering.cos()];
+            let turn = [0.0, 0.0, spin.sin(), spin.cos()];
+            let local = compose_rotation(steer, turn);
+            let rest = self.spec.mass * G / self.spec.wheels.len() as f64 / wheel.spring.max(1.0);
+            let travel = self.state.compression[index] - rest;
+            let pivot_offset = add(pivot, scale(rotate(local, pivot), -1.0));
+            (add(offset, add(pivot_offset, [0.0, travel, 0.0])), local)
+        } else {
+            (offset, [0.0, 0.0, 0.0, 1.0])
+        };
+        let model = add(self.spec.model_origin, offset);
+        Some((
+            add(position, rotate(body, model)),
+            compose_rotation(body, local),
+        ))
+    }
+
     pub fn velocity(&self) -> V3 {
         self.state.velocity
     }
@@ -1096,6 +1125,22 @@ fn ackermann(spec: &VehicleSpec, k: &Constants, steer: f64) -> Vec<f64> {
         .collect()
 }
 
+fn compose_rotation(a: Quaternion, b: Quaternion) -> Quaternion {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+fn rotate(rotation: Quaternion, [x, y, z]: V3) -> V3 {
+    let (a, b, c) = rotation_columns(rotation);
+    add(add(scale(a, x), scale(b, y)), scale(c, z))
+}
+
 pub(super) fn rotation_columns(q: Quaternion) -> (V3, V3, V3) {
     let [x, y, z, w] = q;
     (
@@ -1226,6 +1271,31 @@ mod tests {
         sim.set_ground(Ground::flat(0.0, 1.0).unwrap());
         sim.place(0.0, 0.0, 0.0, 0.0).unwrap();
         sim
+    }
+
+    #[test]
+    fn model_parts_preserve_rest_pivots_and_use_the_configured_origin() {
+        let mut spec = test_car();
+        spec.model_origin = [0.2, 0.4, -0.3];
+        let mut sim = Sim::new(spec).unwrap();
+        sim.place(3.0, 0.0, 7.0, 0.5).unwrap();
+        let (body, rotation) = sim.pose();
+        let origin = add(body, rotate(rotation, sim.spec.model_origin));
+        assert_eq!(
+            sim.model_part_pose([0.0; 3], None),
+            Some((origin, rotation))
+        );
+        let pivot = [1.0, 0.3, -0.8];
+        let transform_pivot = |(offset, rotation)| add(offset, rotate(rotation, pivot));
+        let initial = transform_pivot(sim.model_part_pose([0.0; 3], Some((0, pivot))).unwrap());
+        sim.state.wheel_turn[0] = 0.6;
+        sim.state.steer_angle[0] = 0.2;
+        let articulated = transform_pivot(sim.model_part_pose([0.0; 3], Some((0, pivot))).unwrap());
+        assert!(initial
+            .iter()
+            .zip(articulated)
+            .all(|(a, b)| (a - b).abs() < 1e-12));
+        assert!(sim.model_part_pose([0.0; 3], Some((100, pivot))).is_none());
     }
 
     #[test]

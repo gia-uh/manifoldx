@@ -40,8 +40,10 @@ def worker(output, positive):
 
     engine = Engine(TITLE, width=320, height=240)
     engine.spawn(Mesh(cube(1.0, 0.5, 0.65)), Transform())
-    entity = engine.world.query("Transform").read().entities[0]
-    handles = np.array([[entity.slot, entity.generation]], dtype="<u8")
+    engine.spawn(Mesh(cube(0.3, 0.3, 0.15)), Transform())
+    body, wheel = engine.world.query("Transform").read().entities
+    handles = np.array([[body.slot, body.generation]], dtype="<u8")
+    wheel_handle = np.array([[wheel.slot, wheel.generation]], dtype="<u8")
 
     def injected_callback(snapshot, commands):
         pass
@@ -79,10 +81,12 @@ def worker(output, positive):
         vehicle=(runtime, handles, (["a"], ["d"], ["w"], ["s"], ["Space"]), (1, 1, 1), 4),
         vehicle_contact=(feed, 8, 0.82),
         frame_policy=policy,
+        vehicle_parts=[(wheel_handle, (0, 0, 0), (0, (1, 0, 0.7)), (1, 1, 1))],
     )
     state = runtime.snapshot()
-    position = engine.world.query("Transform").read().numpy()[0, :3].tolist()
-    output.write_text(json.dumps({"desktop": report, "state": state, "transform": position}, default=str))
+    body, wheel = engine.world.query("Transform").read().numpy().tolist()
+    output.write_text(json.dumps({"desktop": report, "state": state, "transform": body[:3],
+                                  "wheel": wheel}, default=str))
     runtime.close()
     engine.close()
 
@@ -115,6 +119,8 @@ def exercise(output, positive):
     assert sum(state["load"]) > 0, state["load"]
     np.testing.assert_allclose(state["ground_y"], 6.0, atol=1e-6)
     np.testing.assert_allclose(data["transform"], state["position"], rtol=1e-6)
+    assert abs(data["wheel"][5]) > 1e-4, data["wheel"]
+    assert abs(state["wheel_turn"][0]) > 0.1, state["wheel_turn"]
     probe = report["frame_probe"]
     attach = probe["sites"].index("PythonAttach")
     assert [seq for seq, _ in probe["frames"]] == list(range(1, FRAMES + 1))

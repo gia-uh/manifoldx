@@ -140,7 +140,7 @@ pub(crate) struct Scene {
     rect_before_post: bool,
     layers: Option<Arc<BTreeSet<i32>>>,
     time: f64,
-    origin: [f64; 2],
+    pub(crate) origin: [f64; 2],
     benders: Vec<[f64; 4]>,
     clips: HashMap<u32, usize>,
     uploads: VecDeque<Upload>,

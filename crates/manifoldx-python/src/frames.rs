@@ -1219,7 +1219,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1239,6 +1239,7 @@ impl FrameLoop {
         vehicle_contact: Option<(Py<crate::contact::PyContactFeed>, f64, f64)>,
         native_only: bool,
         frame_policy: Option<(Bound<'py, PyCapsule>, Vec<String>)>,
+        vehicle_parts: Option<Vec<DesktopPartInput>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1310,9 +1311,9 @@ impl FrameLoop {
                 "native-only desktop cannot use synchronous Python hooks",
             ));
         }
-        if vehicle.is_none() && vehicle_contact.is_some() {
+        if vehicle.is_none() && (vehicle_contact.is_some() || vehicle_parts.is_some()) {
             return Err(PyValueError::new_err(
-                "vehicle contact requires a vehicle binding",
+                "vehicle contact and parts require a vehicle binding",
             ));
         }
         let contact = vehicle_contact
@@ -1351,12 +1352,44 @@ impl FrameLoop {
                     .ok_or_else(|| {
                         PyValueError::new_err("vehicle substep budget must be in 1..=120")
                     })?;
+                let inputs = vehicle_parts.unwrap_or_default();
+                if inputs.len() > 128 {
+                    return Err(PyValueError::new_err(
+                        "vehicle has more than 128 desktop parts",
+                    ));
+                }
+                let mut targets = HashSet::from([ids[0]]);
+                let mut parts = Vec::with_capacity(inputs.len());
+                for (id, offset, wheel, scale) in inputs {
+                    let ids = decode_handles_limited(py, id.bind(py), Some((1, 16)))?;
+                    if ids.len() != 1
+                        || !targets.insert(ids[0])
+                        || offset.iter().any(|value| !value.is_finite())
+                        || scale
+                            .iter()
+                            .any(|value| !value.is_finite() || *value <= 0.0)
+                        || wheel
+                            .as_ref()
+                            .is_some_and(|(_, pivot)| pivot.iter().any(|value| !value.is_finite()))
+                    {
+                        return Err(PyValueError::new_err(
+                            "invalid or duplicate desktop vehicle part",
+                        ));
+                    }
+                    parts.push(DesktopVehiclePart {
+                        target: ids[0],
+                        offset,
+                        wheel,
+                        scale,
+                    });
+                }
                 let runtime = owner.get().take_for_desktop()?;
                 Ok(DesktopVehicle {
                     owner,
                     runtime: Some(runtime),
                     controller: VehicleController::new(max_steps),
                     target: ids[0],
+                    parts,
                     transform: None,
                     scale,
                     keymap,
@@ -1912,11 +1945,21 @@ impl DesktopVehicleContact {
     }
 }
 
+type DesktopPartInput = (Py<PyAny>, [f64; 3], Option<(usize, [f64; 3])>, [f32; 3]);
+
+struct DesktopVehiclePart {
+    target: EntityId,
+    offset: [f64; 3],
+    wheel: Option<(usize, [f64; 3])>,
+    scale: [f32; 3],
+}
+
 struct DesktopVehicle {
     owner: Py<crate::vehicles::PyVehicleRuntime>,
     runtime: Option<Runtime>,
     controller: VehicleController,
     target: EntityId,
+    parts: Vec<DesktopVehiclePart>,
     transform: Option<usize>,
     scale: [f32; 3],
     // Left, right, throttle, brake, handbrake. The application supplies the bindings.
@@ -1938,6 +1981,17 @@ impl DesktopVehicle {
             .ok_or_else(|| {
                 RenderError::Window("vehicle display entity needs a Transform".into())
             })?;
+        let runtime = self.runtime.as_ref().unwrap();
+        if self.parts.iter().any(|part| {
+            !matches!(world.is_member(column, part.target), Ok(true))
+                || runtime
+                    .vehicle_model_part_pose(part.offset, part.wheel)
+                    .is_none()
+        }) {
+            return Err(RenderError::Window(
+                "desktop vehicle part needs a valid wheel and Transform".into(),
+            ));
+        }
         self.transform = Some(column);
         Ok(())
     }
@@ -1946,6 +2000,7 @@ impl DesktopVehicle {
         &mut self,
         world: &mut World,
         dt: Duration,
+        [ox, oz]: [f64; 2],
         policy: Option<&FrameOutput>,
     ) -> Result<(), RenderError> {
         let controls = if let Some(policy) = policy {
@@ -1979,18 +2034,27 @@ impl DesktopVehicle {
             self.controller.pause();
         }
         let (position, rotation) = runtime.vehicle_pose().unwrap();
-        let row: Vec<_> = position
-            .into_iter()
-            .chain(rotation)
-            .map(|value| value as f32)
-            .chain(self.scale)
-            .collect();
+        let mut targets = Vec::with_capacity(self.parts.len() + 1);
+        let mut rows = Vec::with_capacity((self.parts.len() + 1) * 10);
+        let mut append = |target, [x, y, z]: [f64; 3], rotation, scale| {
+            targets.push(target);
+            rows.extend(
+                [x - ox, y, z - oz]
+                    .into_iter()
+                    .chain(rotation)
+                    .map(|value| value as f32),
+            );
+            rows.extend(scale);
+        };
+        append(self.target, position, rotation, self.scale);
+        for part in &self.parts {
+            let (position, rotation) = runtime
+                .vehicle_model_part_pose(part.offset, part.wheel)
+                .expect("desktop vehicle part validated at startup");
+            append(part.target, position, rotation, part.scale);
+        }
         world
-            .update_rows(
-                self.transform.unwrap(),
-                &[self.target],
-                ColumnData::F32(row),
-            )
+            .update_rows(self.transform.unwrap(), &targets, ColumnData::F32(rows))
             .map(|_| ())
             .map_err(|error| RenderError::Window(error.to_string()))
     }
@@ -2199,9 +2263,15 @@ impl WindowFrames<'_> {
             .transpose()?;
         if let Some(vehicle) = &mut self.vehicle {
             let world = self.world.as_mut().expect("desktop start owns the World");
+            let origin = frame_probe::lock(&self.scene, Site::SceneLock)
+                .unwrap()
+                .origin;
             vehicle.update(
                 world,
                 Duration::from_secs_f64(self.clock.dt()),
+                frame_probe::lock(&self.scene, Site::SceneLock)
+                    .unwrap()
+                    .origin,
                 policy.as_ref(),
             )?;
         }

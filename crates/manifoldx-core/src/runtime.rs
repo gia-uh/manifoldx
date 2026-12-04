@@ -830,6 +830,14 @@ impl Runtime {
         self.vehicle.as_ref().map(|vehicle| vehicle.sim.pose())
     }
 
+    pub fn vehicle_model_part_pose(
+        &self,
+        offset: [f64; 3],
+        wheel: Option<(usize, [f64; 3])>,
+    ) -> Option<([f64; 3], [f64; 4])> {
+        self.vehicle.as_ref()?.sim.model_part_pose(offset, wheel)
+    }
+
     fn vehicle_mut(&mut self) -> Result<&mut Sim, String> {
         self.vehicle
             .as_mut()
