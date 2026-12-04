@@ -85,7 +85,7 @@ def worker(output, positive):
     cut = None
     if os.environ.get("MANIFOLDX_FIXTURE_TERRAIN"):
         assert policy is not None
-        cut = native._CutSelector(1, 512, -512, -512,
+        cut = native._CutSelector(1, 512, -1, -1,
                                   [0, 1, 1 << 32, (1 << 32) | 1, 0],
                                   [0, 4, 5], [0.0, 1024.0], 5.0)
         engine.host_terrain_selector(cut, native_rules=(2.0, 1.2, 0.5))
