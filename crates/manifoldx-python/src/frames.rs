@@ -1219,7 +1219,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None, feedback=None, gui_feed=None))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None, feedback=None, gui_feed=None, cut_feed=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1242,6 +1242,7 @@ impl FrameLoop {
         vehicle_parts: Option<Vec<DesktopPartInput>>,
         feedback: Option<Py<DesktopFeedback>>,
         gui_feed: Option<Py<crate::gui::DesktopGuiFeed>>,
+        cut_feed: Option<Py<crate::cut::DesktopCutFeed>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1408,6 +1409,7 @@ impl FrameLoop {
             frame_policy,
             feedback: feedback.map(|feed| Arc::clone(&feed.get().sample)),
             gui_feed: gui_feed.map(|feed| Arc::clone(&feed.get().latest)),
+            cut_feed: cut_feed.map(|feed| Arc::clone(&feed.get().mailbox)),
             vehicle,
             registrations: Some(registrations),
             startup,
@@ -2206,6 +2208,7 @@ struct WindowFrames<'a> {
     frame_policy: Option<NativeFramePolicy>,
     feedback: Option<Arc<Mutex<Option<FrameObservation>>>>,
     gui_feed: Option<Arc<crate::gui::GuiMailbox>>,
+    cut_feed: Option<Arc<crate::cut::CutMailbox>>,
     vehicle: Option<DesktopVehicle>,
     registrations: Option<Vec<Prepared>>,
     startup: Py<PyAny>,
@@ -2491,6 +2494,9 @@ impl WindowFrames<'_> {
                 self.gui_feed.as_ref().unwrap().complete();
             }
             shown.map_err(|error| RenderError::Window(error.into()))?;
+        }
+        if let Some(feed) = &self.cut_feed {
+            feed.advance();
         }
         self.observe(size);
         self.report.events.clear();

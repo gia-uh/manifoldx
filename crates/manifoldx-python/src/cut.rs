@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::slice;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use manifoldx_core::streaming::coverage;
 use manifoldx_core::streaming::cut::{Camera, Node, Rules, Selector, Tree};
@@ -40,9 +40,77 @@ fn bytes(py: Python<'_>, values: &[u32]) -> Py<PyBytes> {
 }
 
 /// A native cut selector over an immutable tree.
-#[pyclass(name = "_CutSelector", module = "manifoldx._core_native")]
+#[pyclass(name = "_CutSelector", module = "manifoldx._core_native", frozen)]
 pub(crate) struct PyCutSelector {
-    inner: Mutex<Selector>,
+    inner: Arc<HostedCut>,
+}
+
+struct HostedCut {
+    selector: Mutex<Selector>,
+    request: Mutex<Option<(Camera, Rules, Option<u64>)>>,
+    response: Mutex<Option<(Vec<u32>, bool)>>,
+}
+
+#[derive(Default)]
+pub(crate) struct CutMailbox(Mutex<Option<Arc<HostedCut>>>);
+
+impl CutMailbox {
+    pub(crate) fn advance(&self) {
+        let Some(cut) = self
+            .0
+            .try_lock()
+            .ok()
+            .and_then(|current| current.as_ref().map(Arc::clone))
+        else {
+            return;
+        };
+        let Some((camera, rules, budget)) =
+            cut.request.try_lock().ok().and_then(|request| *request)
+        else {
+            return;
+        };
+        let Ok(mut selector) = cut.selector.try_lock() else {
+            return;
+        };
+        let _selection =
+            manifoldx_core::frame_probe::span(manifoldx_core::frame_probe::Site::NativeCut);
+        selector.select_budgeted(camera, rules, budget);
+        if let Ok(mut response) = cut.response.try_lock() {
+            let rebuild = response.is_none() || selector.last_checked() != 0;
+            if rebuild {
+                *response = Some((packed(selector.cut()), selector.pass_started()));
+            } else if let Some((_, pass)) = response.as_mut() {
+                *pass = selector.pass_started();
+            }
+        }
+        // End the selector borrow after storing its complete response.
+        drop(selector);
+    }
+}
+
+#[pyclass(name = "_DesktopCutFeed", module = "manifoldx._core_native", frozen)]
+pub(crate) struct DesktopCutFeed {
+    pub(crate) mailbox: Arc<CutMailbox>,
+}
+
+#[pymethods]
+impl DesktopCutFeed {
+    #[new]
+    fn new() -> Self {
+        Self {
+            mailbox: Arc::new(CutMailbox::default()),
+        }
+    }
+
+    fn set_selector(&self, selector: Option<&PyCutSelector>) {
+        let mut current = self.mailbox.0.lock().unwrap();
+        let retired = std::mem::replace(
+            &mut *current,
+            selector.map(|selector| Arc::clone(&selector.inner)),
+        );
+        drop(current);
+        drop(retired);
+    }
 }
 
 fn finite(name: &str, value: f64) -> PyResult<()> {
@@ -51,6 +119,58 @@ fn finite(name: &str, value: f64) -> PyResult<()> {
     } else {
         Err(PyValueError::new_err(format!("{name} must be finite")))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn camera_request(
+    x: f64,
+    z: f64,
+    height: f64,
+    fov: f64,
+    far: f64,
+    viewport: f64,
+    tau: f64,
+    merge: f64,
+    budget_ms: Option<f64>,
+) -> PyResult<(Camera, Rules, Option<u64>)> {
+    for (name, value) in [
+        ("x", x),
+        ("z", z),
+        ("height", height),
+        ("fov", fov),
+        ("far", far),
+        ("viewport", viewport),
+        ("tau", tau),
+        ("merge", merge),
+    ] {
+        finite(name, value)?;
+    }
+    if !(0.0 < fov && fov < 180.0) || viewport <= 0.0 || tau <= 0.0 || merge < 1.0 {
+        return Err(PyValueError::new_err(
+            "fov must be in (0, 180), viewport and tau positive, and merge at least 1",
+        ));
+    }
+    let budget_ns = match budget_ms {
+        Some(value) => {
+            if !value.is_finite() || value < 0.0 {
+                return Err(PyValueError::new_err(
+                    "budget_ms must be finite and non-negative",
+                ));
+            }
+            Some((value * 1e6).round().min(u64::MAX as f64) as u64)
+        }
+        None => None,
+    };
+    let camera = Camera {
+        x,
+        z,
+        height,
+        fov,
+        far,
+        viewport,
+    };
+    let rules = Rules { tau, merge };
+    Ok((camera, rules, budget_ns))
 }
 
 #[pymethods]
@@ -69,7 +189,7 @@ impl PyCutSelector {
                 .map(|(level, a, b)| Node::new(level, a, b))
                 .collect::<Vec<_>>()
         };
-        let selector = self.inner.lock().unwrap();
+        let selector = self.inner.selector.lock().unwrap();
         let coverage = coverage::plan(
             selector.tree(),
             &nodes(selected),
@@ -139,7 +259,11 @@ impl PyCutSelector {
         let tree = Tree::new(levels, cell, [origin_x, origin_z], levels_of_keys, error)
             .map_err(PyValueError::new_err)?;
         Ok(Self {
-            inner: Mutex::new(Selector::new(tree, move_distance)),
+            inner: Arc::new(HostedCut {
+                selector: Mutex::new(Selector::new(tree, move_distance)),
+                request: Mutex::new(None),
+                response: Mutex::new(None),
+            }),
         })
     }
 
@@ -163,55 +287,48 @@ impl PyCutSelector {
         merge: f64,
         budget_ms: Option<f64>,
     ) -> PyResult<Py<PyBytes>> {
-        for (name, value) in [
-            ("x", x),
-            ("z", z),
-            ("height", height),
-            ("fov", fov),
-            ("far", far),
-            ("viewport", viewport),
-            ("tau", tau),
-            ("merge", merge),
-        ] {
-            finite(name, value)?;
-        }
-        if !(0.0 < fov && fov < 180.0) || viewport <= 0.0 || tau <= 0.0 || merge < 1.0 {
-            return Err(PyValueError::new_err(
-                "fov must be in (0, 180), viewport and tau positive, and merge at least 1",
-            ));
-        }
-        let budget_ns = match budget_ms {
-            Some(value) => {
-                if !value.is_finite() || value < 0.0 {
-                    return Err(PyValueError::new_err(
-                        "budget_ms must be finite and non-negative",
-                    ));
-                }
-                Some((value * 1e6).round().min(u64::MAX as f64) as u64)
-            }
-            None => None,
-        };
-        let camera = Camera {
-            x,
-            z,
-            height,
-            fov,
-            far,
-            viewport,
-        };
-        let rules = Rules { tau, merge };
+        let (camera, rules, budget_ns) =
+            camera_request(x, z, height, fov, far, viewport, tau, merge, budget_ms)?;
         let mut inner = self
             .inner
+            .selector
             .lock()
             .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
         let cut = inner.select_budgeted(camera, rules, budget_ns);
         Ok(bytes(py, &packed(cut)))
     }
 
+    #[pyo3(signature = (x, z, height, fov, far, viewport, tau, merge, budget_ms=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn select_hosted(
+        &self,
+        py: Python<'_>,
+        x: f64,
+        z: f64,
+        height: f64,
+        fov: f64,
+        far: f64,
+        viewport: f64,
+        tau: f64,
+        merge: f64,
+        budget_ms: Option<f64>,
+    ) -> PyResult<(Py<PyBytes>, bool)> {
+        let request = camera_request(x, z, height, fov, far, viewport, tau, merge, budget_ms)?;
+        *self.inner.request.lock().unwrap() = Some(request);
+        if let Some((cut, pass)) = self.inner.response.lock().unwrap().as_ref() {
+            return Ok((bytes(py, cut), *pass));
+        }
+        Ok((
+            bytes(py, &packed(self.inner.selector.lock().unwrap().cut())),
+            true,
+        ))
+    }
+
     /// The current cut without moving the camera.
     fn nodes(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
         let inner = self
             .inner
+            .selector
             .lock()
             .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
         Ok(bytes(py, &packed(inner.cut())))
@@ -222,6 +339,7 @@ impl PyCutSelector {
     fn last_nanos(&self) -> PyResult<u64> {
         let inner = self
             .inner
+            .selector
             .lock()
             .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
         Ok(inner.last_nanos())
@@ -232,6 +350,7 @@ impl PyCutSelector {
     fn pass_started(&self) -> PyResult<bool> {
         let inner = self
             .inner
+            .selector
             .lock()
             .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
         Ok(inner.pass_started())
@@ -242,6 +361,7 @@ impl PyCutSelector {
     fn last_checked(&self) -> PyResult<usize> {
         let inner = self
             .inner
+            .selector
             .lock()
             .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
         Ok(inner.last_checked())
@@ -252,6 +372,7 @@ impl PyCutSelector {
     fn budget_exhausted(&self) -> PyResult<bool> {
         let inner = self
             .inner
+            .selector
             .lock()
             .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
         Ok(inner.budget_exhausted())
@@ -262,6 +383,7 @@ impl PyCutSelector {
     fn levels(&self) -> PyResult<u32> {
         let inner = self
             .inner
+            .selector
             .lock()
             .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
         Ok(inner.tree().levels())
@@ -270,5 +392,6 @@ impl PyCutSelector {
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyCutSelector>()?;
+    module.add_class::<DesktopCutFeed>()?;
     Ok(())
 }

@@ -1021,13 +1021,17 @@ class QuadStreamer(_Uploads):
         selector = self._cut_selector
         if selector is not None:
             try:
-                cut = selector.select(*here, self.merge, budget_ms=self.refine_ms)
+                if getattr(self.engine, "_desktop_ran", False) and getattr(self.engine, "_hosted_cut", None) is selector:
+                    cut, pass_started = selector.select_hosted(*here, self.merge, budget_ms=self.refine_ms)
+                else:
+                    cut = selector.select(*here, self.merge, budget_ms=self.refine_ms)
+                    pass_started = selector.pass_started
             except ValueError:  # Python also accepts parameters outside the native selector's domain.
                 self._cut_selector = None
                 self._pass_started = False
                 self._native_cut_bytes = None
             else:
-                self._pass_started = selector.pass_started
+                self._pass_started = pass_started
                 if cut != getattr(self, "_native_cut_bytes", None):
                     self._native_cut_bytes = cut
                     self._cut = {tuple(node) for node in np.frombuffer(cut, np.uint32).reshape(-1, 3).tolist()}

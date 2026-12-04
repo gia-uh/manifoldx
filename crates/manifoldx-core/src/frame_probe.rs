@@ -27,6 +27,7 @@ pub enum Site {
     WorkerCallbackRelease,
     PythonAttach,
     NativeGuiClick,
+    NativeCut,
     PublishRejected,
     Hide,
     BeginAttach,
@@ -36,7 +37,7 @@ pub enum Site {
 }
 
 impl Site {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Startup,
         Self::Input,
         Self::Update,
@@ -56,6 +57,7 @@ impl Site {
         Self::WorkerCallbackRelease,
         Self::PythonAttach,
         Self::NativeGuiClick,
+        Self::NativeCut,
         Self::PublishRejected,
         Self::Hide,
         Self::BeginAttach,

@@ -284,6 +284,8 @@ class _NativeEngine:
         self.state = State()
         self.gui = _GuiRoot()
         self._gui_runtime = _NativeGui(self)
+        self._hosted_cut_feed = None
+        self._hosted_cut = None
         self._hosted_gui_feed = None
         self._hosted_gui_page = None
         self._event_bus = EventBus()
@@ -735,6 +737,17 @@ class _NativeEngine:
         if self._hosted_gui_page is None and (self.gui or self._gui_runtime._widgets or self._debug_hud):
             self._gui_runtime.sync(refresh=True)
         self._sync_scene()
+
+    def host_terrain_selector(self, selector):
+        """Use the native window loop to advance one packed terrain selector."""
+        if self._hosted_cut_feed is None:
+            if self._desktop_ran:
+                raise RuntimeError("install the terrain selector before opening the window")
+            from manifoldx._core_native import _DesktopCutFeed
+
+            self._hosted_cut_feed = _DesktopCutFeed()
+        self._hosted_cut_feed.set_selector(selector)
+        self._hosted_cut = selector
 
     def host_gui_feed(self, feed):
         """Use a native GUI feed for predeclared pages selected by the application."""
@@ -1788,6 +1801,7 @@ class _NativeEngine:
                 debug=debug,
                 pipelined=bool(self.pipelined),
                 realtime=self._fixed_dt is None and self.pipelined is not None,
+                cut_feed=self._hosted_cut_feed,
                 **(native if native is not None else {"gui_feed": self._hosted_gui_feed}),
             )
             self.elapsed = self.desktop_report["elapsed"]
