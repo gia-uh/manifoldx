@@ -579,9 +579,10 @@ impl PyVehicleRuntime {
     fn advance_frame<'py>(
         &self,
         py: Python<'py>,
-        [steer, throttle, brake, handbrake]: [f64; 4],
+        input: [f64; 4],
         dt: f64,
     ) -> PyResult<(u32, Bound<'py, PyDict>, Pose)> {
+        let [steer, throttle, brake, handbrake] = input;
         let controls =
             Controls::new(steer, throttle, brake, handbrake).map_err(PyValueError::new_err)?;
         let elapsed = Duration::try_from_secs_f64(dt)
