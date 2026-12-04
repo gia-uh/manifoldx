@@ -1,15 +1,14 @@
 //! Fused frame ownership. The GIL is acquired only by explicit participants.
 use super::*;
-use manifoldx_core::clock::{Cadence, FrameClock, conflicts};
+use manifoldx_core::clock::{conflicts, Cadence, FrameClock};
 use manifoldx_core::contact::{ContactFeed, ContactSnapshot};
 use manifoldx_core::ecs::{Compare, ComponentReadout, ComponentSchema, Scalar, Selection};
 use manifoldx_core::frame_probe::{self, Site};
 use manifoldx_core::kernel::Program;
 use manifoldx_core::runtime::{
-    Admission, Command, Control, MAX_COMMAND_BYTES, Runtime, Staged, VehicleController, apply,
+    apply, Admission, Command, Control, Runtime, Staged, VehicleController, MAX_COMMAND_BYTES,
 };
 use manifoldx_render::{
-    FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
     desktop::{self, DesktopApplication, DesktopInfo, DesktopOptions, PresentedFrame},
     gui::Pointer,
     resident::{PositionSpec, ResidentKernel},
@@ -20,14 +19,15 @@ use manifoldx_render::{
         keyboard::{Key, ModifiersState, NamedKey},
         window::Window,
     },
+    FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
-use manifoldx_sdk::{ContactSample, FRAME_POLICY_NAME, FrameInput, FrameOutput, FramePolicyFn};
+use manifoldx_sdk::{ContactSample, FrameInput, FrameOutput, FramePolicyFn, FRAME_POLICY_NAME};
 use pyo3::types::{PyCapsule, PyTracebackMethods, PyTuple};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1220,7 +1220,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None, feedback=None, gui_feed=None, cut_feed=None))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None, feedback=None, gui_feed=None, cut_feed=None, recenter=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1244,6 +1244,7 @@ impl FrameLoop {
         feedback: Option<Py<DesktopFeedback>>,
         gui_feed: Option<Py<crate::gui::DesktopGuiFeed>>,
         cut_feed: Option<Py<crate::cut::DesktopCutFeed>>,
+        recenter: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1271,6 +1272,13 @@ impl FrameLoop {
         {
             return Err(PyValueError::new_err(
                 "desktop diagnostics require a frame limit",
+            ));
+        }
+        if recenter.is_some_and(|radius| {
+            !radius.is_finite() || radius <= 0.0 || !native_only || position.is_some()
+        }) {
+            return Err(PyValueError::new_err(
+                "recentering requires a native-only desktop without a resident position binding",
             ));
         }
         let position =
@@ -1412,6 +1420,7 @@ impl FrameLoop {
             gui_feed: gui_feed.map(|feed| Arc::clone(&feed.get().latest)),
             cut_feed: cut_feed.map(|feed| Arc::clone(&feed.get().mailbox)),
             line_feed: graphics.hosted_lines.get().cloned(),
+            recenter,
             vehicle,
             registrations: Some(registrations),
             startup,
@@ -2259,6 +2268,7 @@ struct WindowFrames<'a> {
     gui_feed: Option<Arc<crate::gui::GuiMailbox>>,
     cut_feed: Option<Arc<crate::cut::CutMailbox>>,
     line_feed: Option<Arc<graphics::LineMailbox>>,
+    recenter: Option<f64>,
     vehicle: Option<DesktopVehicle>,
     registrations: Option<Vec<Prepared>>,
     startup: Py<PyAny>,
@@ -2578,7 +2588,17 @@ impl WindowFrames<'_> {
             let _publication = frame_probe::span(Site::NativeLines);
             frame_probe::lock(&self.scene, Site::SceneLock)
                 .unwrap()
-                .lines = Some(lines);
+                .accept_lines(lines);
+        }
+        if self.native_only {
+            let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+            scene.animate(self.clock.time());
+            if let Some(radius) = self.recenter {
+                scene.recenter(
+                    self.world.as_mut().expect("desktop start owns the World"),
+                    radius,
+                )?;
+            }
         }
         if let Some(output) = policy.as_ref().filter(|output| output.action_id != 0) {
             let feedback = self.feedback.as_ref().ok_or_else(|| {

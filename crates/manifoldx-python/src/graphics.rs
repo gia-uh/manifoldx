@@ -15,22 +15,22 @@ use manifoldx_render::manual::ManualData;
 use manifoldx_render::rect::RectRow;
 use manifoldx_render::renderer::{FixtureRenderFault, ViewOptions, ViewOrder, ViewRead};
 use manifoldx_render::shadow::ShadowOptions;
-use manifoldx_render::skin::{JointMatrices, validate_matrices};
+use manifoldx_render::skin::{validate_matrices, JointMatrices};
 use manifoldx_render::sprite::SpriteData;
 use manifoldx_render::volume::VolumeMaterialData;
 use manifoldx_render::{
-    Camera, DEFAULT_MAX_INSTANCES, DirectionalLight, MeshData, NativeRenderer, PointLight,
-    PostOptions, RenderError, RenderStats, RendererOptions, Shading, Sky, SpotLight,
-    StandardEffects, resolve_source,
+    resolve_source, Camera, DirectionalLight, MeshData, NativeRenderer, PointLight, PostOptions,
+    RenderError, RenderStats, RendererOptions, Shading, Sky, SpotLight, StandardEffects,
+    DEFAULT_MAX_INSTANCES,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::PyNativeWorld;
 use crate::gui::{Declaration, GuiState, Hit};
 use crate::stream_cells::{CellBatch, CellCommit, CellDraw, CellKey, StreamCells};
-use crate::vehicles::{SampleOutput, TileInput, tile_inputs};
+use crate::vehicles::{tile_inputs, SampleOutput, TileInput};
+use crate::PyNativeWorld;
 
 type PresentedPixels = (u32, u32, bool, Vec<u8>);
 type ComputeColumn = (Option<usize>, String, u32, bool);
@@ -239,7 +239,7 @@ pub(crate) struct Scene {
     rects: Arc<[RectRow]>,
     pub(crate) gui: GuiState,
     pub(crate) hosted_gui_page: Option<u32>,
-    pub(crate) lines: Option<Arc<LineOptions>>,
+    lines: Option<Arc<LineOptions>>,
     rect_before_post: bool,
     layers: Option<Arc<BTreeSet<i32>>>,
     time: f64,
@@ -339,6 +339,69 @@ impl Scene {
         self.visibility_bytes -= size;
         self.visibility_cancelled += 1;
         true
+    }
+
+    pub(crate) fn recenter(&mut self, world: &mut World, radius: f64) -> Result<(), RenderError> {
+        let [x, _, z] = self.camera.position.map(f64::from);
+        if x.hypot(z) <= radius {
+            return Ok(());
+        }
+        let _shift = frame_probe::span(Site::NativeOrigin);
+        let offset = [-x, -z];
+        if let Some(column) = world.component_index("Transform") {
+            let ids = world
+                .select_members(&[column])
+                .map_err(|error| RenderError::Resource(error.to_string()))?;
+            if !ids.is_empty() {
+                let read = world
+                    .read_component(column, Some(&ids))
+                    .map_err(|error| RenderError::Resource(error.to_string()))?;
+                let ColumnData::F32(mut rows) = read.data else {
+                    return Err(RenderError::Resource(
+                        "native recentering needs F32 transforms".into(),
+                    ));
+                };
+                if read.schema.width != 10 {
+                    return Err(RenderError::Resource(
+                        "native recentering needs width 10 transforms".into(),
+                    ));
+                }
+                for row in rows.chunks_exact_mut(10) {
+                    shift_xz(row, offset);
+                }
+                world
+                    .update_rows(column, &ids, ColumnData::F32(rows))
+                    .map_err(|error| RenderError::Resource(error.to_string()))?;
+            }
+        }
+        shift_xz(&mut self.camera.position, offset);
+        shift_xz(&mut self.camera.target, offset);
+        for light in &mut self.lights {
+            shift_xz(&mut light.position, offset);
+        }
+        if let Some(light) = self.spot.as_mut() {
+            shift_xz(&mut light.position, offset);
+        }
+        if let Some(shadows) = self.shadows.as_mut() {
+            shift_xz(&mut shadows.target, offset);
+        }
+        if let Some(lines) = self.lines.take() {
+            self.lines = Some(shifted_lines(lines, offset));
+        }
+        self.origin[0] += x;
+        self.origin[1] += z;
+        Ok(())
+    }
+
+    pub(crate) fn accept_lines(&mut self, (lines, origin): LinePublication) {
+        self.lines = Some(match origin {
+            Some([x, z]) => shifted_lines(lines, [x - self.origin[0], z - self.origin[1]]),
+            None => lines,
+        });
+    }
+
+    pub(crate) fn animate(&mut self, time: f64) {
+        self.time = time;
     }
 
     pub(crate) fn apply(
@@ -696,7 +759,10 @@ impl Scene {
     }
 }
 
-pub(crate) fn compute_overrides(scene: &Mutex<Scene>, allow_python: bool) -> Result<HashMap<u32, u32>, RenderError> {
+pub(crate) fn compute_overrides(
+    scene: &Mutex<Scene>,
+    allow_python: bool,
+) -> Result<HashMap<u32, u32>, RenderError> {
     if frame_probe::lock(scene, Site::SceneLock)
         .unwrap()
         .compute_callbacks
@@ -705,7 +771,9 @@ pub(crate) fn compute_overrides(scene: &Mutex<Scene>, allow_python: bool) -> Res
         return Ok(HashMap::new());
     }
     if !allow_python {
-        return Err(RenderError::Resource("native-only desktop cannot use Python compute callbacks".into()));
+        return Err(RenderError::Resource(
+            "native-only desktop cannot use Python compute callbacks".into(),
+        ));
     }
     crate::attach_python(|py| {
         let callbacks: Vec<_> = frame_probe::lock(scene, Site::SceneLock)
@@ -798,12 +866,46 @@ pub(crate) fn source(world: &World) -> Result<manifoldx_render::InstanceSource, 
     )?)
 }
 
+fn shift_xz(row: &mut [f32], [x, z]: [f64; 2]) {
+    row[0] = (f64::from(row[0]) + x) as f32;
+    row[2] = (f64::from(row[2]) + z) as f32;
+}
+
+fn shifted_lines(lines: Arc<LineOptions>, offset: [f64; 2]) -> Arc<LineOptions> {
+    if offset == [0.0; 2] {
+        return lines;
+    }
+    Arc::new(LineOptions {
+        visible: lines.visible,
+        bias: lines.bias,
+        feather: lines.feather,
+        layers: lines
+            .layers
+            .iter()
+            .map(|layer| {
+                let mut rows = layer.rows.to_vec();
+                for row in &mut rows {
+                    shift_xz(row, offset);
+                    shift_xz(&mut row[4..], offset);
+                }
+                LineLayer {
+                    key: layer.key.clone(),
+                    rows: Arc::from(rows),
+                    look: layer.look,
+                }
+            })
+            .collect(),
+    })
+}
+
+pub(crate) type LinePublication = (Arc<LineOptions>, Option<[f64; 2]>);
+
 /// Complete line layers prepared outside the desktop frame lane.
 #[derive(Default)]
-pub(crate) struct LineMailbox(Mutex<Option<Arc<LineOptions>>>);
+pub(crate) struct LineMailbox(Mutex<Option<LinePublication>>);
 
 impl LineMailbox {
-    pub(crate) fn take(&self) -> Option<Arc<LineOptions>> {
+    pub(crate) fn take(&self) -> Option<LinePublication> {
         self.0.try_lock().ok()?.take()
     }
 }
@@ -1130,13 +1232,18 @@ impl NativeGraphics {
     }
 
     /// Publish all hosted line layers in draw order from an asynchronous producer.
+    #[pyo3(signature = (visible, bias, feather, layers, origin=None))]
     fn publish_lines(
         &self,
         visible: bool,
         bias: f32,
         feather: f32,
         layers: Vec<(String, [f32; 2], Vec<LineRow>)>,
+        origin: Option<[f64; 2]>,
     ) -> PyResult<()> {
+        if origin.is_some_and(|origin| !origin.iter().all(|value| value.is_finite())) {
+            return Err(PyValueError::new_err("invalid line origin"));
+        }
         if !bias.is_finite() || !feather.is_finite() || bias < 0.0 || feather < 0.0 {
             return Err(PyValueError::new_err("invalid line settings"));
         }
@@ -1163,7 +1270,7 @@ impl NativeGraphics {
             feather,
             layers: next,
         });
-        let old = feed.0.lock().unwrap().replace(frame);
+        let old = feed.0.lock().unwrap().replace((frame, origin));
         drop(old);
         Ok(())
     }
