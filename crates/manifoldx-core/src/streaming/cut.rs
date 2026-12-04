@@ -20,12 +20,22 @@
 //! the Python streamer does, so a caller can drive both over the same cameras
 //! and compare the node keys.
 //!
+//! `Selector::select` refines to a fixed point in one call. `select_budgeted`
+//! spreads a pass over frames the way the Python streamer's `refine_ms` does:
+//! it checks at least [`MIN_CHECKS_PER_CALL`] nodes, stops when the budget is
+//! spent, and carries the rest of the queue to the next call. The first call is
+//! always unbudgeted, matching the Python streamer's first frame.
+//!
 //! This is selection only. Building nodes, planning the drawn set while
 //! replacements are missing, uploading, crossfading and retiring are separate
 //! operations and stay on the Python side for now.
 
 use std::collections::BTreeSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// A budgeted call always checks this many nodes before it may stop, so a
+/// frame with an exhausted budget still makes progress.
+pub const MIN_CHECKS_PER_CALL: usize = 16;
 
 /// One quadtree node: level `L`, column `a`, row `b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -268,6 +278,8 @@ pub struct Selector {
     pass_quiet: bool,
     move_distance: f64,
     last_nanos: u64,
+    last_checked: usize,
+    budget_exhausted: bool,
 }
 
 impl Selector {
@@ -289,6 +301,8 @@ impl Selector {
             pass_quiet: true,
             move_distance,
             last_nanos: 0,
+            last_checked: 0,
+            budget_exhausted: false,
         }
     }
 
@@ -314,17 +328,47 @@ impl Selector {
         self.pass_started
     }
 
+    /// Nodes the last call checked.
+    pub fn last_checked(&self) -> usize {
+        self.last_checked
+    }
+
+    /// Whether the last call stopped because its budget ran out, rather than
+    /// because the pass finished or the camera had not moved.
+    pub fn budget_exhausted(&self) -> bool {
+        self.budget_exhausted
+    }
+
     /// Move the camera and refine the cut to a fixed point.
     /// Callers must supply a finite camera, positive tau and merge >= 1.
     ///
     /// This is the unbudgeted answer: every pass runs until it changes
-    /// nothing. The Python streamer's `refine_ms` slice, which carries the rest
-    /// of a pass to the next frame, is not part of this operation yet.
+    /// nothing. Use [`Selector::select_budgeted`] to spread a pass over frames.
     pub fn select(&mut self, camera: Camera, rules: Rules) -> &BTreeSet<Node> {
+        self.select_budgeted(camera, rules, None)
+    }
+
+    /// Move the camera and refine the cut, stopping after `budget_ns` of work.
+    ///
+    /// The first call of a selector's life is always unbudgeted, exactly as
+    /// the Python streamer refines its first frame to the end. After that, a
+    /// call checks at least [`MIN_CHECKS_PER_CALL`] nodes before it may stop, so
+    /// a zero budget still advances the pass; the rest of the queue is carried
+    /// to the next call. `None` refines every pass to a fixed point.
+    pub fn select_budgeted(
+        &mut self,
+        camera: Camera,
+        rules: Rules,
+        budget_ns: Option<u64>,
+    ) -> &BTreeSet<Node> {
         assert!(rules.merge >= 1.0, "merge must be at least one");
         let started = Instant::now();
+        let first = self.pass_at.is_none();
+        let budget = budget_ns.filter(|_| !first).map(Duration::from_nanos);
         let focal = camera.viewport / (2.0 * (camera.fov.to_radians() / 2.0).tan());
         let here = PassAt::of(&camera, &rules);
+        let mut checked = 0usize;
+        self.budget_exhausted = false;
         loop {
             if self.queue.is_empty() {
                 if self.pass_quiet && self.pass_started {
@@ -349,9 +393,17 @@ impl Selector {
                     break;
                 }
             }
+            if let Some(budget) = budget {
+                if checked >= MIN_CHECKS_PER_CALL && started.elapsed() >= budget {
+                    self.budget_exhausted = true;
+                    break;
+                }
+            }
             let node = self.queue.pop().expect("a non-empty pass queue");
             self.check(node, &camera, focal, &rules);
+            checked += 1;
         }
+        self.last_checked = checked;
         self.last_nanos = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         &self.cut
     }
@@ -625,5 +677,137 @@ mod tests {
         let error = vec![1.0; 3];
         let exists = vec![vec![], vec![], vec![key(1, 0)]];
         assert!(Tree::new(2, 200.0, [0, 0], exists, error).is_err());
+    }
+
+    #[test]
+    fn the_first_call_ignores_the_budget() {
+        let tree = full(6, 200.0, 4.0);
+        let rules = Rules {
+            tau: 6.0,
+            merge: 1.5,
+        };
+        let cam = camera(2000.0, 2000.0, 2.0);
+        let mut whole = Selector::new(tree.clone(), 0.0);
+        whole.select(cam, rules);
+        let mut sliced = Selector::new(tree, 0.0);
+        sliced.select_budgeted(cam, rules, Some(0));
+        assert!(!sliced.budget_exhausted());
+        assert_eq!(sliced.cut(), whole.cut());
+        assert_eq!(sliced.last_checked(), whole.last_checked());
+    }
+
+    #[test]
+    fn a_budgeted_pass_resumes_and_reaches_the_unbudgeted_cut() {
+        let tree = full(6, 200.0, 4.0);
+        let rules = Rules {
+            tau: 6.0,
+            merge: 1.5,
+        };
+        let first = camera(2000.0, 2000.0, 2.0);
+        let moved = camera(2600.0, 2400.0, 2.0);
+        let mut whole = Selector::new(tree.clone(), 0.0);
+        whole.select(first, rules);
+        whole.select(moved, rules);
+        let expected = whole.cut().clone();
+
+        let mut sliced = Selector::new(tree.clone(), 0.0);
+        sliced.select(first, rules); // the unbudgeted first pass
+        let mut calls = 0;
+        loop {
+            sliced.select_budgeted(moved, rules, Some(0));
+            calls += 1;
+            assert!(covers(&tree, sliced.cut()), "call {calls} left a hole");
+            if sliced.budget_exhausted() {
+                assert!(sliced.last_checked() >= MIN_CHECKS_PER_CALL);
+            }
+            if !sliced.pass_started() && !sliced.budget_exhausted() {
+                break;
+            }
+            assert!(calls < 10_000, "the pass never settled");
+        }
+        assert!(calls > 1, "a zero budget finished a whole pass in one call");
+        assert_eq!(sliced.cut(), &expected);
+    }
+
+    #[test]
+    fn a_budgeted_pass_checks_each_node_once() {
+        let tree = full(6, 200.0, 4.0);
+        let rules = Rules {
+            tau: 6.0,
+            merge: 1.5,
+        };
+        let first = camera(2000.0, 2000.0, 2.0);
+        let moved = camera(2600.0, 2400.0, 2.0);
+        let mut starting = Selector::new(tree.clone(), 0.0);
+        starting.select(first, rules);
+
+        let mut whole = starting.clone();
+        whole.select(moved, rules);
+        let expected = whole.last_checked();
+
+        let mut sliced = starting;
+        let mut total = 0usize;
+        loop {
+            sliced.select_budgeted(moved, rules, Some(0));
+            total += sliced.last_checked();
+            if !sliced.pass_started() && !sliced.budget_exhausted() {
+                break;
+            }
+        }
+        assert_eq!(total, expected, "the budgeted calls repeated a check");
+        assert_eq!(sliced.cut(), whole.cut());
+    }
+
+    #[test]
+    fn a_budgeted_walk_keeps_coverage_and_settles() {
+        let tree = full(5, 200.0, 4.0);
+        let rules = Rules {
+            tau: 6.0,
+            merge: 1.5,
+        };
+        let mut sliced = Selector::new(tree.clone(), 0.0);
+        let mut x = 1000.0;
+        let mut spread = false;
+        for _ in 0..24 {
+            let cam = camera(x, 1200.0, 2.0);
+            sliced.select_budgeted(cam, rules, Some(1));
+            assert!(covers(&tree, sliced.cut()));
+            if sliced.budget_exhausted() {
+                spread = true;
+                assert!(sliced.last_checked() >= MIN_CHECKS_PER_CALL);
+            }
+            x += 40.0;
+        }
+        let last = camera(x, 1200.0, 2.0);
+        loop {
+            sliced.select_budgeted(last, rules, Some(1));
+            if sliced.budget_exhausted() {
+                spread = true;
+            }
+            if !sliced.pass_started() && !sliced.budget_exhausted() {
+                break;
+            }
+        }
+        assert!(spread, "the walk never spent a budget");
+        let settled = sliced.cut().clone();
+        sliced.select_budgeted(last, rules, Some(1));
+        assert_eq!(sliced.cut(), &settled);
+        assert!(covers(&tree, &settled));
+    }
+
+    #[test]
+    fn no_budget_is_the_unbudgeted_answer() {
+        let tree = full(5, 200.0, 4.0);
+        let rules = Rules {
+            tau: 6.0,
+            merge: 1.5,
+        };
+        let cam = camera(1200.0, 1200.0, 2.0);
+        let mut whole = Selector::new(tree.clone(), 0.0);
+        whole.select(cam, rules);
+        let mut none = Selector::new(tree, 0.0);
+        none.select_budgeted(cam, rules, None);
+        assert!(!none.budget_exhausted());
+        assert_eq!(none.cut(), whole.cut());
     }
 }

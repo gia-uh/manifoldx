@@ -138,3 +138,64 @@ def test_native_cut_rejects_an_oscillating_merge_ratio():
     selector = H.RustCut(tree, 0.0).native
     with pytest.raises(ValueError, match="merge at least 1"):
         selector.select(0.0, 0.0, 500.0, 60.0, 1000.0, 600.0, 1.0, 0.5)
+
+
+def test_the_first_budgeted_call_ignores_the_budget():
+    tree = H.synthetic_terrain(levels=6, cell=200.0, samples=2, seed=7)
+    frame = H.drive_map_drive(tree, drive=6, climb=3, hold=1)[0]
+    whole = H.RustCut(tree, tree.cell / 8.0)
+    budgeted = H.RustCut(tree, tree.cell / 8.0, budget_ms=0.0)
+    assert budgeted.select(frame) == whole.select(frame)
+    assert budgeted.last_checked == whole.last_checked
+    assert not budgeted.budget_exhausted
+
+
+def test_a_budgeted_native_pass_resumes_without_rechecking_a_node():
+    tree = H.synthetic_terrain(levels=6, cell=200.0, samples=2, seed=11)
+    frames = H.drive_map_drive(tree, drive=8, climb=4, hold=1)
+    start, end = frames[0], frames[8 + 4]  # the drive start and the map hold
+
+    whole = H.RustCut(tree, tree.cell / 8.0)
+    assert whole.select(start) is not None
+    expected = whole.select(end)
+    expected_checks = whole.last_checked
+
+    sliced = H.RustCut(tree, tree.cell / 8.0, budget_ms=0.0)
+    sliced.select(start)
+    total = 0
+    calls = 0
+    while True:
+        got = sliced.select(end)
+        assert H.covers(got, tree), calls
+        total += sliced.last_checked
+        if sliced.budget_exhausted:
+            assert sliced.last_checked >= 16, calls
+        calls += 1
+        assert calls < 20_000, "the pass never settled"
+        if not sliced.pass_started and not sliced.budget_exhausted:
+            break
+    assert calls > 1, "a zero budget finished the pass in one call"
+    assert total == expected_checks, "the budgeted calls repeated a check"
+    assert got == expected
+
+
+def test_an_absent_native_budget_is_the_unbudgeted_selector():
+    tree = H.synthetic_terrain(levels=6, cell=250.0, samples=2, seed=13)
+    frames = H.drive_map_drive(tree, drive=10, climb=4, hold=2)
+    whole = H.RustCut(tree, tree.cell / 8.0)
+    explicit = H.RustCut(tree, tree.cell / 8.0, budget_ms=None)
+    for index, frame in enumerate(frames):
+        assert explicit.select(frame) == whole.select(frame), index
+        assert explicit.last_checked == whole.last_checked, index
+
+
+def test_the_native_budget_must_be_finite_and_non_negative():
+    tree = H.synthetic_terrain(levels=4, cell=200.0, samples=2, seed=3)
+    selector = H.RustCut(tree, 25.0).native
+    frame = H.Frame(100.0, 100.0, 2.0, 60.0, 15_000.0, 600.0, 1.5, 1.5)
+    with pytest.raises(ValueError, match="budget_ms"):
+        selector.select(frame.x, frame.z, frame.height, frame.fov, frame.far, frame.viewport,
+                        frame.tau, frame.merge, budget_ms=-1.0)
+    with pytest.raises(ValueError, match="budget_ms"):
+        selector.select(frame.x, frame.z, frame.height, frame.fov, frame.far, frame.viewport,
+                        frame.tau, frame.merge, budget_ms=float("nan"))
