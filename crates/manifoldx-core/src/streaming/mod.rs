@@ -5,3 +5,4 @@
 //! supplies, with no knowledge of a data source, a file format or a game.
 
 pub mod cut;
+pub mod coverage;

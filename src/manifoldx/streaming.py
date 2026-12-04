@@ -1229,6 +1229,27 @@ class QuadStreamer(_Uploads):
         covers yet asks for its own selected nodes and for the level above them. With root fallback enabled,
         a camera inside the root can also ask for it: after a cold start or a teleport one build covers the
         whole tree. Once the root is drawn, it covers gaps until their detail lands."""
+        native_plan = getattr(self._cut_selector, "plan_coverage", None)
+        if native_plan is None:
+            show, wanted, parked = self._plan_coverage_python(selected, x, z)
+        else:
+            show, wanted, parked = self._plan_coverage_native(native_plan, selected, x, z)
+        if wanted:
+            cam = self.engine.camera
+            focal = self.engine.h / (2.0 * math.tan(math.radians(cam.fov) / 2.0))
+            d = self._distances(wanted, x, z, height)
+            err = np.array([self.error(n[0]) for n in wanted]) * focal / d
+            wanted = [wanted[k] for k in np.lexsort((-err, self._tiers(wanted, x, z, height)))]
+        return show, wanted, parked
+
+    def _plan_coverage_native(self, plan, selected, x, z):
+        if not selected:
+            return set(), [], []
+        drawable = [node for node in self._ready if self._on_gpu(node)]
+        show, wanted, parked = plan(selected, drawable, list(self._drawn), x, z, self.root_fallback)
+        return set(show), wanted, parked
+
+    def _plan_coverage_python(self, selected, x, z):
         sel = self._selected
         inner = set()  # the ancestors of the selected nodes
         for n in selected:
@@ -1290,14 +1311,7 @@ class QuadStreamer(_Uploads):
                     wanted.append(root)
             parts, _ = cover(root)
             show.update(parts)
-        if wanted:
-            wanted = list(dict.fromkeys(wanted))  # a node can be reached twice; build and upload it once
-            cam = self.engine.camera
-            focal = self.engine.h / (2.0 * math.tan(math.radians(cam.fov) / 2.0))
-            d = self._distances(wanted, x, z, height)
-            err = np.array([self.error(n[0]) for n in wanted]) * focal / d
-            wanted = [wanted[k] for k in np.lexsort((-err, self._tiers(wanted, x, z, height)))]
-        return show, wanted, parked
+        return show, list(dict.fromkeys(wanted)), parked
 
     def _tiers(self, nodes, x, z, height) -> np.ndarray:
         """Each node's turn to build: 0 near the camera, 1 in its view, 2 the rest. A node takes its parent's
