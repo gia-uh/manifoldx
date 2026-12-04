@@ -1,0 +1,52 @@
+{
+  "tested_commit": "5172d76",
+  "wheel_sha256": "53f0888e974b4b1c230c27091001d379cfd697b32e1c6637d92ba8155f8c321c",
+  "example": "examples/sculpture_garden.py",
+  "example_sha256": "ad045e91e2c8b801fdafccfcf4a0d2199b79b6c4fa607ea43ab84684c0ed3683",
+  "example_lines": 61,
+  "design_block_unchanged": true,
+  "adapter": {
+    "name": "NVIDIA GeForce RTX 3060",
+    "backend": "Vulkan"
+  },
+  "runs": {
+    "overview": {
+      "description": "The approved example from its original camera.",
+      "camera": {"position": [4, 3, 7], "target": [0, 1.4, 0]},
+      "presented": 300,
+      "python_frame_entries": 0,
+      "instances_per_sample": [9],
+      "geometries": 7,
+      "materials": 4,
+      "capture": "overview.png"
+    },
+    "detail": {
+      "description": "Independent close view of the pot and plant.",
+      "camera": {"position": [2.35, 0.95, 2.25], "target": [1.45, 0.22, 0.45]},
+      "presented": 300,
+      "python_frame_entries": 0,
+      "instances_per_sample": [9],
+      "geometries": 7,
+      "materials": 4,
+      "capture": "detail.png"
+    },
+    "negative_control": {
+      "description": "The same example with one synchronous frame handler injected.",
+      "presented": 60,
+      "python_frame_entries": 120,
+      "instances_per_sample": [9]
+    },
+    "hello_world_scene": {
+      "description": "The original Hello World example from the candidate wheel.",
+      "presented": 60,
+      "python_frame_entries": 0,
+      "instances_per_sample": [3]
+    },
+    "nbody_select": {
+      "description": "The original N-body example from the candidate wheel.",
+      "presented": 60,
+      "python_frame_entries": 0,
+      "instances_per_sample": [2080]
+    }
+  }
+}
