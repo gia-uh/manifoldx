@@ -298,7 +298,7 @@ class _Engine:
 class PythonCut:
     """The existing Python selector on a bare `QuadStreamer`, as the oracle."""
 
-    def __init__(self, tree: KeyTree, move: float):
+    def __init__(self, tree: KeyTree, move: float, refine_ms: float | None = None):
         self.tree = tree
         streamer = object.__new__(QuadStreamer)
         streamer.engine = _Engine()
@@ -309,7 +309,7 @@ class PythonCut:
         streamer.error = tree.error
         streamer.tau = 1.5
         streamer.merge = 1.5
-        streamer.refine_ms = None  # the native operation is the unbudgeted fixed point
+        streamer.refine_ms = refine_ms  # None is the unbudgeted fixed point
         streamer.move = float(move)
         streamer._pass_at = None
         streamer._sel = None
@@ -380,12 +380,13 @@ def native_module():
 class RustCut:
     """The native selector, the candidate being compared."""
 
-    def __init__(self, tree: KeyTree, move: float):
+    def __init__(self, tree: KeyTree, move: float, budget_ms: float | None = None):
         module = native_module()
         if module is None:
             raise RuntimeError("manifoldx._core_native has no _CutSelector; build the wheel first")
         keys, offsets = tree.flat_keys()
         self.tree = tree
+        self.budget_ms = budget_ms
         self.native = module._CutSelector(
             tree.levels, tree.cell, tree.origin[0], tree.origin[1], keys, offsets,
             tree.errors, float(move),
@@ -393,14 +394,28 @@ class RustCut:
 
     def select(self, frame: Frame) -> set[tuple[int, int, int]]:
         packed = self.native.select(frame.x, frame.z, frame.height, frame.fov, frame.far,
-                                    frame.viewport, frame.tau, frame.merge)
+                                    frame.viewport, frame.tau, frame.merge,
+                                    budget_ms=self.budget_ms)
         return {(int(level), int(a), int(b))
                 for level, a, b in np.frombuffer(packed, np.uint32).reshape(-1, 3)}
 
     def select_raw(self, frame: Frame) -> None:
         """Select without materializing the nodes in Python, for timing."""
         self.native.select(frame.x, frame.z, frame.height, frame.fov, frame.far,
-                           frame.viewport, frame.tau, frame.merge)
+                           frame.viewport, frame.tau, frame.merge,
+                           budget_ms=self.budget_ms)
+
+    @property
+    def last_checked(self) -> int:
+        return int(self.native.last_checked)
+
+    @property
+    def pass_started(self) -> bool:
+        return bool(self.native.pass_started)
+
+    @property
+    def budget_exhausted(self) -> bool:
+        return bool(self.native.budget_exhausted)
 
 
 def covers(cut: set[tuple[int, int, int]], tree: KeyTree) -> bool:

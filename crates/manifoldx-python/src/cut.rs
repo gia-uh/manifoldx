@@ -117,7 +117,12 @@ impl PyCutSelector {
     }
 
     /// Refine the cut for one camera. Returns the cut as packed `u32` triples.
-    #[pyo3(signature = (x, z, height, fov, far, viewport, tau, merge))]
+    ///
+    /// `budget_ms` spreads one pass over frames: a call checks at least 16
+    /// nodes and then stops once the budget is spent, carrying the rest of the
+    /// queue to the next call. The first call is always unbudgeted, and `None`
+    /// refines every pass to a fixed point, as the Python streamer does.
+    #[pyo3(signature = (x, z, height, fov, far, viewport, tau, merge, budget_ms=None))]
     fn select(
         &self,
         py: Python<'_>,
@@ -129,6 +134,7 @@ impl PyCutSelector {
         viewport: f64,
         tau: f64,
         merge: f64,
+        budget_ms: Option<f64>,
     ) -> PyResult<Py<PyBytes>> {
         for (name, value) in [
             ("x", x),
@@ -147,6 +153,17 @@ impl PyCutSelector {
                 "fov must be in (0, 180), viewport and tau positive, and merge at least 1",
             ));
         }
+        let budget_ns = match budget_ms {
+            Some(value) => {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(PyValueError::new_err(
+                        "budget_ms must be finite and non-negative",
+                    ));
+                }
+                Some((value * 1e6).round().min(u64::MAX as f64) as u64)
+            }
+            None => None,
+        };
         let camera = Camera {
             x,
             z,
@@ -160,7 +177,7 @@ impl PyCutSelector {
             .inner
             .lock()
             .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
-        let cut = inner.select(camera, rules);
+        let cut = inner.select_budgeted(camera, rules, budget_ns);
         Ok(bytes(py, &packed(cut)))
     }
 
@@ -191,6 +208,26 @@ impl PyCutSelector {
             .lock()
             .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
         Ok(inner.pass_started())
+    }
+
+    /// Nodes the last `select` checked.
+    #[getter]
+    fn last_checked(&self) -> PyResult<usize> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
+        Ok(inner.last_checked())
+    }
+
+    /// Whether the last `select` stopped because its budget ran out.
+    #[getter]
+    fn budget_exhausted(&self) -> PyResult<bool> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| PyValueError::new_err("cut selector lock was poisoned"))?;
+        Ok(inner.budget_exhausted())
     }
 
     /// The tree's deepest level.

@@ -29,6 +29,21 @@ Python's `_select` also returns a far-filtered, nearest-first list.
 The Rust return value still needs that step before use by the drawn-set
 planner. Production selection still runs in Python.
 
+## The budget
+
+`select(..., budget_ms=...)` carries the Python streamer's `refine_ms` slice
+across frames without changing the rules. The first call of a selector's life
+is always unbudgeted, as the Python streamer refines its first frame to the
+end. After that a call checks at least 16 nodes and then stops once the budget
+is spent, keeping the rest of the pass's queue for the next call; `None` is
+the unbudgeted fixed point. `last_checked` is how many nodes the call checked,
+`pass_started` whether a pass is still open, and `budget_exhausted` whether the
+budget, rather than a finished pass or a still camera, ended the call. The
+order inside a pass is the same as Python's (nearest first), but ties are broken
+by key order instead of Python's set order, so two budgeted selectors can pause
+at different nodes. They still apply the same split/merge rules to the same
+tree, and a budgeted pass checks each node once, exactly as an unbudgeted one.
+
 ## Running the differential
 
 Build the native wheel first (`uv sync`), then:
@@ -66,13 +81,15 @@ cover the two callable interfaces and their different return values.
 Selection only is ported. Still on the Python side, in the order a migration
 needs them:
 
-1. the `refine_ms` budget that spreads one pass over frames;
-2. the drawn set (`_plan`): parent fallback until replacements are built,
+1. the drawn set (`_plan`): parent fallback until replacements are built,
    incomplete child groups and crossfade, using the filtered, ordered
    selection from Python;
-3. build scheduling and in-flight ordering by screen error;
-4. uploads, texture-layer baking, cache eviction and retirement;
-5. the pack adapter that turns terrain bounds, sample spacing and an elevation
+2. build scheduling and in-flight ordering by screen error;
+3. uploads, texture-layer baking, cache eviction and retirement;
+4. the pack adapter that turns terrain bounds, sample spacing and an elevation
    source into existence keys and per-level errors (Contravia supplies this);
-6. switching `QuadStreamer` to the native selector, behind a gate that compares
+5. switching `QuadStreamer` to the native selector, behind a gate that compares
    node keys on the live camera before the switch.
+
+The `refine_ms` budget is no longer on this list: the native selector carries a
+pass across frames itself (`select_budgeted`, above).
