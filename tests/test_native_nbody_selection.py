@@ -118,10 +118,11 @@ def test_literal_nbody_desktop(tmp_path, inject):
         initial = []
         def instrument(engine, scene):
             engine.set_fixed_timestep(1 / 60)
+            components = scene._startup[0].__globals__
             @scene.on("startup")
             def read_initial(event):
-                initial.append([engine.world.query(column).numpy().copy()
-                                for column in ("Transform", "Motion", "Gravity")])
+                columns = ("Transform", components["Motion"], components["Gravity"])
+                initial.extend(engine.world.query(column).numpy().copy() for column in columns)
             if {inject!r}:
                 engine.on("frame")(lambda event: observed.append(event["frame"]))
             return run(engine, scene)
@@ -138,7 +139,7 @@ def test_literal_nbody_desktop(tmp_path, inject):
         assert report["python_frame_entries"] == 0, "native Python entry probe fired"
         np.testing.assert_allclose(engine.camera.position, (0, 0, 85))
         np.testing.assert_allclose(engine.camera.target, (0, 0, 0))
-        transform, velocity, mass = initial[0]
+        transform, velocity, mass = initial
         assert mass.shape == (32, 1)
         assert velocity.shape == (2080, 3)
         pos = transform[:, :3].astype(np.float64)

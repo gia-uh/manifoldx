@@ -270,10 +270,12 @@ impl Step<'_> {
                     if left.width != right.width && left.width.min(right.width) != 1 {
                         return Err("selection operands have incompatible widths");
                     }
+                    let left_scalar = (left.width == 1).then_some(left.lanes[0]);
+                    let right_scalar = (right.width == 1).then_some(right.lanes[0]);
                     left.width = left.width.max(right.width);
                     for i in 0..left.width {
-                        let a = left.lanes[i];
-                        let b = right.lanes[i];
+                        let a = left_scalar.unwrap_or(left.lanes[i]);
+                        let b = right_scalar.unwrap_or(right.lanes[i]);
                         left.lanes[i] = match op {
                             Binary::Add => a + b,
                             Binary::Sub => a - b,
