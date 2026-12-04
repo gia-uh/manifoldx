@@ -738,7 +738,7 @@ class _NativeEngine:
             self._gui_runtime.sync(refresh=True)
         self._sync_scene()
 
-    def host_terrain_selector(self, selector):
+    def host_terrain_selector(self, selector, *, native_rules=None):
         """Use the native window loop to advance one packed terrain selector."""
         if self._hosted_cut_feed is None:
             if self._desktop_ran:
@@ -746,6 +746,8 @@ class _NativeEngine:
             from manifoldx._core_native import _DesktopCutFeed
 
             self._hosted_cut_feed = _DesktopCutFeed()
+        if selector is not None and native_rules is not None:
+            selector.configure_native(*native_rules)
         self._hosted_cut_feed.set_selector(selector)
         self._hosted_cut = selector
 

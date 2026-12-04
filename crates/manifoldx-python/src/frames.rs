@@ -1864,7 +1864,7 @@ impl NativeFramePolicy {
         }
         let pointer = capsule
             .pointer_checked(Some(FRAME_POLICY_NAME))
-            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v4"))?;
+            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v5"))?;
         let context = capsule.context()? as usize;
         Ok(Self {
             function: unsafe {
@@ -1952,7 +1952,12 @@ impl NativeFramePolicy {
         self.input.gui_click_present = 0;
         self.input.pointer_delta = [0.0; 2];
         self.input.wheel = [0.0; 2];
-        if status != 0 || output.drive > 1 || output.set_camera > 1 || output.set_gui_page > 1 {
+        if status != 0
+            || output.drive > 1
+            || output.set_camera > 1
+            || output.set_gui_page > 1
+            || output.set_terrain_focus > 1
+        {
             return Err(RenderError::Window(format!(
                 "invalid native frame policy output (status {status})"
             )));
@@ -2496,7 +2501,21 @@ impl WindowFrames<'_> {
             shown.map_err(|error| RenderError::Window(error.into()))?;
         }
         if let Some(feed) = &self.cut_feed {
-            feed.advance();
+            let focus = policy
+                .as_ref()
+                .filter(|output| output.set_terrain_focus != 0);
+            let focus = focus.map(|output| (output.terrain_focus, size[1]));
+            if let Some(([x, z, height, fov, far], _)) = focus {
+                if ![x, z, height, fov, far]
+                    .iter()
+                    .all(|value| value.is_finite())
+                    || !(0.0 < fov && fov < 180.0)
+                    || far <= 0.0
+                {
+                    return Err(RenderError::Window("invalid native terrain focus".into()));
+                }
+            }
+            feed.advance(focus);
         }
         self.observe(size);
         self.report.events.clear();

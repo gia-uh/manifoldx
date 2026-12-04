@@ -136,7 +136,7 @@ where
 }
 
 /// A desktop application exports a policy for the owner thread under this name.
-pub const FRAME_POLICY_NAME: &CStr = c"manifoldx.frame_policy.v4";
+pub const FRAME_POLICY_NAME: &CStr = c"manifoldx.frame_policy.v5";
 
 /// Optional surface and roof under one camera sample. Bit 0 marks a known
 /// ground height, bit 1 a known roof. The caller supplies both vertical hints.
@@ -200,6 +200,9 @@ pub struct FrameOutput {
     pub relocate: u64,
     /// World X, world Z, height hint (NaN selects the top surface), and yaw.
     pub relocation: [f64; 4],
+    pub set_terrain_focus: u32,
+    /// World X, world Z, height, vertical FOV in degrees, and far plane.
+    pub terrain_focus: [f64; 5],
 }
 
 /// Uses the opaque context of the capsule. The context and executable must

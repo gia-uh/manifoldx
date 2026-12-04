@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::slice;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use manifoldx_core::streaming::coverage;
 use manifoldx_core::streaming::cut::{Camera, Node, Rules, Selector, Tree};
@@ -49,13 +49,14 @@ struct HostedCut {
     selector: Mutex<Selector>,
     request: Mutex<Option<(Camera, Rules, Option<u64>)>>,
     response: Mutex<Option<(Vec<u32>, bool)>>,
+    native_rules: OnceLock<(Rules, Option<u64>)>,
 }
 
 #[derive(Default)]
 pub(crate) struct CutMailbox(Mutex<Option<Arc<HostedCut>>>);
 
 impl CutMailbox {
-    pub(crate) fn advance(&self) {
+    pub(crate) fn advance(&self, native_focus: Option<([f64; 5], u32)>) {
         let Some(cut) = self
             .0
             .try_lock()
@@ -64,9 +65,22 @@ impl CutMailbox {
         else {
             return;
         };
-        let Some((camera, rules, budget)) =
+        let request = if let Some(([x, z, height, fov, far], viewport)) = native_focus {
+            cut.native_rules.get().map(|&(rules, budget)| {
+                let camera = Camera {
+                    x,
+                    z,
+                    height,
+                    fov,
+                    far,
+                    viewport: f64::from(viewport),
+                };
+                (camera, rules, budget)
+            })
+        } else {
             cut.request.try_lock().ok().and_then(|request| *request)
-        else {
+        };
+        let Some((camera, rules, budget)) = request else {
             return;
         };
         let Ok(mut selector) = cut.selector.try_lock() else {
@@ -263,6 +277,7 @@ impl PyCutSelector {
                 selector: Mutex::new(Selector::new(tree, move_distance)),
                 request: Mutex::new(None),
                 response: Mutex::new(None),
+                native_rules: OnceLock::new(),
             }),
         })
     }
@@ -322,6 +337,27 @@ impl PyCutSelector {
             bytes(py, &packed(self.inner.selector.lock().unwrap().cut())),
             true,
         ))
+    }
+
+    /// Declare refinement rules before the first native policy frame.
+    #[pyo3(signature = (tau, merge, budget_ms=None))]
+    fn configure_native(&self, tau: f64, merge: f64, budget_ms: Option<f64>) -> PyResult<()> {
+        let (_, rules, budget) =
+            camera_request(0.0, 0.0, 0.0, 45.0, 1.0, 1.0, tau, merge, budget_ms)?;
+        self.inner
+            .native_rules
+            .set((rules, budget))
+            .map_err(|_| PyValueError::new_err("native cut rules already configured"))
+    }
+
+    /// Read the most recent complete selection from an asynchronous producer.
+    fn hosted_selection(&self, py: Python<'_>) -> Option<(Py<PyBytes>, bool)> {
+        self.inner
+            .response
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(cut, pass)| (bytes(py, cut), *pass))
     }
 
     /// The current cut without moving the camera.
