@@ -1010,12 +1010,13 @@ class QuadStreamer(_Uploads):
 
     _focus_view = None
 
-    def _projection(self):
+    def _projection(self, *, include_far=False):
         if self._focus_view is not None:
             return self._focus_view
         camera = self.engine.camera
         height = self.engine.h
-        return camera.fov, camera.far, (getattr(self.engine, "w", height), height), None
+        far = camera.far if include_far else None
+        return camera.fov, far, (getattr(self.engine, "w", height), height), None
 
     def _select(self, x, z, height) -> list:
         """The nodes to draw this frame, nearest first: the kept cut, refined within `refine_ms`.
@@ -1025,7 +1026,7 @@ class QuadStreamer(_Uploads):
         into its children, and four siblings merge into their parent once its error is under tau / merge.
         Without a budget, passes run until one changes nothing, which is the full walk's answer: a
         parent's error is at least twice its child's, so a fixed point of these two rules is the walk's."""
-        fov, far, (_, viewport), _ = self._projection()
+        fov, far, (_, viewport), _ = self._projection(include_far=True)
         here = (x, z, height, fov, far, viewport, self.tau)
         selector = self._cut_selector
         if selector is not None:
@@ -1139,7 +1140,7 @@ class QuadStreamer(_Uploads):
         got = self._tick()
         if self._fading:
             self._fade()
-        fov, far, (_, viewport), _ = self._projection()
+        fov, far, (_, viewport), _ = self._projection(include_far=True)
         still = (float(x), float(z), float(height), fov, far, viewport, self.tau)
         last = self._still
         if (self._quiet and not got and not self._fading and last is not None and last[3:] == still[3:]
