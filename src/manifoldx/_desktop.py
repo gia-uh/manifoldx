@@ -298,6 +298,7 @@ class _NativeEngine:
         self._task_errors = []
         self._frame_waiters = FrameWaiters(self._get_active_loop)
         self._application_systems = {}
+        self._desktop_native_only = False
         self._warned_serial_systems = False
         self._systems_changed = False
         self._registration_reload = None
@@ -460,6 +461,8 @@ class _NativeEngine:
 
     def on(self, event):
         def register(callback):
+            if self._desktop_native_only and event not in ("startup", "shutdown"):
+                raise RuntimeError(f"native-only desktop cannot dispatch Python event {event!r}")
             if _parse_query_components(callback):
                 raise NotImplementedError("native event handlers use typed payloads without World queries")
             return self._event_bus.on(event)(callback)
@@ -1746,7 +1749,8 @@ class _NativeEngine:
         """Run the desktop window with a native frame policy and declared bindings.
 
         Startup and shutdown still run normally. Frame callbacks, Python scene
-        systems, and the Python development channel require the regular run path.
+        systems, Python GUI trees, and the Python development channel require
+        the regular run path. Declare native pages for desktop UI.
         Native kernels and asynchronous registrations use the regular scheduler.
         """
         native = dict(frame_policy=frame_policy, vehicle=vehicle, vehicle_parts=vehicle_parts,
@@ -1761,9 +1765,16 @@ class _NativeEngine:
         def reject_python_frame_hooks():
             if self._application_systems or self._registration_reload is not None or self._dev_channel is not None:
                 raise RuntimeError("native-only desktop cannot use Python scene systems or development hooks")
+            events = sorted(name for name, handlers in self._event_bus._handlers.items()
+                            if handlers and name not in ("startup", "shutdown"))
+            if events:
+                raise RuntimeError(f"native-only desktop cannot dispatch Python events: {', '.join(events)}")
+            if self.gui:
+                raise RuntimeError("native-only desktop requires native pages for GUI widgets")
 
         if native is not None:
             reject_python_frame_hooks()
+            self._desktop_native_only = True
         self._desktop_ran = True
         frames = os.environ.get("MANIFOLDX_DESKTOP_FRAMES")
         monitor = self.monitor if self.monitor is not None else os.environ.get("MANIFOLDX_MONITOR")

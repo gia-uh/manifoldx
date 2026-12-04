@@ -45,6 +45,27 @@ def worker(output, positive):
     handles = np.array([[body.slot, body.generation]], dtype="<u8")
     wheel_handle = np.array([[wheel.slot, wheel.generation]], dtype="<u8")
 
+    if not positive:
+        frame_callback = engine.on("frame")(lambda event: None)
+        try:
+            engine.run_native(None)
+        except RuntimeError as error:
+            assert "cannot dispatch Python events: frame" in str(error)
+        else:
+            raise AssertionError("native-only desktop accepted a Python frame event")
+        engine.off("frame", frame_callback)
+
+        from manifoldx.gui import Panel
+
+        engine.gui.append(Panel([]))
+        try:
+            engine.run_native(None)
+        except RuntimeError as error:
+            assert "requires native pages for GUI widgets" in str(error)
+        else:
+            raise AssertionError("native-only desktop accepted a Python GUI tree")
+        engine.gui.clear()
+
     def injected_callback(snapshot, commands):
         pass
 
