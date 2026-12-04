@@ -238,6 +238,7 @@ pub(crate) struct Scene {
     shadows: Option<ShadowOptions>,
     rects: Arc<[RectRow]>,
     pub(crate) gui: GuiState,
+    pub(crate) hosted_gui_page: Option<u32>,
     lines: Option<Arc<LineOptions>>,
     rect_before_post: bool,
     layers: Option<Arc<BTreeSet<i32>>>,
@@ -280,6 +281,7 @@ impl Scene {
             shadows: None,
             rects: Arc::default(),
             gui: GuiState::default(),
+            hosted_gui_page: None,
             lines: None,
             rect_before_post: false,
             layers: None,
@@ -1123,11 +1125,13 @@ impl NativeGraphics {
         scale: f32,
         exact: bool,
     ) -> PyResult<()> {
-        frame_probe::lock(&self.scene, Site::SceneLock)
-            .unwrap()
-            .gui
-            .update(&rows, viewport, scale, exact)
-            .map_err(PyValueError::new_err)
+        let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+        scene.gui.use_legacy_tree();
+        scene.gui.update(&rows, viewport, scale, exact).map_err(PyValueError::new_err)
+    }
+
+    fn host_gui_page(&self, page: Option<u32>) {
+        frame_probe::lock(&self.scene, Site::SceneLock).unwrap().hosted_gui_page = page;
     }
 
     fn gui_page(&self, id: u32, rows: Vec<Declaration>, design_height: Option<f32>, scale: f32) -> PyResult<()> {

@@ -284,6 +284,8 @@ class _NativeEngine:
         self.state = State()
         self.gui = _GuiRoot()
         self._gui_runtime = _NativeGui(self)
+        self._hosted_gui_feed = None
+        self._hosted_gui_page = None
         self._event_bus = EventBus()
         self._dev_channel = None
         self._looks = []  # futures waiting for the next presented frame as PNG bytes (the dev server's look)
@@ -730,9 +732,21 @@ class _NativeEngine:
         return registrations
 
     def _desktop_finish_frame(self):
-        if self.gui or self._gui_runtime._widgets or self._debug_hud:
+        if self._hosted_gui_page is None and (self.gui or self._gui_runtime._widgets or self._debug_hud):
             self._gui_runtime.sync(refresh=True)
         self._sync_scene()
+
+    def host_gui_feed(self, feed):
+        """Use a native GUI feed for predeclared pages selected by the application."""
+        if self._desktop_ran:
+            raise RuntimeError("install the GUI feed before opening the window")
+        self._hosted_gui_feed = feed
+
+    def select_host_gui_page(self, id):
+        if id == self._hosted_gui_page:
+            return
+        self._graphics.host_gui_page(id)
+        self._hosted_gui_page = id
 
     def component(self, cls):
         cls = _make_component_class(cls, None)
@@ -1774,7 +1788,7 @@ class _NativeEngine:
                 debug=debug,
                 pipelined=bool(self.pipelined),
                 realtime=self._fixed_dt is None and self.pipelined is not None,
-                **(native or {}),
+                **(native if native is not None else {"gui_feed": self._hosted_gui_feed}),
             )
             self.elapsed = self.desktop_report["elapsed"]
             self.desktop_report["gui_getter_calls"] = self._gui_runtime.getter_total

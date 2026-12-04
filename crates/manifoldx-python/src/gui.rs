@@ -225,6 +225,10 @@ impl GuiState {
         Ok(true)
     }
 
+    pub(crate) fn use_legacy_tree(&mut self) {
+        self.selected = None;
+    }
+
     pub(crate) fn show_page(
         &mut self,
         requested: Option<u32>,

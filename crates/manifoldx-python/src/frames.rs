@@ -2404,23 +2404,7 @@ impl WindowFrames<'_> {
                 policy.as_ref(),
             )?;
         }
-        if let Some(policy) = &policy {
-            let page = (policy.set_gui_page != 0).then_some(policy.gui_page);
-            let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
-            let applied = match &self.gui_feed {
-                Some(feed) => scene
-                    .gui
-                    .accept_page_update(feed)
-                    .map_err(|error| RenderError::Window(error.into()))?,
-                None => false,
-            };
-            let shown = scene.gui.show_page(page, size, dpi);
-            if applied {
-                self.gui_feed.as_ref().unwrap().complete();
-            }
-            shown.map_err(|error| RenderError::Window(error.into()))?;
-        }
-        if let Some(policy) = policy.filter(|policy| policy.set_camera != 0) {
+        if let Some(policy) = policy.as_ref().filter(|policy| policy.set_camera != 0) {
             let camera = graphics::camera_from_input((
                 policy.eye,
                 policy.target,
@@ -2439,6 +2423,29 @@ impl WindowFrames<'_> {
             let _entry = frame_probe::span(Site::Prepare);
             crate::attach_python(|py| after.call0(py))
                 .map_err(|error| RenderError::Window(error.to_string()))?;
+        }
+        if policy.is_some() || self.gui_feed.is_some() {
+            let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+            let page = policy
+                .as_ref()
+                .and_then(|policy| (policy.set_gui_page != 0).then_some(policy.gui_page))
+                .or(scene.hosted_gui_page);
+            let updated = match &self.gui_feed {
+                Some(feed) => scene
+                    .gui
+                    .accept_page_update(feed)
+                    .map_err(|error| RenderError::Window(error.into()))?,
+                None => false,
+            };
+            let shown = if policy.is_some() || page.is_some() {
+                scene.gui.show_page(page, size, dpi)
+            } else {
+                Ok(())
+            };
+            if updated {
+                self.gui_feed.as_ref().unwrap().complete();
+            }
+            shown.map_err(|error| RenderError::Window(error.into()))?;
         }
         self.observe(size);
         self.report.events.clear();
