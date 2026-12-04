@@ -9,7 +9,6 @@ use manifoldx_core::runtime::{
     apply, Admission, Command, Control, Runtime, Staged, VehicleController, MAX_COMMAND_BYTES,
 };
 use manifoldx_render::{
-    FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
     desktop::{self, DesktopApplication, DesktopInfo, DesktopOptions, PresentedFrame},
     gui::Pointer,
     resident::{PositionSpec, ResidentKernel},
@@ -20,13 +19,14 @@ use manifoldx_render::{
         keyboard::{Key, ModifiersState, NamedKey},
         window::Window,
     },
+    FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
 use manifoldx_sdk::{FrameInput, FrameOutput, FramePolicyFn, FRAME_POLICY_NAME};
 use pyo3::types::{PyCapsule, PyTracebackMethods, PyTuple};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1219,7 +1219,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None, feedback=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1240,6 +1240,7 @@ impl FrameLoop {
         native_only: bool,
         frame_policy: Option<(Bound<'py, PyCapsule>, Vec<String>)>,
         vehicle_parts: Option<Vec<DesktopPartInput>>,
+        feedback: Option<Py<DesktopFeedback>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1402,6 +1403,7 @@ impl FrameLoop {
             owner: self,
             native_only,
             frame_policy,
+            feedback: feedback.map(|feed| Arc::clone(&feed.get().sample)),
             vehicle,
             registrations: Some(registrations),
             startup,
@@ -2068,10 +2070,42 @@ impl Drop for DesktopVehicle {
     }
 }
 
+type VehicleMotion = ([f64; 3], [f64; 4], [f64; 3], i32, f64, f64);
+type FrameObservation = (u64, [f64; 3], [f64; 3], [u32; 2], Option<VehicleMotion>);
+
+#[pyclass(name = "_DesktopFeedback", module = "manifoldx._core_native", frozen)]
+struct DesktopFeedback {
+    sample: Arc<Mutex<Option<FrameObservation>>>,
+}
+
+#[pymethods]
+impl DesktopFeedback {
+    #[new]
+    fn new() -> Self {
+        Self {
+            sample: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Latest complete tick, camera eye and target in world coordinates,
+    /// viewport size, and optional vehicle position, rotation, velocity,
+    /// gearbox, RPM and wheel ground height. Called by asynchronous readers.
+    fn latest(&self, py: Python<'_>, after: Option<u64>) -> Option<FrameObservation> {
+        py.detach(|| {
+            self.sample
+                .lock()
+                .ok()
+                .and_then(|sample| *sample)
+                .filter(|sample| after.is_none_or(|tick| sample.0 > tick))
+        })
+    }
+}
+
 struct WindowFrames<'a> {
     owner: &'a FrameLoop,
     native_only: bool,
     frame_policy: Option<NativeFramePolicy>,
+    feedback: Option<Arc<Mutex<Option<FrameObservation>>>>,
     vehicle: Option<DesktopVehicle>,
     registrations: Option<Vec<Prepared>>,
     startup: Py<PyAny>,
@@ -2224,6 +2258,27 @@ impl WindowFrames<'_> {
         }
     }
 
+    fn observe(&self, size: [u32; 2]) {
+        let Some(feedback) = &self.feedback else {
+            return;
+        };
+        let Ok(scene) = self.scene.try_lock() else {
+            return;
+        };
+        let [ox, oz] = scene.origin;
+        let global = |[x, y, z]: [f32; 3]| [f64::from(x) + ox, f64::from(y), f64::from(z) + oz];
+        let (eye, target) = (global(scene.camera.position), global(scene.camera.target));
+        drop(scene);
+        let motion = self
+            .vehicle
+            .as_ref()
+            .and_then(|vehicle| vehicle.runtime.as_ref())
+            .and_then(Runtime::vehicle_motion);
+        if let Ok(mut sample) = feedback.try_lock() {
+            *sample = Some((self.clock.tick(), eye, target, size, motion));
+        }
+    }
+
     fn update(&mut self, size: [u32; 2], dpi: f64) -> Result<bool, RenderError> {
         let _update = frame_probe::span(Site::Update);
         let started = Instant::now();
@@ -2314,6 +2369,7 @@ impl WindowFrames<'_> {
             crate::attach_python(|py| after.call0(py))
                 .map_err(|error| RenderError::Window(error.to_string()))?;
         }
+        self.observe(size);
         self.report.events.clear();
         let update_ns = nanos(started.elapsed());
         let (systems, over_budget) = if self.debug {
@@ -2724,5 +2780,6 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<FrameLoop>()?;
     module.add_class::<FrameSnapshot>()?;
     module.add_class::<FrameCommands>()?;
+    module.add_class::<DesktopFeedback>()?;
     Ok(())
 }

@@ -76,6 +76,8 @@ def worker(output, positive):
             policy = load_policy(pages=(1, 2, 10, 20))
         else:
             policy = load_policy()
+    feedback = native._DesktopFeedback()
+    assert feedback.latest(None) is None
     report = run_desktop(
         engine._graphics, options, registrations, engine._start, None, None,
         diagnostics, native_only=not positive,
@@ -83,11 +85,14 @@ def worker(output, positive):
         vehicle_contact=(feed, 8, 0.82),
         frame_policy=policy,
         vehicle_parts=[(wheel_handle, (0, 0, 0), (0, (1, 0, 0.7)), (1, 1, 1))],
+        feedback=feedback,
     )
     state = runtime.snapshot()
+    sample = feedback.latest(None)
+    assert feedback.latest(sample[0]) is None
     body, wheel = engine.world.query("Transform").read().numpy().tolist()
     output.write_text(json.dumps({"desktop": report, "state": state, "transform": body[:3],
-                                  "wheel": wheel}, default=str))
+                                  "wheel": wheel, "observation": sample}, default=str))
     runtime.close()
     engine.close()
 
@@ -134,6 +139,9 @@ def exercise(output, positive):
     np.testing.assert_allclose(data["transform"], state["position"], rtol=1e-6)
     assert abs(data["wheel"][5]) > 1e-4, data["wheel"]
     assert abs(state["wheel_turn"][0]) > 0.1, state["wheel_turn"]
+    tick, _, _, size, observed = data["observation"]
+    assert tick == FRAMES - 1 and size == [320, 240]
+    assert observed[0] == state["position"] and observed[3:5] == [state["gear"], state["rpm"]]
     probe = report["frame_probe"]
     attach = probe["sites"].index("PythonAttach")
     assert [seq for seq, _ in probe["frames"]] == list(range(1, FRAMES + 1))

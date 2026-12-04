@@ -440,6 +440,18 @@ impl Sim {
         ))
     }
 
+    pub fn motion(&self) -> (V3, Quaternion, V3, i32, f64, f64) {
+        let ground = self.state.ground_y.iter().sum::<f64>() / self.state.ground_y.len() as f64;
+        (
+            self.state.position,
+            self.state.rotation,
+            self.state.velocity,
+            self.state.gear,
+            self.state.rpm,
+            ground,
+        )
+    }
+
     pub fn velocity(&self) -> V3 {
         self.state.velocity
     }
