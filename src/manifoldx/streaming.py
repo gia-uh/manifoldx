@@ -1274,7 +1274,7 @@ class QuadStreamer(_Uploads):
             wanted = [wanted[k] for k in np.lexsort((-err, self._tiers(wanted, x, z, height)))]
         return show, wanted, parked
 
-    def _plan_coverage_native(self, plan, selected, x, z, *, visible_only):
+    def _plan_coverage_native(self, plan, selected, x, z, *, visible_only=False):
         if not selected:
             return set(), [], []
         drawn = [node for node in self._drawn if not visible_only or node not in self._results]

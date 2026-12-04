@@ -246,6 +246,11 @@ def test_native_coverage_matches_python_across_terrain_transitions(native_engine
         expected = streamer._plan_coverage_python(selected, x, 70.0)
         got = streamer._plan_coverage_native(selector.plan_coverage, selected, x, 70.0)
         assert got == expected
+        # Submitted rows cannot count as visible until their receipts arrive.
+        streamer._results = dict.fromkeys(drawn[:1])
+        expected = streamer._plan_coverage_python(selected, x, 70.0, visible_only=True)
+        got = streamer._plan_coverage_native(selector.plan_coverage, selected, x, 70.0, visible_only=True)
+        assert got == expected
         streamer._cut_selector = None
         prioritized = streamer._plan(selected, x, 70.0, 50.0)
         streamer._cut_selector = selector
