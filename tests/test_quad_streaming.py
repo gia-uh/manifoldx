@@ -137,7 +137,6 @@ def test_native_selection_resumes_through_camera_reversals(monkeypatch):
         low = (1500.0, 1500.0, 1.0)
         high = (6500.0, 6500.0, 4000.0)
         s._select(*low)
-        low_cut = s._cut.copy()
         assert settled(s, *low)
         s._select(*high)
         assert s._cut_selector.budget_exhausted and s._pass_started
@@ -147,7 +146,9 @@ def test_native_selection_resumes_through_camera_reversals(monkeypatch):
             distances = [s._distance(node, *camera) for node in selected]
             assert distances == sorted(distances)
             assert all(d <= s.engine.camera.far for d in distances)
-        assert s._cut == low_cut and not s._pass_started
+        # Hysteresis can keep a different cut after a reversal. It must still
+        # settle with no remaining splits or merges at the final camera.
+        assert settled(s, *low) and not s._pass_started
     finally:
         s.close()
 
