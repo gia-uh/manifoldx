@@ -1014,7 +1014,8 @@ class QuadStreamer(_Uploads):
         if self._focus_view is not None:
             return self._focus_view
         camera = self.engine.camera
-        return camera.fov, camera.far, (self.engine.w, self.engine.h), camera.target - camera.position
+        height = self.engine.h
+        return camera.fov, camera.far, (getattr(self.engine, "w", height), height), None
 
     def _select(self, x, z, height) -> list:
         """The nodes to draw this frame, nearest first: the kept cut, refined within `refine_ms`.
