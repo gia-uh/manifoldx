@@ -13,6 +13,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        id: gil
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-python@v5
+        id: free-threaded
         with:
           python-version: '3.14t'
       - uses: astral-sh/setup-uv@v4
@@ -27,11 +32,14 @@ jobs:
         run: uv build --sdist
       - name: Install each wheel in a clean environment
         shell: bash
+        env:
+          CP314: ${{ steps.gil.outputs.python-path }}
+          CP314T: ${{ steps.free-threaded.outputs.python-path }}
         run: |
           for abi in cp314 cp314t; do
             case "$abi" in
-              cp314) python=3.14 ;;
-              cp314t) python=3.14t ;;
+              cp314) python="$CP314" ;;
+              cp314t) python="$CP314T" ;;
             esac
             wheels=(dist/*-cp314-"$abi"-manylinux_2_28_x86_64.whl)
             test "${#wheels[@]}" -eq 1
