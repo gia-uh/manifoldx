@@ -1,5 +1,7 @@
 //! Three-dimensional rigid bodies. World coordinates are metres; rotations use XYZW quaternions.
+mod boxes;
 mod contact;
+pub mod scene;
 mod solver;
 
 use glam::{DQuat, DVec3};
@@ -60,6 +62,7 @@ pub struct Body {
     inv_mass: f64,
     inv_inertia: DVec3,
     momentum: DVec3,
+    sleeping: bool,
 }
 
 impl Body {
@@ -114,7 +117,21 @@ impl Body {
             inv_mass,
             inv_inertia,
             momentum,
+            sleeping: false,
         })
+    }
+
+    pub fn asleep(mut self) -> Self {
+        self.sleeping = self.inv_mass > 0.0;
+        self
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping
+    }
+
+    fn awake_dynamic(&self) -> bool {
+        self.inv_mass > 0.0 && !self.sleeping
     }
 
     fn inverse_inertia(&self, v: DVec3) -> DVec3 {
@@ -273,6 +290,55 @@ mod tests {
     }
 
     #[test]
+    fn only_a_touching_awake_dynamic_wakes_a_connected_group() {
+        let mut world = PhysicsWorld::new(DVec3::ZERO, 1.0 / 120.0).unwrap();
+        let sphere = Shape::Sphere { radius: 1.0 };
+        let spawn = |x, z, v| body(sphere, DVec3::new(x, 1., z), Some(1.), DVec3::X * v, 0.);
+        let ids = [1, 2, 3, 4, 5].map(|i| EntityId::new(i, 1));
+        world.insert(ids[0], spawn(0., 0., 0.).asleep()).unwrap();
+        world.insert(ids[1], spawn(2., 0., 0.).asleep()).unwrap();
+        world.insert(ids[2], spawn(8., 0., 0.).asleep()).unwrap();
+        world
+            .insert(
+                ids[3],
+                body(
+                    Shape::Box {
+                        half: DVec3::new(12., 0.25, 12.),
+                    },
+                    DVec3::NEG_Y * 0.25,
+                    None,
+                    DVec3::ZERO,
+                    0.,
+                ),
+            )
+            .unwrap();
+        world.insert(ids[4], spawn(-1.6, 1.6, 0.)).unwrap();
+        world.step();
+        assert_eq!(world.bodies().filter(|(_, b)| b.is_sleeping()).count(), 3);
+        world.remove(ids[4]);
+        world
+            .insert(EntityId::new(5, 2), spawn(-2., 0., 3.))
+            .unwrap();
+        world.step();
+        let dormant: Vec<_> = world
+            .bodies()
+            .filter(|(_, b)| b.is_sleeping())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(dormant, vec![ids[2]]);
+        assert!(
+            world
+                .bodies()
+                .find(|(id, _)| *id == ids[1])
+                .unwrap()
+                .1
+                .velocity
+                .x
+                > 0.
+        );
+    }
+
+    #[test]
     fn a_reused_slot_rejects_an_old_identity() {
         let mut w = PhysicsWorld::new(DVec3::ZERO, 1. / 60.).unwrap();
         let first = EntityId::new(2, 1);
@@ -290,5 +356,99 @@ mod tests {
         w.insert(next, b).unwrap();
         assert!(!w.remove(first));
         assert_eq!(w.bodies().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod wall_tests {
+    use super::*;
+    use crate::ecs::EntityId;
+
+    #[test]
+    fn eight_course_dry_wall_stands_then_moves_after_impact() {
+        check_wall(0.5, true);
+    }
+
+    #[test]
+    fn supported_end_brick_stands_then_moves_after_impact() {
+        check_wall(0.45, false);
+    }
+
+    fn check_wall(stagger: f64, dormant: bool) {
+        let mut world = PhysicsWorld::new(DVec3::NEG_Y * 9.81, 1. / 120.).unwrap();
+        let fixed = |half| Collider {
+            shape: Shape::Box { half },
+            friction: 0.7,
+            restitution: 0.,
+        };
+        let spawn =
+            |shape, mass, p, v| Body::new(shape, mass, p, DQuat::IDENTITY, v, DVec3::ZERO).unwrap();
+        world
+            .insert(
+                EntityId::new(0, 1),
+                spawn(
+                    fixed(DVec3::new(18., 0.25, 16.)),
+                    None,
+                    DVec3::NEG_Y * 0.25,
+                    DVec3::ZERO,
+                ),
+            )
+            .unwrap();
+        let mut starts = Vec::new();
+        for row in 0..8 {
+            for col in 0..16 {
+                let x = (col as f64 - 7.5 + stagger * (row % 2) as f64) * 0.8;
+                let p = DVec3::new(x, (row as f64 + 0.5) * 0.36, 0.);
+                starts.push(p);
+                let brick = spawn(fixed(DVec3::new(0.4, 0.18, 0.25)), Some(2.), p, DVec3::ZERO);
+                world
+                    .insert(
+                        EntityId::new(starts.len() as u32, 1),
+                        if dormant { brick.asleep() } else { brick },
+                    )
+                    .unwrap();
+            }
+        }
+        for _ in 0..1200 {
+            world.step();
+        }
+        let mut worst = 0.0_f64;
+        for ((_, b), p) in world.bodies().skip(1).zip(&starts) {
+            if dormant {
+                assert!(b.is_sleeping());
+                assert_eq!(b.position, *p);
+            }
+            let d = b.position - *p;
+            worst = worst.max(d.x.hypot(d.z));
+            assert!(d.y.abs() < 0.03, "wall height drift {}", d.y);
+        }
+        assert!(worst < 0.02, "horizontal drift {worst}");
+        let projectile = Collider {
+            shape: Shape::Sphere { radius: 0.5 },
+            friction: 0.5,
+            restitution: 0.,
+        };
+        world
+            .insert(
+                EntityId::new(129, 1),
+                spawn(
+                    projectile,
+                    Some(40.),
+                    DVec3::new(0.3, 2.2, 5.),
+                    DVec3::NEG_Z * 10.,
+                ),
+            )
+            .unwrap();
+        for _ in 0..240 {
+            world.step();
+        }
+        let moved = world
+            .bodies()
+            .skip(1)
+            .zip(starts)
+            .filter(|((_, b), p)| b.position.distance(*p) > 0.4)
+            .count();
+        eprintln!("128 bricks, maximum horizontal drift {worst:.6} m, {moved} displaced by impact");
+        assert!(moved >= 3);
     }
 }

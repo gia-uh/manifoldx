@@ -33,7 +33,7 @@ def build(ev):
         for col in range(16):
             x = (col - 7.5 + 0.5 * (row % 2)) * size[0]
             spawn((x, (row + 0.5) * size[1], 0), brick, "#ba674b",
-                  mx.RigidBody.dynamic(mass=2), mx.Collider.box(*size, friction=0.7))
+                  mx.RigidBody.dynamic(mass=2).asleep(), mx.Collider.box(*size, friction=0.7))
 
     ball = Geometry.icosphere(radius=0.26)
     drum = Geometry.cylinder(radius=0.24, height=0.56)

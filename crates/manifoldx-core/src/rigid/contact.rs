@@ -46,6 +46,45 @@ fn sphere_box(sphere: DVec3, radius: f64, other: &Body, half: DVec3) -> Contact 
     }
 }
 
+fn sphere_cylinder(
+    center: DVec3,
+    radius: f64,
+    other: &Body,
+    cylinder_radius: f64,
+    half_height: f64,
+) -> Contact {
+    let local = other.orientation.conjugate() * (center - other.position);
+    let radial = DVec3::new(local.x, 0.0, local.z);
+    let length = radial.length();
+    let side = if length > 1e-12 {
+        radial / length
+    } else {
+        DVec3::X
+    };
+    let top = if local.y >= 0.0 {
+        DVec3::Y
+    } else {
+        DVec3::NEG_Y
+    };
+    let dr = length - cylinder_radius;
+    let dy = local.y.abs() - half_height;
+    let (outward, separation) = if dr > 0.0 && dy > 0.0 {
+        let dist = dr.hypot(dy);
+        ((side * dr + top * dy) / dist, dist)
+    } else if dr > dy {
+        (side, dr)
+    } else {
+        (top, dy)
+    };
+    let normal = other.orientation * -outward;
+    let gap = separation - radius;
+    Contact {
+        point: center + normal * (radius + 0.5 * gap),
+        normal,
+        gap,
+    }
+}
+
 pub(super) fn contacts(a: &Body, b: &Body, margin: f64, out: &mut Vec<Contact>) {
     let point = match (a.collider.shape, b.collider.shape) {
         (Shape::Sphere { radius: ra }, Shape::Sphere { radius: rb }) => {
@@ -63,9 +102,69 @@ pub(super) fn contacts(a: &Body, b: &Body, margin: f64, out: &mut Vec<Contact>) 
         (Shape::Box { half }, Shape::Sphere { radius }) => {
             sphere_box(b.position, radius, a, half).reverse()
         }
+        (Shape::Box { half: ha }, Shape::Box { half: hb }) => {
+            return super::boxes::contacts(a, b, ha, hb, margin, out)
+        }
+        (
+            Shape::Sphere { radius },
+            Shape::Cylinder {
+                radius: r,
+                half_height: h,
+            },
+        ) => sphere_cylinder(a.position, radius, b, r, h),
+        (
+            Shape::Cylinder {
+                radius: r,
+                half_height: h,
+            },
+            Shape::Sphere { radius },
+        ) => sphere_cylinder(b.position, radius, a, r, h).reverse(),
         _ => return,
     };
     if point.gap <= margin {
         out.push(point);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rigid::Collider;
+    use glam::DQuat;
+
+    #[test]
+    fn sphere_hits_finite_cylinder_wall_cap_and_rim() {
+        let body = Body::new(
+            Collider {
+                shape: Shape::Cylinder {
+                    radius: 1.0,
+                    half_height: 0.5,
+                },
+                friction: 0.,
+                restitution: 0.,
+            },
+            None,
+            DVec3::new(1., 2., 3.),
+            DQuat::from_rotation_z(0.7),
+            DVec3::ZERO,
+            DVec3::ZERO,
+        )
+        .unwrap();
+        for (center, expected, gap) in [
+            (DVec3::new(1.2, 0., 0.), DVec3::NEG_X, -0.05),
+            (DVec3::new(0., 0.75, 0.), DVec3::NEG_Y, 0.),
+            (DVec3::new(1.3, 0.9, 0.), DVec3::new(-0.6, -0.8, 0.), 0.25),
+            (DVec3::ZERO, DVec3::NEG_Y, -0.75),
+        ] {
+            let c = sphere_cylinder(
+                body.position + body.orientation * center,
+                0.25,
+                &body,
+                1.,
+                0.5,
+            );
+            assert!((c.gap - gap).abs() < 1e-10);
+            assert!(c.normal.distance(body.orientation * expected) < 1e-10);
+        }
     }
 }

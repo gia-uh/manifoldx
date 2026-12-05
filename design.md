@@ -149,7 +149,7 @@ engine.run(scene)
 
 ## Rigid bodies
 
-A fixed floor supports a dry-stacked wall. A heavy ball knocks bricks loose while lighter balls bounce and spinning cylinders land behind the wall. Each visible prop declares its mesh and physical shape independently. Python builds the initial scene once. Rust owns every physics step, including contacts and sleeping, and publishes positions and rotations for rendering.
+A fixed floor supports a dry-stacked wall. A dynamic body declared with `.asleep()` keeps its starting pose until an awake dynamic body touches it. Fixed supports and other sleeping bodies do not trigger it. Wake propagates through touching dynamic bodies in the same step. A heavy ball knocks bricks loose while lighter balls bounce and spinning cylinders land behind the wall. Each visible prop declares its mesh and physical shape independently. Python builds the initial scene once. Rust owns every physics step, including contacts and sleeping, and publishes positions and rotations for rendering.
 
 ```python {run export=examples/rigid_bodies.py}
 import manifoldx as mx
@@ -187,7 +187,7 @@ def build(ev):
         for col in range(16):
             x = (col - 7.5 + 0.5 * (row % 2)) * size[0]
             spawn((x, (row + 0.5) * size[1], 0), brick, "#ba674b",
-                  mx.RigidBody.dynamic(mass=2), mx.Collider.box(*size, friction=0.7))
+                  mx.RigidBody.dynamic(mass=2).asleep(), mx.Collider.box(*size, friction=0.7))
 
     ball = Geometry.icosphere(radius=0.26)
     drum = Geometry.cylinder(radius=0.24, height=0.56)

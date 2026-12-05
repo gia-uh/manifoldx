@@ -1,6 +1,7 @@
 use super::{contact, Body};
 use crate::ecs::EntityId;
 use glam::{DQuat, DVec3};
+use std::collections::HashMap;
 
 struct Entry {
     entity: EntityId,
@@ -13,7 +14,17 @@ struct Bounds {
     hi: DVec3,
 }
 
+struct CachedPoint {
+    local_a: DVec3,
+    local_b: DVec3,
+    normal: DVec3,
+    impulse: f64,
+    tangent: DVec3,
+}
+
 struct Constraint {
+    local_a: DVec3,
+    local_b: DVec3,
     a: usize,
     b: usize,
     ra: DVec3,
@@ -21,6 +32,7 @@ struct Constraint {
     normal: DVec3,
     target: f64,
     gap: f64,
+    correction: f64,
     friction: f64,
     normal_impulse: f64,
     tangent_impulse: DVec3,
@@ -64,10 +76,11 @@ impl Constraint {
 
 pub struct PhysicsWorld {
     gravity: DVec3,
-    dt: f64,
+    pub(super) dt: f64,
     entries: Vec<Entry>,
     bounds: Vec<Bounds>,
     constraints: Vec<Constraint>,
+    cache: HashMap<(EntityId, EntityId), Vec<CachedPoint>>,
 }
 
 impl PhysicsWorld {
@@ -81,6 +94,7 @@ impl PhysicsWorld {
             entries: Vec::new(),
             bounds: Vec::new(),
             constraints: Vec::new(),
+            cache: HashMap::new(),
         })
     }
 
@@ -99,6 +113,7 @@ impl PhysicsWorld {
     pub fn remove(&mut self, entity: EntityId) -> bool {
         if let Some(i) = self.entries.iter().position(|e| e.entity == entity) {
             self.entries.remove(i);
+            self.cache.retain(|(a, b), _| *a != entity && *b != entity);
             return true;
         }
         false
@@ -125,8 +140,7 @@ impl PhysicsWorld {
         }
         self.bounds
             .sort_by(|a, b| a.lo.x.total_cmp(&b.lo.x).then(a.index.cmp(&b.index)));
-        self.constraints.clear();
-        let mut points = Vec::with_capacity(4);
+        let mut pairs = Vec::new();
         for (i, p) in self.bounds.iter().enumerate() {
             for q in &self.bounds[i + 1..] {
                 if q.lo.x > p.hi.x {
@@ -136,74 +150,179 @@ impl PhysicsWorld {
                     continue;
                 }
                 let (ia, ib) = (p.index.min(q.index), p.index.max(q.index));
-                let a = &self.entries[ia].body;
-                let b = &self.entries[ib].body;
-                if a.inv_mass + b.inv_mass == 0.0 {
+                pairs.push((ia, ib));
+            }
+        }
+        self.wake_touching(&pairs);
+        self.constraints.clear();
+        let mut points = Vec::with_capacity(4);
+        for (ia, ib) in pairs {
+            let a = &self.entries[ia].body;
+            let b = &self.entries[ib].body;
+            if a.sleeping || b.sleeping || a.inv_mass + b.inv_mass == 0.0 {
+                continue;
+            }
+            points.clear();
+            let margin = (a.velocity - b.velocity).length() * dt + 0.001;
+            contact::contacts(a, b, margin, &mut points);
+            for c in &points {
+                let ra = c.point - a.position;
+                let rb = c.point - b.position;
+                let vn = (b.velocity_at(rb) - a.velocity_at(ra)).dot(c.normal);
+                if c.gap > 0.001 && c.gap + vn * dt > 0.0 {
+                    continue;
+                }
+                let local_a = a.orientation.conjugate() * ra;
+                let local_b = b.orientation.conjugate() * rb;
+                let key = (self.entries[ia].entity, self.entries[ib].entity);
+                let cached = self.cache.get_mut(&key).and_then(|points| {
+                    let nearby = points
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| p.normal.dot(c.normal) > 0.98)
+                        .map(|(i, p)| {
+                            (
+                                i,
+                                p.local_a.distance_squared(local_a)
+                                    + p.local_b.distance_squared(local_b),
+                            )
+                        })
+                        .filter(|(_, d)| *d < 0.0002)
+                        .min_by(|a, b| a.1.total_cmp(&b.1));
+                    nearby.map(|(i, _)| points.swap_remove(i))
+                });
+                let e = a.collider.restitution.max(b.collider.restitution);
+                let target = if vn < -1.0 && e > 0.0 && cached.is_none() {
+                    -e * vn
+                } else {
+                    -c.gap.max(0.0) / dt
+                };
+                self.constraints.push(Constraint {
+                    a: ia,
+                    b: ib,
+                    ra,
+                    rb,
+                    normal: c.normal,
+                    target,
+                    gap: c.gap,
+                    correction: 0.0,
+                    friction: (a.collider.friction * b.collider.friction).sqrt(),
+                    local_a,
+                    local_b,
+                    normal_impulse: cached.as_ref().map_or(0.0, |p| p.impulse),
+                    tangent_impulse: cached.map_or(DVec3::ZERO, |p| {
+                        p.tangent - c.normal * c.normal.dot(p.tangent)
+                    }),
+                });
+            }
+        }
+    }
+
+    fn wake_touching(&mut self, pairs: &[(usize, usize)]) {
+        if !self.entries.iter().any(|e| e.body.sleeping) {
+            return;
+        }
+        let mut neighbors = vec![Vec::new(); self.entries.len()];
+        for &(i, j) in pairs {
+            let a = &self.entries[i].body;
+            let b = &self.entries[j].body;
+            if a.inv_mass == 0.0 || b.inv_mass == 0.0 || !(a.sleeping || b.sleeping) {
+                continue;
+            }
+            neighbors[i].push(j);
+            neighbors[j].push(i);
+        }
+        let mut frontier: Vec<_> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| e.body.awake_dynamic() && !neighbors[*i].is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        let mut points = Vec::with_capacity(4);
+        while let Some(i) = frontier.pop() {
+            for &j in &neighbors[i] {
+                if !self.entries[j].body.sleeping {
                     continue;
                 }
                 points.clear();
-                let margin = (a.velocity - b.velocity).length() * dt + 0.001;
-                contact::contacts(a, b, margin, &mut points);
-                for c in &points {
-                    let ra = c.point - a.position;
-                    let rb = c.point - b.position;
-                    let vn = (b.velocity_at(rb) - a.velocity_at(ra)).dot(c.normal);
-                    if c.gap > 0.001 && c.gap + vn * dt > 0.0 {
-                        continue;
-                    }
-                    let e = a.collider.restitution.max(b.collider.restitution);
-                    let target = if vn < -1.0 && e > 0.0 {
-                        -e * vn
-                    } else {
-                        -c.gap.max(0.0) / dt
-                    };
-                    self.constraints.push(Constraint {
-                        a: ia,
-                        b: ib,
-                        ra,
-                        rb,
-                        normal: c.normal,
-                        target,
-                        gap: c.gap,
-                        friction: (a.collider.friction * b.collider.friction).sqrt(),
-                        normal_impulse: 0.0,
-                        tangent_impulse: DVec3::ZERO,
-                    });
+                contact::contacts(
+                    &self.entries[i].body,
+                    &self.entries[j].body,
+                    1e-8,
+                    &mut points,
+                );
+                if points.is_empty() {
+                    continue;
                 }
+                let body = &mut self.entries[j].body;
+                body.sleeping = false;
+                body.velocity += self.gravity * self.dt;
+                frontier.push(j);
             }
         }
     }
 
     pub fn step(&mut self) {
+        if !self.entries.iter().any(|e| e.body.awake_dynamic()) {
+            return;
+        }
         for entry in &mut self.entries {
-            if entry.body.inv_mass != 0.0 {
+            if entry.body.awake_dynamic() {
                 entry.body.velocity += self.gravity * self.dt;
             }
         }
         self.collect_constraints();
+        self.constraints.sort_by_key(|c| (c.a, c.b));
+        self.cache.clear();
+        let mut correction = vec![(DVec3::ZERO, DVec3::ZERO); self.entries.len()];
+        for c in &self.constraints {
+            let (left, right) = self.entries.split_at_mut(c.b);
+            let j = c.normal * c.normal_impulse + c.tangent_impulse;
+            left[c.a].body.apply_impulse(c.ra, -j);
+            right[0].body.apply_impulse(c.rb, j);
+        }
         for _ in 0..8 {
             for c in &mut self.constraints {
                 let (left, right) = self.entries.split_at_mut(c.b);
-                c.solve(&mut left[c.a].body, &mut right[0].body);
+                let (a, b) = (&mut left[c.a].body, &mut right[0].body);
+                c.solve(a, b);
+                let n = c.normal;
+                let target = ((-c.gap - 0.0005).max(0.0) * 0.20 / self.dt).min(1.0);
+                if target > 0.0 || c.correction > 0.0 {
+                    let (va, wa) = correction[c.a];
+                    let (vb, wb) = correction[c.b];
+                    let relative = (vb + wb.cross(c.rb) - va - wa.cross(c.ra)).dot(n);
+                    let k = denominator(a, b, c.ra, c.rb, n);
+                    let total = (c.correction + (target - relative) / k).max(0.0);
+                    let j = (total - c.correction) * n;
+                    c.correction = total;
+                    correction[c.a].0 -= j * a.inv_mass;
+                    correction[c.a].1 -= a.inverse_inertia(c.ra.cross(j));
+                    correction[c.b].0 += j * b.inv_mass;
+                    correction[c.b].1 += b.inverse_inertia(c.rb.cross(j));
+                }
             }
         }
-        for e in &mut self.entries {
+        for (e, (linear, angular)) in self.entries.iter_mut().zip(correction) {
             let b = &mut e.body;
-            if b.inv_mass == 0.0 {
+            if !b.awake_dynamic() {
                 continue;
             }
-            b.position += b.velocity * self.dt;
-            b.orientation = (DQuat::from_scaled_axis(b.angular_velocity() * self.dt)
+            b.position += (b.velocity + linear) * self.dt;
+            b.orientation = (DQuat::from_scaled_axis((b.angular_velocity() + angular) * self.dt)
                 * b.orientation)
                 .normalize();
         }
         for c in &self.constraints {
-            let depth = (-c.gap - 0.0005).max(0.0);
-            let (left, right) = self.entries.split_at_mut(c.b);
-            let (a, b) = (&mut left[c.a].body, &mut right[0].body);
-            let adjust = c.normal * (0.15 * depth.min(0.05) / (a.inv_mass + b.inv_mass));
-            a.position -= a.inv_mass * adjust;
-            b.position += b.inv_mass * adjust;
+            let key = (self.entries[c.a].entity, self.entries[c.b].entity);
+            self.cache.entry(key).or_default().push(CachedPoint {
+                local_a: c.local_a,
+                local_b: c.local_b,
+                normal: c.normal,
+                impulse: c.normal_impulse,
+                tangent: c.tangent_impulse,
+            });
         }
     }
 }
