@@ -1,0 +1,82 @@
+name: Release artifacts
+
+on:
+  workflow_call:
+  push:
+    branches: ['release/**']
+  pull_request:
+    branches: ['release/**']
+
+jobs:
+  artifacts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        id: gil
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-python@v5
+        id: free-threaded
+        with:
+          python-version: '3.14t'
+      - uses: astral-sh/setup-uv@v4
+        with:
+          python-version: '3.14t'
+      - name: Build portable x86-64 wheels for both CPython 3.14 ABIs
+        uses: PyO3/maturin-action@v1
+        with:
+          manylinux: '2_28'
+          args: --release --locked --out dist -i python3.14 python3.14t
+      - name: Build the source distribution
+        run: uv build --sdist
+      - name: Install each wheel in a clean environment
+        shell: bash
+        env:
+          CP314: ${{ steps.gil.outputs.python-path }}
+          CP314T: ${{ steps.free-threaded.outputs.python-path }}
+        run: |
+          for abi in cp314 cp314t; do
+            case "$abi" in
+              cp314) python="$CP314" ;;
+              cp314t) python="$CP314T" ;;
+            esac
+            wheels=(dist/*-cp314-"$abi"-manylinux_2_28_x86_64.whl)
+            test "${#wheels[@]}" -eq 1
+            test -f "${wheels[0]}"
+            uv venv --python "$python" "$RUNNER_TEMP/manifoldx-$abi"
+            uv pip install --python "$RUNNER_TEMP/manifoldx-$abi/bin/python" \
+              "${wheels[0]}[desktop,viz]"
+            (
+              cd "$RUNNER_TEMP"
+              "$RUNNER_TEMP/manifoldx-$abi/bin/python" -c \
+                'import sys, sysconfig; from manifoldx import Engine, _core_native; assert bool(sysconfig.get_config_var("Py_GIL_DISABLED")) == (sys.argv[1] == "cp314t"); assert sys.argv[1] != "cp314t" or not sys._is_gil_enabled(); print(Engine, _core_native.__file__)' "$abi"
+              "$RUNNER_TEMP/manifoldx-$abi/bin/manifoldx" --help
+            )
+          done
+      - name: Install a virtual display and software Vulkan
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xauth libxkbcommon-x11-0 mesa-vulkan-drivers
+      - name: Run the four examples with the installed wheel
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          export MANIFOLDX_CORE=rust MANIFOLDX_DESKTOP_FRAMES=8 MANIFOLDX_ALLOW_SOFTWARE=1
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/desktop.XXXXXX")"
+          python="$RUNNER_TEMP/manifoldx-cp314t/bin/python"
+          mkdir release-example-reports
+          for entry in hello_world_scene:3 nbody_select:2080 sculpture_garden:9 rigid_bodies:194; do
+            name="${entry%:*}"
+            export MANIFOLDX_DESKTOP_REPORT="$RUNNER_TEMP/release-example-reports/$name.json"
+            timeout 120 xvfb-run -a "$python" "$GITHUB_WORKSPACE/examples/$name.py"
+            "$python" -c 'import json, os, sys; report = json.load(open(os.environ["MANIFOLDX_DESKTOP_REPORT"])); assert report["presented"] == 8; assert report["samples"]; assert all(s["instances"] == int(sys.argv[1]) for s in report["samples"]); assert report["python_frame_entries"] == 0; print(sys.argv[2], report["presented"], report["samples"][-1]["instances"])' "${entry#*:}" "$name"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-example-reports
+          path: ${{ runner.temp }}/release-example-reports/*.json
+          if-no-files-found: error
