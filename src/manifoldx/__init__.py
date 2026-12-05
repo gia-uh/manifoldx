@@ -23,6 +23,7 @@ from manifoldx.input import KeyEvent, PointerEvent, WheelEvent, ResizeEvent
 from manifoldx.rigid import Collider as Collider, RigidBody as RigidBody
 from manifoldx.resources import PBR as PBR
 from manifoldx.resources import cube, sphere, plane, basic, phong, standard
+from manifoldx.texture import Texture as Texture
 from manifoldx.assets import load_obj
 from manifoldx.textures import load_texture, texture_from_array, texture_from_svg, write_texture
 from manifoldx.skinning import MAX_JOINTS
@@ -137,6 +138,7 @@ __all__ = [
     "phong",
     "standard",
     "load_obj",
+    "Texture",
     "load_texture",
     "texture_from_array",
     "texture_from_svg",
