@@ -1,4 +1,4 @@
-use super::{contact, Body};
+use super::{contact, Body, Shape};
 use crate::ecs::EntityId;
 use glam::{DQuat, DVec3};
 use std::collections::HashMap;
@@ -74,6 +74,13 @@ impl Constraint {
     }
 }
 
+fn fast_sphere(b: &Body, dt: f64) -> bool {
+    matches!(b.collider.shape,Shape::Sphere{radius} if b.awake_dynamic() && dt*b.velocity.length()>radius)
+}
+fn fixed_box(b: &Body) -> bool {
+    b.inv_mass == 0.0 && matches!(b.collider.shape, Shape::Box { .. })
+}
+
 pub struct PhysicsWorld {
     gravity: DVec3,
     pub(super) dt: f64,
@@ -123,8 +130,7 @@ impl PhysicsWorld {
         self.entries.iter().map(|e| (e.entity, &e.body))
     }
 
-    fn collect_constraints(&mut self) {
-        let dt = self.dt;
+    fn collect_constraints(&mut self, dt: f64, frame_dt: f64) {
         self.bounds.clear();
         for (index, entry) in self.entries.iter().enumerate() {
             let b = &entry.body;
@@ -153,7 +159,7 @@ impl PhysicsWorld {
                 pairs.push((ia, ib));
             }
         }
-        self.wake_touching(&pairs);
+        self.wake_touching(&pairs, dt);
         self.constraints.clear();
         let mut points = Vec::with_capacity(4);
         for (ia, ib) in pairs {
@@ -165,7 +171,12 @@ impl PhysicsWorld {
             points.clear();
             let margin = (a.velocity - b.velocity).length() * dt + 0.001;
             contact::contacts(a, b, margin, &mut points);
+            let swept = (fast_sphere(a, frame_dt) && fixed_box(b))
+                || (fast_sphere(b, frame_dt) && fixed_box(a));
             for c in &points {
+                if swept && c.gap > 1e-7 {
+                    continue;
+                }
                 let ra = c.point - a.position;
                 let rb = c.point - b.position;
                 let vn = (b.velocity_at(rb) - a.velocity_at(ra)).dot(c.normal);
@@ -218,7 +229,7 @@ impl PhysicsWorld {
         }
     }
 
-    fn wake_touching(&mut self, pairs: &[(usize, usize)]) {
+    fn wake_touching(&mut self, pairs: &[(usize, usize)], dt: f64) {
         if !self.entries.iter().any(|e| e.body.sleeping) {
             return;
         }
@@ -257,22 +268,73 @@ impl PhysicsWorld {
                 }
                 let body = &mut self.entries[j].body;
                 body.sleeping = false;
-                body.velocity += self.gravity * self.dt;
+                body.velocity += self.gravity * dt;
                 frontier.push(j);
             }
         }
     }
 
+    fn first_impact(&self, dt: f64) -> Option<f64> {
+        let mut earliest = None;
+        for sphere in self
+            .entries
+            .iter()
+            .map(|e| &e.body)
+            .filter(|b| fast_sphere(b, dt))
+        {
+            let Shape::Sphere { radius } = sphere.collider.shape else {
+                unreachable!()
+            };
+            for other in self
+                .entries
+                .iter()
+                .map(|e| &e.body)
+                .filter(|b| fixed_box(b))
+            {
+                let Shape::Box { half } = other.collider.shape else {
+                    unreachable!()
+                };
+                let limit = earliest.unwrap_or(dt);
+                if let Some(t) = contact::sphere_box_toi(
+                    sphere.position,
+                    sphere.velocity + self.gravity * dt,
+                    radius,
+                    other,
+                    half,
+                    limit,
+                ) {
+                    earliest = Some(t);
+                }
+            }
+        }
+        earliest
+    }
+
     pub fn step(&mut self) {
+        let mut remaining = self.dt;
+        for _ in 0..8 {
+            let Some(toi) = self.first_impact(remaining) else {
+                break;
+            };
+            self.substep(toi);
+            remaining -= toi;
+            if remaining <= self.dt * 1e-9 {
+                return;
+            }
+        }
+        self.substep(remaining);
+    }
+
+    fn substep(&mut self, dt: f64) {
         if !self.entries.iter().any(|e| e.body.awake_dynamic()) {
             return;
         }
         for entry in &mut self.entries {
             if entry.body.awake_dynamic() {
-                entry.body.velocity += self.gravity * self.dt;
+                entry.body.velocity += self.gravity * dt;
             }
         }
-        self.collect_constraints();
+        self.collect_constraints(dt, self.dt);
         self.constraints.sort_by_key(|c| (c.a, c.b));
         self.cache.clear();
         let mut correction = vec![(DVec3::ZERO, DVec3::ZERO); self.entries.len()];
@@ -288,7 +350,7 @@ impl PhysicsWorld {
                 let (a, b) = (&mut left[c.a].body, &mut right[0].body);
                 c.solve(a, b);
                 let n = c.normal;
-                let target = ((-c.gap - 0.0005).max(0.0) * 0.20 / self.dt).min(1.0);
+                let target = ((-c.gap - 0.0005).max(0.0) * 0.20 / dt).min(1.0);
                 if target > 0.0 || c.correction > 0.0 {
                     let (va, wa) = correction[c.a];
                     let (vb, wb) = correction[c.b];
@@ -309,8 +371,8 @@ impl PhysicsWorld {
             if !b.awake_dynamic() {
                 continue;
             }
-            b.position += (b.velocity + linear) * self.dt;
-            b.orientation = (DQuat::from_scaled_axis((b.angular_velocity() + angular) * self.dt)
+            b.position += (b.velocity + linear) * dt;
+            b.orientation = (DQuat::from_scaled_axis((b.angular_velocity() + angular) * dt)
                 * b.orientation)
                 .normalize();
         }

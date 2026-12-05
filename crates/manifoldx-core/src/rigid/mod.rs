@@ -1,6 +1,8 @@
 //! Three-dimensional rigid bodies. World coordinates are metres; rotations use XYZW quaternions.
 mod boxes;
 mod contact;
+mod convex;
+mod patch;
 pub mod scene;
 mod solver;
 
@@ -264,6 +266,48 @@ mod tests {
             );
             let (_, _, height) = drop_ball(mass, 0.0);
             assert!((height - 0.25).abs() < 0.002, "height {height}");
+        }
+    }
+
+    #[test]
+    fn fast_sphere_bounces_at_the_surface_and_misses_the_rounded_corner() {
+        for (x, z, hit) in [(0.0, 0.0, true), (0.59, 0.59, false)] {
+            let mut world = PhysicsWorld::new(DVec3::ZERO, 1.0 / 120.0).unwrap();
+            world
+                .insert(
+                    EntityId::new(0, 1),
+                    body(
+                        Shape::Box {
+                            half: DVec3::new(0.5, 0.01, 0.5),
+                        },
+                        DVec3::ZERO,
+                        None,
+                        DVec3::ZERO,
+                        1.,
+                    ),
+                )
+                .unwrap();
+            world
+                .insert(
+                    EntityId::new(1, 1),
+                    body(
+                        Shape::Sphere { radius: 0.1 },
+                        DVec3::new(x, 1., z),
+                        Some(1.),
+                        DVec3::NEG_Y * 240.,
+                        1.,
+                    ),
+                )
+                .unwrap();
+            world.step();
+            let ball = world.bodies().nth(1).unwrap().1;
+            let (y, vy) = if hit { (1.22, 240.) } else { (-1., -240.) };
+            assert!((ball.position.y - y).abs() < 0.001, "y={}", ball.position.y);
+            assert!(
+                (ball.velocity.y - vy).abs() < 0.001,
+                "vy={}",
+                ball.velocity.y
+            );
         }
     }
 
