@@ -156,7 +156,10 @@ impl RigidScene {
                 break;
             }
             self.simulation.step();
-            self.debt = (self.debt - dt).max(0.);
+            self.debt -= dt;
+            if self.debt.abs() <= dt * 1e-10 {
+                self.debt = 0.0;
+            }
             for (id, b) in self.simulation.bodies() {
                 let r = self.records.get_mut(&id).unwrap();
                 r.previous = r.current;

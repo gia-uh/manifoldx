@@ -817,7 +817,7 @@ impl Loop {
         world: &mut Option<World>,
         control: &Control,
         frames: u64,
-        step: Duration,
+        step_seconds: f64,
         paced: bool,
         batches_per_frame: usize,
     ) -> Result<Report, String> {
@@ -829,7 +829,8 @@ impl Loop {
         }
         let mut previous = None;
         let mut scheduled = None;
-        let mut clock = FrameClock::new(step);
+        let mut clock = FrameClock::fixed(step_seconds);
+        let step = Duration::from_secs_f64(step_seconds);
         let mut cache = Cache::new();
         let mut due = Vec::with_capacity(self.systems.len());
         for _ in 0..frames {
@@ -1334,7 +1335,7 @@ impl FrameLoop {
             world: None,
             runner: None,
             scene: Arc::clone(&graphics.scene),
-            clock: FrameClock::new(Duration::from_secs_f64(1.0 / hz)),
+            clock: FrameClock::fixed(1.0 / hz),
             report: Report::default(),
             report_python_entries: 0,
             cache: Cache::new(),
@@ -1533,11 +1534,7 @@ impl FrameLoop {
             )
             .map_err(PyValueError::new_err)?;
         let mut world = Some(world);
-        let step = if freeze_clock {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64(1.0 / hz)
-        };
+        let step = if freeze_clock { 0.0 } else { 1.0 / hz };
         let bridge = bridge.map(|(reads, callback)| Bridge { reads, callback });
         let execution = py.detach(|| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

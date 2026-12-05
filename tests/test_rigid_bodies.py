@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import sys
+import subprocess
 
 import numpy as np
 import pytest
@@ -18,15 +19,22 @@ def test_asleep_is_an_initial_condition_on_an_independent_declaration():
 
 
 @pytest.mark.parametrize("inject", [False, True])
-def test_brick_wall_desktop(monkeypatch, inject):
+def test_brick_wall_desktop(inject):
     pytest.importorskip("manifoldx._core_native")
     if sys.platform.startswith("linux") and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
         pytest.skip("requires a window server")
+    frames = 32 if inject else 240
+    subprocess.run(
+        [sys.executable, __file__, "injected" if inject else "native"],
+        env={**os.environ, "MANIFOLDX_CORE": "rust", "MANIFOLDX_DESKTOP_FRAMES": str(frames)},
+        check=True, timeout=90,
+    )
+
+
+def _check_window(inject):
     from manifoldx._desktop import _NativeEngine
 
-    frames = 32 if inject else 240
-    monkeypatch.setenv("MANIFOLDX_CORE", "rust")
-    monkeypatch.setenv("MANIFOLDX_DESKTOP_FRAMES", str(frames))
+    frames = int(os.environ["MANIFOLDX_DESKTOP_FRAMES"])
     original_run = _NativeEngine.run
     before = []
     observed = []
@@ -39,7 +47,7 @@ def test_brick_wall_desktop(monkeypatch, inject):
             engine.on("frame")(lambda event: observed.append(event["frame"]))
         return original_run(engine, scene)
 
-    monkeypatch.setattr(_NativeEngine, "run", instrument)
+    _NativeEngine.run = instrument
     example = Path(__file__).resolve().parents[1] / "examples" / "rigid_bodies.py"
     engine = runpy.run_path(str(example))["engine"]
     try:
@@ -59,3 +67,7 @@ def test_brick_wall_desktop(monkeypatch, inject):
             assert after[130:193:2, 1].min() > 0.18
     finally:
         engine.close()
+
+
+if __name__ == "__main__":
+    _check_window(sys.argv[1] == "injected")
