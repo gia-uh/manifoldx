@@ -65,6 +65,7 @@ pub struct Body {
     inv_inertia: DVec3,
     momentum: DVec3,
     sleeping: bool,
+    rest_time: f64,
 }
 
 impl Body {
@@ -120,6 +121,7 @@ impl Body {
             inv_inertia,
             momentum,
             sleeping: false,
+            rest_time: 0.0,
         })
     }
 
@@ -383,6 +385,50 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_fixed_support_wakes_automatically_resting_bodies() {
+        let mut world = PhysicsWorld::new(DVec3::NEG_Y * 9.81, 1.0 / 120.0).unwrap();
+        let floor = EntityId::new(0, 1);
+        world
+            .insert(
+                floor,
+                body(
+                    Shape::Box {
+                        half: DVec3::new(12., 0.25, 12.),
+                    },
+                    DVec3::NEG_Y * 0.25,
+                    None,
+                    DVec3::ZERO,
+                    0.,
+                ),
+            )
+            .unwrap();
+        for (i, x) in [0., 4.].into_iter().enumerate() {
+            world
+                .insert(
+                    EntityId::new(i as u32 + 1, 1),
+                    body(
+                        Shape::Sphere { radius: 0.5 },
+                        DVec3::new(x, 0.5, 0.),
+                        Some(1.),
+                        DVec3::ZERO,
+                        0.,
+                    ),
+                )
+                .unwrap();
+        }
+        for _ in 0..180 {
+            world.step();
+        }
+        assert_eq!(world.bodies().filter(|(_, b)| b.is_sleeping()).count(), 2);
+        world.remove(floor);
+        world.step();
+        for (_, b) in world.bodies() {
+            assert!(!b.is_sleeping());
+            assert!(b.position.y < 0.5);
+        }
+    }
+
+    #[test]
     fn a_reused_slot_rejects_an_old_identity() {
         let mut w = PhysicsWorld::new(DVec3::ZERO, 1. / 60.).unwrap();
         let first = EntityId::new(2, 1);
@@ -420,6 +466,7 @@ mod wall_tests {
 
     fn check_wall(stagger: f64, dormant: bool) {
         let mut world = PhysicsWorld::new(DVec3::NEG_Y * 9.81, 1. / 120.).unwrap();
+        world.set_auto_sleep(dormant);
         let fixed = |half| Collider {
             shape: Shape::Box { half },
             friction: 0.7,

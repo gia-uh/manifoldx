@@ -81,7 +81,14 @@ fn fixed_box(b: &Body) -> bool {
     b.inv_mass == 0.0 && matches!(b.collider.shape, Shape::Box { .. })
 }
 
+struct SleepingIsland {
+    members: Vec<EntityId>,
+    supports: Vec<EntityId>,
+}
+
 pub struct PhysicsWorld {
+    auto_sleep: bool,
+    sleeping_islands: Vec<SleepingIsland>,
     gravity: DVec3,
     pub(super) dt: f64,
     entries: Vec<Entry>,
@@ -98,6 +105,8 @@ impl PhysicsWorld {
         Ok(Self {
             gravity,
             dt,
+            auto_sleep: true,
+            sleeping_islands: Vec::new(),
             entries: Vec::new(),
             bounds: Vec::new(),
             constraints: Vec::new(),
@@ -119,6 +128,18 @@ impl PhysicsWorld {
 
     pub fn remove(&mut self, entity: EntityId) -> bool {
         if let Some(i) = self.entries.iter().position(|e| e.entity == entity) {
+            self.sleeping_islands.retain(|group| {
+                if !group.members.contains(&entity) && !group.supports.contains(&entity) {
+                    return true;
+                }
+                for entry in &mut self.entries {
+                    if group.members.contains(&entry.entity) {
+                        entry.body.sleeping = false;
+                        entry.body.rest_time = 0.0;
+                    }
+                }
+                false
+            });
             self.entries.remove(i);
             self.cache.retain(|(a, b), _| *a != entity && *b != entity);
             return true;
@@ -251,6 +272,7 @@ impl PhysicsWorld {
             .map(|(i, _)| i)
             .collect();
         let mut points = Vec::with_capacity(4);
+        let mut awakened = Vec::new();
         while let Some(i) = frontier.pop() {
             for &j in &neighbors[i] {
                 if !self.entries[j].body.sleeping {
@@ -268,10 +290,103 @@ impl PhysicsWorld {
                 }
                 let body = &mut self.entries[j].body;
                 body.sleeping = false;
+                body.rest_time = 0.0;
                 body.velocity += self.gravity * dt;
                 frontier.push(j);
+                awakened.push(self.entries[j].entity);
             }
         }
+        if !awakened.is_empty() {
+            self.sleeping_islands
+                .retain(|g| !awakened.iter().any(|id| g.members.contains(id)));
+        }
+    }
+
+    pub fn set_auto_sleep(&mut self, enable: bool) {
+        self.auto_sleep = enable;
+        if !enable {
+            for group in self.sleeping_islands.drain(..) {
+                for e in &mut self.entries {
+                    if group.members.contains(&e.entity) {
+                        e.body.sleeping = false;
+                        e.body.rest_time = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn rest_islands(&mut self, dt: f64) {
+        if !self.auto_sleep {
+            return;
+        }
+        let count = self.entries.len();
+        let mut parent: Vec<_> = (0..count).collect();
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        let mut supported = vec![false; count];
+        for c in &self.constraints {
+            if c.gap > 0.001 {
+                continue;
+            }
+            supported[c.a] = true;
+            supported[c.b] = true;
+            if self.entries[c.a].body.inv_mass != 0.0 && self.entries[c.b].body.inv_mass != 0.0 {
+                let x = root(&mut parent, c.a);
+                let y = root(&mut parent, c.b);
+                parent[y] = x;
+            }
+        }
+        let mut ready = vec![true; count];
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            let b = &mut e.body;
+            if !b.awake_dynamic() {
+                continue;
+            }
+            let motion = b.velocity.length() + b.angular_velocity().length() * b.extent().length();
+            if motion < 0.035 && (supported[i] || self.gravity == DVec3::ZERO) {
+                b.rest_time += dt;
+            } else {
+                b.rest_time = 0.;
+            }
+            ready[root(&mut parent, i)] &= b.rest_time >= 0.5;
+        }
+        let mut groups = HashMap::<usize, SleepingIsland>::new();
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            let group = root(&mut parent, i);
+            if e.body.awake_dynamic() && ready[group] {
+                e.body.sleeping = true;
+                e.body.momentum = DVec3::ZERO;
+                e.body.velocity = DVec3::ZERO;
+                groups
+                    .entry(group)
+                    .or_insert_with(|| SleepingIsland {
+                        members: vec![],
+                        supports: vec![],
+                    })
+                    .members
+                    .push(e.entity);
+            }
+        }
+        for c in &self.constraints {
+            for (fixed, body) in [(c.a, c.b), (c.b, c.a)] {
+                if self.entries[fixed].body.inv_mass != 0.0 {
+                    continue;
+                }
+                if let Some(group) = groups.get_mut(&root(&mut parent, body)) {
+                    let id = self.entries[fixed].entity;
+                    if !group.supports.contains(&id) {
+                        group.supports.push(id);
+                    }
+                }
+            }
+        }
+        self.sleeping_islands.extend(groups.into_values());
     }
 
     fn first_impact(&self, dt: f64) -> Option<f64> {
@@ -386,5 +501,6 @@ impl PhysicsWorld {
                 tangent: c.tangent_impulse,
             });
         }
+        self.rest_islands(dt);
     }
 }
