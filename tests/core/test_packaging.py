@@ -44,7 +44,14 @@ def test_workspace_has_the_production_members_and_excludes_the_spikes():
 
 def test_core_has_no_python_dependency():
     core = _load("crates/manifoldx-core/Cargo.toml")
-    assert "dependencies" not in core
+    # The simulation uses glam for vector math. The locked math crate is
+    # standalone, so it cannot pull Python bindings in transitively.
+    assert set(core["dependencies"]) == {"glam"}
+    packages = _load("Cargo.lock")["package"]
+    (locked_core,) = [p for p in packages if p["name"] == "manifoldx-core"]
+    assert locked_core["dependencies"] == ["glam"]
+    (math_crate,) = [p for p in packages if p["name"] == "glam"]
+    assert not math_crate.get("dependencies")
 
 
 def test_extension_name_does_not_collide_with_the_spike_loader():
