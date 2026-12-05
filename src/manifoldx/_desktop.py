@@ -303,12 +303,18 @@ class _Scene:
                     raise TypeError(f"entity component {name!r} must be {kind.__name__}")
                 if isinstance(value, Mesh):
                     shape = value._geometry
+                    texture = getattr(value._material, "procedural", None)
                     if isinstance(shape, Geometry):
                         key = id(shape)
                         if key not in self._geometry:
                             self._geometry[key] = (shape, shape.to_geometry())
                         shape = self._geometry[key][1]
-                    components.append(Mesh(shape))
+                    elif hasattr(shape, "to_geometry"):
+                        key = (id(shape), id(texture))
+                        if key not in self._geometry:
+                            self._geometry[key] = (shape, shape.to_geometry(texture))
+                        shape = self._geometry[key][1]
+                    components.append(Mesh(shape, material=value._material))
                     if value._material is not None:
                         components.append(Material(value._material))
                 else:
@@ -317,7 +323,7 @@ class _Scene:
             self._owners[identity] = {name: fields[name] for name in provided}
             return identity
 
-        if not isinstance(geometry, Geometry):
+        if not (isinstance(geometry, Geometry) or hasattr(geometry, "to_geometry")):
             raise TypeError("scene.spawn requires an Entity or modeling geometry")
         components = [Mesh(geometry.to_geometry()), Transform(pos=position)]
         if color is not None:
@@ -1300,6 +1306,13 @@ class _NativeEngine:
             if baked is not None and not self._owns_texture(baked):
                 raise ValueError("baked texture array belongs to a different graphics owner")
             texture = material.albedo_map
+            procedural = getattr(material, "procedural", None)
+            if texture is None and procedural is not None and procedural.mode == "image":
+                from PIL import Image
+
+                texture = self._upload_native_albedo(
+                    Image.fromarray(procedural.image()).convert("RGBA"), None)
+                material.albedo_map = texture
             if texture is not None and not self._owns_texture(texture):
                 raise ValueError("albedo texture belongs to a different graphics owner")
             view_albedo = texture is not None and texture._native_view

@@ -148,6 +148,13 @@ class Mesh:
         """
         return replace(self, colors=np.ascontiguousarray(colors, dtype=np.float32))
 
+    def with_uvs(self, uvs: np.ndarray) -> "Mesh":
+        """Return a copy with per-vertex texture coordinates (N, 2)."""
+        uvs = np.asarray(uvs, dtype=np.float32)
+        if uvs.shape != (len(self.positions), 2):
+            raise ValueError(f"uvs must have shape ({len(self.positions)}, 2), got {uvs.shape}")
+        return replace(self, uvs=np.ascontiguousarray(uvs))
+
     def color_by(self, field, gradient) -> "Mesh":
         """Sample `field` at each vertex and map through `gradient` to per-vertex color."""
         return self.with_colors(gradient(field(self.positions)))
