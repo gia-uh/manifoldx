@@ -3,6 +3,16 @@ use crate::ecs::EntityId;
 use glam::{DQuat, DVec3};
 use std::collections::HashMap;
 
+/// Measurements for one complete fixed tick, including all swept-impact substeps.
+#[derive(Default)]
+pub struct StepProfile {
+    pub broad_ns: u128,
+    pub contacts_ns: u128,
+    pub solve_ns: u128,
+    pub candidates: usize,
+    pub contacts: usize,
+}
+
 struct Entry {
     entity: EntityId,
     body: Body,
@@ -151,7 +161,13 @@ impl PhysicsWorld {
         self.entries.iter().map(|e| (e.entity, &e.body))
     }
 
-    fn collect_constraints(&mut self, dt: f64, frame_dt: f64) {
+    fn collect_constraints<const MEASURE: bool>(
+        &mut self,
+        dt: f64,
+        frame_dt: f64,
+        profile: &mut StepProfile,
+    ) {
+        let start = MEASURE.then(std::time::Instant::now);
         self.bounds.clear();
         for (index, entry) in self.entries.iter().enumerate() {
             let b = &entry.body;
@@ -180,6 +196,11 @@ impl PhysicsWorld {
                 pairs.push((ia, ib));
             }
         }
+        if let Some(t) = start {
+            profile.broad_ns += t.elapsed().as_nanos();
+            profile.candidates += pairs.len();
+        }
+        let start = MEASURE.then(std::time::Instant::now);
         self.wake_touching(&pairs, dt);
         self.constraints.clear();
         let mut points = Vec::with_capacity(4);
@@ -247,6 +268,10 @@ impl PhysicsWorld {
                     }),
                 });
             }
+        }
+        if let Some(t) = start {
+            profile.contacts_ns += t.elapsed().as_nanos();
+            profile.contacts += self.constraints.len();
         }
     }
 
@@ -426,21 +451,29 @@ impl PhysicsWorld {
     }
 
     pub fn step(&mut self) {
+        self.advance::<false>(&mut StepProfile::default());
+    }
+    pub fn step_profiled(&mut self) -> StepProfile {
+        let mut profile = StepProfile::default();
+        self.advance::<true>(&mut profile);
+        profile
+    }
+    fn advance<const MEASURE: bool>(&mut self, profile: &mut StepProfile) {
         let mut remaining = self.dt;
         for _ in 0..8 {
             let Some(toi) = self.first_impact(remaining) else {
                 break;
             };
-            self.substep(toi);
+            self.substep::<MEASURE>(toi, profile);
             remaining -= toi;
             if remaining <= self.dt * 1e-9 {
                 return;
             }
         }
-        self.substep(remaining);
+        self.substep::<MEASURE>(remaining, profile);
     }
 
-    fn substep(&mut self, dt: f64) {
+    fn substep<const MEASURE: bool>(&mut self, dt: f64, profile: &mut StepProfile) {
         if !self.entries.iter().any(|e| e.body.awake_dynamic()) {
             return;
         }
@@ -449,7 +482,8 @@ impl PhysicsWorld {
                 entry.body.velocity += self.gravity * dt;
             }
         }
-        self.collect_constraints(dt, self.dt);
+        self.collect_constraints::<MEASURE>(dt, self.dt, profile);
+        let solve_start = MEASURE.then(std::time::Instant::now);
         self.constraints.sort_by_key(|c| (c.a, c.b));
         self.cache.clear();
         let mut correction = vec![(DVec3::ZERO, DVec3::ZERO); self.entries.len()];
@@ -480,6 +514,9 @@ impl PhysicsWorld {
                     correction[c.b].1 += b.inverse_inertia(c.rb.cross(j));
                 }
             }
+        }
+        if let Some(t) = solve_start {
+            profile.solve_ns += t.elapsed().as_nanos();
         }
         for (e, (linear, angular)) in self.entries.iter_mut().zip(correction) {
             let b = &mut e.body;

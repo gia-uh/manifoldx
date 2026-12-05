@@ -7,7 +7,7 @@ pub mod scene;
 mod solver;
 
 use glam::{DQuat, DVec3};
-pub use solver::PhysicsWorld;
+pub use solver::{PhysicsWorld, StepProfile};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Shape {
