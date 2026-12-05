@@ -1,11 +1,16 @@
 //! Fused frame ownership. The GIL is acquired only by explicit participants.
 use super::*;
 use manifoldx_core::clock::{conflicts, Cadence, FrameClock};
+use manifoldx_core::contact::{ContactFeed, ContactSnapshot};
 use manifoldx_core::ecs::{Compare, ComponentReadout, ComponentSchema, Scalar, Selection};
+use manifoldx_core::frame_probe::{self, Site};
 use manifoldx_core::kernel::Program;
-use manifoldx_core::runtime::{apply, Admission, Command, Control, Staged, MAX_COMMAND_BYTES};
+use manifoldx_core::runtime::{
+    apply, Admission, Command, Control, Runtime, Staged, VehicleController, MAX_COMMAND_BYTES,
+};
 use manifoldx_render::{
     desktop::{self, DesktopApplication, DesktopInfo, DesktopOptions, PresentedFrame},
+    gui::Pointer,
     resident::{PositionSpec, ResidentKernel},
     wgpu,
     winit::{
@@ -16,8 +21,11 @@ use manifoldx_render::{
     },
     FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
-use pyo3::types::{PyTracebackMethods, PyTuple};
-use std::collections::HashMap;
+use manifoldx_sdk::{ContactSample, FrameInput, FrameOutput, FramePolicyFn, FRAME_POLICY_NAME};
+use pyo3::types::{PyCapsule, PyTracebackMethods, PyTuple};
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
@@ -32,16 +40,12 @@ thread_local! {
 }
 
 /// Count synchronous Python attachments on the desktop owner thread.
-pub(crate) fn attach_frame_python<F, R>(call: F) -> R
-where
-    F: for<'py> FnOnce(Python<'py>) -> R,
-{
+pub(crate) fn count_desktop_python_entry() {
     DESKTOP_PYTHON_ENTRIES.with(|entries| {
         if let Some(count) = entries.get() {
             entries.set(Some(count + 1));
         }
     });
-    Python::attach(call)
 }
 
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -418,7 +422,8 @@ fn nanos(duration: Duration) -> u64 {
 
 fn call(callback: &Py<PyAny>, snapshot: Snapshot, access: &Access, state: &CallState) -> Completed {
     let start = Instant::now();
-    let batch = attach_frame_python(|py| {
+    let _entry = frame_probe::span(Site::Scheduler);
+    let batch = crate::attach_python(|py| {
         let snapshot = Bound::new(
             py,
             FrameSnapshot {
@@ -440,7 +445,7 @@ fn call(callback: &Py<PyAny>, snapshot: Snapshot, access: &Access, state: &CallS
         let batch = commands.get().live.lock().unwrap().take().unwrap();
         result.map(|_| batch)
     });
-    let batch = batch.map_err(|error| attach_frame_python(|_| error.to_string()));
+    let batch = batch.map_err(|error| crate::attach_python(|_| error.to_string()));
     Completed {
         batch,
         ns: nanos(start.elapsed()),
@@ -512,7 +517,7 @@ struct CallState {
 struct Worker {
     sender: Option<SyncSender<Job>>,
     receiver: Receiver<Completed>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Option<u64>>>,
     pending: Option<Revision>,
 }
 
@@ -520,6 +525,7 @@ impl Worker {
     fn new(callback: Py<PyAny>, access: Access, state: CallState) -> std::io::Result<Self> {
         let (sender, jobs) = mpsc::sync_channel::<Job>(1);
         let (results, receiver) = mpsc::sync_channel(1);
+        let probe = frame_probe::active();
         let thread = thread::Builder::new().spawn(move || {
             while let Ok(job) = jobs.recv() {
                 let result = call(&callback, job.snapshot, &access, &state);
@@ -528,7 +534,9 @@ impl Worker {
                 }
             }
             // Drop Python references while attached on this worker, never on the frame lane.
-            attach_frame_python(|py| callback.drop_ref(py));
+            let start = probe.then(Instant::now);
+            crate::attach_python(|py| callback.drop_ref(py));
+            start.map(|start| nanos(start.elapsed()))
         })?;
         Ok(Self {
             sender: Some(sender),
@@ -564,7 +572,9 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.sender.take();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if let Ok(Some(ns)) = frame_probe::join(thread) {
+                frame_probe::record(Site::WorkerCallbackRelease, ns);
+            }
         }
     }
 }
@@ -736,7 +746,8 @@ impl Bridge {
             .map(|(_, readout)| readout_bytes(readout))
             .sum();
         let start = Instant::now();
-        attach_frame_python(|py| {
+        let _entry = frame_probe::span(Site::Bridge);
+        crate::attach_python(|py| {
             let result = (|| -> PyResult<_> {
                 let snapshot = Bound::new(
                     py,
@@ -906,7 +917,8 @@ impl Loop {
                 // The application owns the World for this callback. Return it
                 // before any other system, even when Python raises.
                 *self.owner.lock().unwrap() = world.take();
-                let result = attach_frame_python(|py| {
+                let entry = frame_probe::span(Site::Scheduler);
+                let result = crate::attach_python(|py| {
                     let clock = (clock.tick(), clock.time(), clock.dt());
                     callback
                         .call1(py, (clock, py.None()))
@@ -919,6 +931,7 @@ impl Loop {
                             format!("{traceback}{error}")
                         })
                 });
+                drop(entry);
                 *world = self.owner.lock().unwrap().take();
                 result.map_err(|error| format!("{}: {error}", system.name))?;
                 system.ran = true;
@@ -1025,7 +1038,9 @@ impl Loop {
         for system in &mut self.systems {
             if let Work::Async(_, worker) = &mut system.work {
                 if let Some(thread) = worker.thread.take() {
-                    let _ = thread.join();
+                    if let Ok(Some(ns)) = frame_probe::join(thread) {
+                        frame_probe::record(Site::WorkerCallbackRelease, ns);
+                    }
                 }
                 drop(worker.receiver.try_recv());
             }
@@ -1220,11 +1235,12 @@ impl FrameLoop {
     ) -> PyResult<(Bound<'py, PyBytes>, Vec<Bound<'py, PyBytes>>)> {
         let (ids, readouts) = {
             let guard = self.owner.lock().unwrap();
-            let world = guard.as_ref().ok_or_else(|| {
-                PyRuntimeError::new_err("scene query requires the World owner")
-            })?;
+            let world = guard
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("scene query requires the World owner"))?;
             let ids = world.select_members(&columns).map_err(map_world_error)?;
-            let readouts = columns.into_iter()
+            let readouts = columns
+                .into_iter()
                 .map(|column| world.read_component(column, Some(&ids)))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_world_error)?;
@@ -1232,10 +1248,13 @@ impl FrameLoop {
         };
         let handles = handles_bytes(&ids);
         let mut bytes = handles.len();
-        let rows = readouts.iter().map(|readout| {
-            bytes += readout.data.byte_len();
-            PyBytes::new(py, &column_bytes(&readout.data))
-        }).collect();
+        let rows = readouts
+            .iter()
+            .map(|readout| {
+                bytes += readout.data.byte_len();
+                PyBytes::new(py, &column_bytes(&readout.data))
+            })
+            .collect();
         let mut counts = self.rows.lock().unwrap();
         counts.rows += (ids.len() * readouts.len()) as u64;
         counts.bytes += bytes as u64;
@@ -1243,7 +1262,7 @@ impl FrameLoop {
         Ok((PyBytes::new(py, &handles), rows))
     }
 
-    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false))]
+    #[pyo3(signature = (graphics, options, registrations, startup, keyboard, position, diagnostics, application=None, debug=false, pipelined=false, realtime=false, vehicle=None, vehicle_contact=None, native_only=false, frame_policy=None, vehicle_parts=None, feedback=None, gui_feed=None, cut_feed=None, recenter=None, vehicle_feed=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_desktop<'py>(
         &self,
@@ -1259,6 +1278,16 @@ impl FrameLoop {
         debug: bool,
         pipelined: bool,
         realtime: bool,
+        vehicle: Option<DesktopVehicleInput>,
+        vehicle_contact: Option<(Py<crate::contact::PyContactFeed>, f64, f64)>,
+        native_only: bool,
+        frame_policy: Option<(Bound<'py, PyCapsule>, Vec<String>)>,
+        vehicle_parts: Option<Vec<DesktopPartInput>>,
+        feedback: Option<Py<DesktopFeedback>>,
+        gui_feed: Option<Py<crate::gui::DesktopGuiFeed>>,
+        cut_feed: Option<Py<crate::cut::DesktopCutFeed>>,
+        recenter: Option<f64>,
+        vehicle_feed: Option<Py<DesktopVehicleFeed>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if thread::current().id() != self.owner_thread {
             return Err(PyRuntimeError::new_err("run on the World owner thread"));
@@ -1288,6 +1317,13 @@ impl FrameLoop {
                 "desktop diagnostics require a frame limit",
             ));
         }
+        if recenter.is_some_and(|radius| {
+            !radius.is_finite() || radius <= 0.0 || !native_only || position.is_some()
+        }) {
+            return Err(PyValueError::new_err(
+                "recentering requires a native-only desktop without a resident position binding",
+            ));
+        }
         let position =
             position.map(
                 |(column, width, offset, kernel_version, writes, wgsl)| PositionSpec {
@@ -1311,7 +1347,7 @@ impl FrameLoop {
             _ => {
                 return Err(PyValueError::new_err(
                     "present must be fifo, mailbox or immediate",
-                ))
+                ));
             }
         };
         let registrations = registrations
@@ -1319,8 +1355,124 @@ impl FrameLoop {
             .map(|item| prepare(py, item))
             .collect::<PyResult<Vec<_>>>()?;
         *self.metrics.lock().unwrap() = None;
+        if native_only
+            && (application.is_some()
+                || keyboard.is_some()
+                || registrations.iter().any(|(_, rate, _, _, participant)| {
+                    rate.is_none() && !matches!(participant, Participant::Kernel(..))
+                }))
+        {
+            return Err(PyValueError::new_err(
+                "native-only desktop cannot use synchronous Python hooks",
+            ));
+        }
+        if vehicle_feed.is_some() && (!native_only || vehicle.is_some() || frame_policy.is_none()) {
+            return Err(PyValueError::new_err(
+                "vehicle rig updates require a native policy and no static binding",
+            ));
+        }
+        if vehicle.is_none() && (vehicle_contact.is_some() || vehicle_parts.is_some()) {
+            return Err(PyValueError::new_err(
+                "vehicle contact and parts require a vehicle binding",
+            ));
+        }
+        let contact = vehicle_contact
+            .map(|(feed, radius, grip)| {
+                if !(radius.is_finite() && radius > 0.0 && grip.is_finite() && grip >= 0.0) {
+                    return Err(PyValueError::new_err(
+                        "invalid vehicle contact radius or grip",
+                    ));
+                }
+                Ok(DesktopVehicleContact {
+                    feed: Arc::clone(&feed.get().0),
+                    loaded: None,
+                    radius,
+                    grip,
+                })
+            })
+            .transpose()?;
+        let frame_policy = frame_policy
+            .map(|(capsule, keys)| NativeFramePolicy::new(capsule, keys))
+            .transpose()?;
+        let vehicle = vehicle
+            .map(|(owner, handles, keymap, scale, limit)| {
+                let handles = handles.bind(py);
+                let ids = decode_handles_limited(py, handles, Some((1, 16)))?;
+                if ids.len() != 1
+                    || scale
+                        .iter()
+                        .any(|value| !value.is_finite() || *value <= 0.0)
+                {
+                    return Err(PyValueError::new_err(
+                        "vehicle display requires one entity and positive scale",
+                    ));
+                }
+                let max_steps = NonZeroU32::new(limit)
+                    .filter(|steps| steps.get() <= 120)
+                    .ok_or_else(|| {
+                        PyValueError::new_err("vehicle substep budget must be in 1..=120")
+                    })?;
+                let inputs = vehicle_parts.unwrap_or_default();
+                if inputs.len() > 128 {
+                    return Err(PyValueError::new_err(
+                        "vehicle has more than 128 desktop parts",
+                    ));
+                }
+                let mut targets = HashSet::from([ids[0]]);
+                let mut parts = Vec::with_capacity(inputs.len());
+                for (id, offset, wheel, scale) in inputs {
+                    let ids = decode_handles_limited(py, id.bind(py), Some((1, 16)))?;
+                    if ids.len() != 1
+                        || !targets.insert(ids[0])
+                        || offset.iter().any(|value| !value.is_finite())
+                        || scale
+                            .iter()
+                            .any(|value| !value.is_finite() || *value <= 0.0)
+                        || wheel
+                            .as_ref()
+                            .is_some_and(|(_, pivot)| pivot.iter().any(|value| !value.is_finite()))
+                    {
+                        return Err(PyValueError::new_err(
+                            "invalid or duplicate desktop vehicle part",
+                        ));
+                    }
+                    parts.push(DesktopVehiclePart {
+                        target: ids[0],
+                        offset,
+                        wheel,
+                        scale,
+                    });
+                }
+                let runtime = owner.get().take_for_desktop()?;
+                Ok(DesktopVehicle {
+                    owner,
+                    runtime: Some(runtime),
+                    controller: VehicleController::new(max_steps),
+                    target: ids[0],
+                    parts,
+                    transform: None,
+                    scale,
+                    keymap,
+                    pressed: HashSet::new(),
+                    contact,
+                    relocation_complete: 0,
+                    pending_relocation: None,
+                })
+            })
+            .transpose()?;
         let mut frames = WindowFrames {
             owner: self,
+            native_only,
+            frame_policy,
+            feedback: feedback.map(|feed| Arc::clone(&feed.get().state)),
+            gui_feed: gui_feed.map(|feed| Arc::clone(&feed.get().latest)),
+            cut_feed: cut_feed.map(|feed| Arc::clone(&feed.get().mailbox)),
+            line_feed: graphics.hosted_lines.get().cloned(),
+            recenter,
+            vehicle,
+            vehicle_feed: vehicle_feed.map(|feed| Arc::clone(&feed.get().state)),
+            vehicle_cell: None,
+            retired_vehicle: None,
             registrations: Some(registrations),
             startup,
             keyboard,
@@ -1365,13 +1517,25 @@ impl FrameLoop {
                 .map(|(width, height)| PhysicalSize::new(width, height)),
             presented: Some(graphics.presented()),
         };
+        let probe_limit = if std::env::var_os("MANIFOLDX_FRAME_PROBE").is_some() {
+            Some(
+                frame_limit
+                    .ok_or_else(|| PyValueError::new_err("frame probe requires a frame limit"))?,
+            )
+        } else {
+            None
+        };
+        let session = probe_limit.map(|limit| frame_probe::Session::start(limit as usize));
         let (presented, gpu_ns, gpu_state, diagnostic) = py.detach(|| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 desktop::run_desktop(options, &mut frames)
             }));
             let entries = DESKTOP_PYTHON_ENTRIES.with(|counter| counter.replace(None));
             frames.report_python_entries = entries.unwrap_or(0);
-            frames.finish();
+            {
+                let _teardown = frame_probe::span(Site::Teardown);
+                frames.finish();
+            }
             let (presented, gpu_ns, gpu_state) = result
                 .map_err(|_| PyRuntimeError::new_err("native desktop frame loop panicked"))?
                 .map_err(graphics::render_error)?;
@@ -1395,7 +1559,7 @@ impl FrameLoop {
         result.set_item("python_frame_entries", frames.report_python_entries)?;
         result.set_item("system_commands", frames.report.system_commands)?;
         result.set_item("snapshot_bytes", frames.report.snapshot_bytes)?;
-        if let Some((info, adapter)) = frames.display {
+        if let Some((info, adapter)) = &frames.display {
             let monitors: Vec<_> = info
                 .monitors
                 .iter()
@@ -1449,6 +1613,14 @@ impl FrameLoop {
             })
             .collect::<PyResult<_>>()?;
         result.set_item("samples", samples)?;
+        result.set_item(
+            "display_timing",
+            (
+                "unavailable",
+                "wgpu surface API exposes no display timestamp",
+            ),
+        )?;
+
         if let Some(resident) = &frames.resident {
             let stats = &resident.stats;
             let gpu = PyDict::new(py);
@@ -1474,6 +1646,26 @@ impl FrameLoop {
                 gpu.set_item("diagnostic_bytes", 0)?;
             }
             result.set_item("resident", gpu)?;
+        }
+        {
+            let _release = frame_probe::span(Site::CallbackRelease);
+            drop(frames);
+        }
+        if let Some(session) = session {
+            let probe = session.finish();
+            let summary = PyDict::new(py);
+            let sites: Vec<_> = Site::ALL.iter().map(|site| format!("{site:?}")).collect();
+            let counts = |rows: frame_probe::Counts| rows.map(|row| (row.calls, row.wall_ns));
+            summary.set_item("sites", sites)?;
+            summary.set_item("startup", counts(probe.startup))?;
+            summary.set_item("tail", counts(probe.tail))?;
+            let rows: Vec<_> = probe
+                .frames
+                .into_iter()
+                .map(|(sequence, row)| (sequence, counts(row)))
+                .collect();
+            summary.set_item("frames", rows)?;
+            result.set_item("frame_probe", summary)?;
         }
         Ok(result)
     }
@@ -1671,8 +1863,632 @@ type DesktopDiagnostics = (bool, bool, bool, Option<(u32, u32)>);
 type ApplicationInput = (Py<PyAny>, Py<PyAny>);
 type WindowInput = (&'static str, String, [f64; 4], u16, Vec<&'static str>);
 
+type DesktopVehicleInput = (
+    Py<crate::vehicles::PyVehicleRuntime>,
+    Py<PyAny>,
+    [Vec<String>; 5],
+    [f32; 3],
+    u32,
+);
+
+struct NativeFramePolicy {
+    _capsule: Py<PyCapsule>,
+    function: FramePolicyFn,
+    context: usize,
+    buttons: HashMap<String, u64>,
+    input: FrameInput,
+}
+
+unsafe extern "C" fn native_frame_contact(
+    context: usize,
+    x: f64,
+    z: f64,
+    near: f64,
+    above: f64,
+    output: *mut ContactSample,
+) {
+    // The desktop owner pins the snapshot until the application policy returns.
+    let (Some(contact), Some(output)) = (
+        unsafe { (context as *const ContactSnapshot).as_ref() },
+        unsafe { output.as_mut() },
+    ) else {
+        return;
+    };
+    *output = ContactSample::default();
+    if let Ok(height) = contact.height(x, z, Some(near)) {
+        if height.is_finite() {
+            output.flags |= 1;
+            output.height = height;
+        }
+    }
+    if let Ok(Some(roof)) = contact.roof(x, z, above) {
+        output.flags |= 2;
+        output.roof = roof;
+    }
+}
+
+impl NativeFramePolicy {
+    fn new(capsule: Bound<'_, PyCapsule>, keys: Vec<String>) -> PyResult<Self> {
+        if keys.len() > u64::BITS as usize || keys.iter().any(String::is_empty) {
+            return Err(PyValueError::new_err(
+                "native frame policy needs at most 64 named buttons",
+            ));
+        }
+        let count = keys.len();
+        let buttons: HashMap<_, _> = keys
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| (key, 1 << index))
+            .collect();
+        if buttons.len() != count {
+            return Err(PyValueError::new_err(
+                "duplicate native frame policy button",
+            ));
+        }
+        let pointer = capsule
+            .pointer_checked(Some(FRAME_POLICY_NAME))
+            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v7"))?;
+        let context = capsule.context()? as usize;
+        Ok(Self {
+            function: unsafe {
+                std::mem::transmute::<*mut std::ffi::c_void, FramePolicyFn>(pointer.as_ptr())
+            },
+            _capsule: capsule.unbind(),
+            context,
+            buttons,
+            input: FrameInput::default(),
+        })
+    }
+
+    fn event(&mut self, kind: &str, key: &str, data: [f64; 4], button: u16) {
+        if kind == "focus_lost" {
+            self.input.held = 0;
+            self.input.pressed = 0;
+        }
+        let button = match kind {
+            "key_down" | "key_up" => self.buttons.get(key).copied(),
+            "pointer_down" | "pointer_up" => self.buttons.get(&format!("Mouse{button}")).copied(),
+            _ => None,
+        };
+        if let Some(bit) = button {
+            if matches!(kind, "key_down" | "pointer_down") {
+                self.input.pressed |= bit & !self.input.held;
+                self.input.held |= bit;
+            } else {
+                self.input.held &= !bit;
+            }
+        }
+        if kind == "pointer_move" {
+            self.input.pointer = [data[0], data[1]];
+            self.input.pointer_delta[0] += data[2];
+            self.input.pointer_delta[1] += data[3];
+        } else if kind == "wheel" {
+            self.input.pointer = [data[0], data[1]];
+            self.input.wheel[0] += data[2];
+            self.input.wheel[1] += data[3];
+        }
+    }
+
+    fn step(
+        &mut self,
+        clock: &FrameClock,
+        size: [u32; 2],
+        dpi: f64,
+        origin: [f64; 2],
+        vehicle: Option<&DesktopVehicle>,
+        action_ack: u64,
+    ) -> Result<FrameOutput, RenderError> {
+        self.input.tick = clock.tick();
+        self.input.dt = clock.dt();
+        self.input.size = size;
+        self.input.dpi = dpi;
+        self.input.scene_origin = origin;
+        self.input.action_ack = action_ack;
+        self.input.vehicle_present = 0;
+        self.input.relocation_complete = vehicle.map_or(0, |vehicle| vehicle.relocation_complete);
+        if let Some((position, rotation, velocity, _, _, ground)) = vehicle
+            .and_then(|vehicle| vehicle.runtime.as_ref())
+            .and_then(Runtime::vehicle_motion)
+        {
+            self.input.vehicle_present = 1;
+            self.input.vehicle_position = position;
+            self.input.vehicle_rotation = rotation;
+            self.input.vehicle_velocity = velocity;
+            self.input.vehicle_ground_height = ground;
+        }
+        if let Some((_, snapshot)) = vehicle
+            .and_then(|vehicle| vehicle.contact.as_ref())
+            .and_then(|contact| contact.loaded.as_ref())
+        {
+            self.input.contact_context = Arc::as_ptr(snapshot) as usize;
+            self.input.contact_query = Some(native_frame_contact);
+        }
+        let mut output = FrameOutput::default();
+        // Registration validated the capsule name, and the capsule outlives the policy.
+        let status = unsafe {
+            (self.function)(
+                self.context as *mut std::ffi::c_void,
+                &self.input,
+                &mut output,
+            )
+        };
+        self.input.contact_context = 0;
+        self.input.contact_query = None;
+        self.input.pressed = 0;
+        self.input.gui_click_present = 0;
+        self.input.pointer_delta = [0.0; 2];
+        self.input.wheel = [0.0; 2];
+        if status != 0
+            || output.drive > 1
+            || output.set_camera > 1
+            || output.set_gui_page > 1
+            || output.set_terrain_focus > 1
+            || (output.action_id != 0 && !output.action_data.iter().all(|arg| arg.is_finite()))
+            || (output.view_tag != 0 && !output.view_data.iter().all(|arg| arg.is_finite()))
+        {
+            return Err(RenderError::Window(format!(
+                "invalid native frame policy output (status {status})"
+            )));
+        }
+        Ok(output)
+    }
+}
+
+struct DesktopVehicleContact {
+    feed: Arc<ContactFeed>,
+    loaded: Option<(u64, Arc<ContactSnapshot>)>,
+    radius: f64,
+    grip: f64,
+}
+
+impl DesktopVehicleContact {
+    fn ready(
+        &mut self,
+        runtime: &mut Runtime,
+        controller: &mut VehicleController,
+    ) -> Result<bool, String> {
+        let ([x, _, z], _) = runtime.vehicle_pose().unwrap();
+        self.prepare(runtime, controller, x, z)
+    }
+
+    fn prepare(
+        &mut self,
+        runtime: &mut Runtime,
+        controller: &mut VehicleController,
+        x: f64,
+        z: f64,
+    ) -> Result<bool, String> {
+        if let Some((version, snapshot)) = self
+            .feed
+            .newer_than(self.loaded.as_ref().map(|(version, _)| *version))
+        {
+            if snapshot.covers(x, z, self.radius) {
+                let ground = manifoldx_core::vehicles::Ground::contact_snapshot(
+                    Arc::clone(&snapshot),
+                    self.grip,
+                )?;
+                controller.replace_ground(runtime, ground)?;
+                self.loaded = Some((version, snapshot));
+            }
+        }
+        Ok(self
+            .loaded
+            .as_ref()
+            .is_some_and(|(_, snapshot)| snapshot.covers(x, z, self.radius)))
+    }
+}
+
+type DesktopPartInput = (Py<PyAny>, [f64; 3], Option<(usize, [f64; 3])>, [f32; 3]);
+
+struct DesktopVehiclePart {
+    target: EntityId,
+    offset: [f64; 3],
+    wheel: Option<(usize, [f64; 3])>,
+    scale: [f32; 3],
+}
+
+struct DesktopVehicle {
+    owner: Py<crate::vehicles::PyVehicleRuntime>,
+    runtime: Option<Runtime>,
+    controller: VehicleController,
+    target: EntityId,
+    parts: Vec<DesktopVehiclePart>,
+    transform: Option<usize>,
+    scale: [f32; 3],
+    // Left, right, throttle, brake, handbrake. The application supplies the bindings.
+    keymap: [Vec<String>; 5],
+    pressed: HashSet<String>,
+    contact: Option<DesktopVehicleContact>,
+    relocation_complete: u64,
+    pending_relocation: Option<(u64, [f64; 2])>,
+}
+
+impl DesktopVehicle {
+    fn start(&mut self, world: &World) -> Result<(), RenderError> {
+        let column = world
+            .component_index("Transform")
+            .filter(|&index| {
+                world.schema(index).is_some_and(|schema| {
+                    schema.width == 10 && schema.element == manifoldx_core::ecs::ElementType::F32
+                })
+            })
+            .filter(|&index| matches!(world.is_member(index, self.target), Ok(true)))
+            .ok_or_else(|| {
+                RenderError::Window("vehicle display entity needs a Transform".into())
+            })?;
+        let runtime = self.runtime.as_ref().unwrap();
+        if self.parts.iter().any(|part| {
+            !matches!(world.is_member(column, part.target), Ok(true))
+                || runtime
+                    .vehicle_model_part_pose(part.offset, part.wheel)
+                    .is_none()
+        }) {
+            return Err(RenderError::Window(
+                "desktop vehicle part needs a valid wheel and Transform".into(),
+            ));
+        }
+        self.transform = Some(column);
+        Ok(())
+    }
+
+    fn relocate(&mut self, policy: Option<&FrameOutput>) -> Result<bool, String> {
+        self.pending_relocation = None;
+        let Some(policy) = policy.filter(|policy| policy.relocate > self.relocation_complete)
+        else {
+            return Ok(false);
+        };
+        let [x, z, near, yaw] = policy.relocation;
+        if !x.is_finite() || !z.is_finite() || near.is_infinite() || !yaw.is_finite() {
+            return Err("invalid native vehicle relocation".into());
+        }
+        let runtime = self.runtime.as_mut().unwrap();
+        let height = if let Some(contact) = &mut self.contact {
+            if contact.prepare(runtime, &mut self.controller, x, z)? {
+                contact
+                    .loaded
+                    .as_ref()
+                    .and_then(|(_, snapshot)| snapshot.height(x, z, Some(near)).ok())
+            } else {
+                None
+            }
+        } else {
+            runtime.vehicle_ground_height(x, z, near)
+        };
+        if let Some(height) = height {
+            self.controller.relocate(runtime, [x, height, z], yaw)?;
+            self.relocation_complete = policy.relocate;
+        } else {
+            self.pending_relocation = Some((policy.relocate, [x, z]));
+        }
+        Ok(true)
+    }
+
+    fn update(
+        &mut self,
+        world: &mut World,
+        dt: Duration,
+        [ox, oz]: [f64; 2],
+        policy: Option<&FrameOutput>,
+    ) -> Result<(), RenderError> {
+        let controls = if let Some(policy) = policy {
+            let [steer, throttle, brake, handbrake] = policy.controls;
+            manifoldx_core::vehicles::Controls::new(steer, throttle, brake, handbrake)
+                .map_err(RenderError::Window)?
+        } else {
+            let [left, right, throttle, brake, handbrake] = self
+                .keymap
+                .each_ref()
+                .map(|keys| f64::from(u8::from(keys.iter().any(|key| self.pressed.contains(key)))));
+            manifoldx_core::vehicles::Controls {
+                steer: right - left,
+                throttle,
+                brake,
+                handbrake,
+            }
+        };
+        let relocating = self.relocate(policy).map_err(RenderError::Window)?;
+        let runtime = self.runtime.as_mut().unwrap();
+        let ready = match self.contact.as_mut() {
+            Some(contact) => contact
+                .ready(runtime, &mut self.controller)
+                .map_err(RenderError::Window)?,
+            None => true,
+        };
+        if ready && !relocating && policy.is_none_or(|policy| policy.drive != 0) {
+            self.controller
+                .update(runtime, controls, dt)
+                .map_err(RenderError::Window)?;
+        } else {
+            self.controller.pause();
+        }
+        let (position, rotation) = runtime.vehicle_pose().unwrap();
+        let mut targets = Vec::with_capacity(self.parts.len() + 1);
+        let mut rows = Vec::with_capacity((self.parts.len() + 1) * 10);
+        let mut append = |target, [x, y, z]: [f64; 3], rotation, scale| {
+            targets.push(target);
+            rows.extend(
+                [x - ox, y, z - oz]
+                    .into_iter()
+                    .chain(rotation)
+                    .map(|value| value as f32),
+            );
+            rows.extend(scale);
+        };
+        append(self.target, position, rotation, self.scale);
+        for part in &self.parts {
+            let (position, rotation) = runtime
+                .vehicle_model_part_pose(part.offset, part.wheel)
+                .expect("desktop vehicle part validated at startup");
+            append(part.target, position, rotation, part.scale);
+        }
+        world
+            .update_rows(self.transform.unwrap(), &targets, ColumnData::F32(rows))
+            .map(|_| ())
+            .map_err(|error| RenderError::Window(error.to_string()))
+    }
+}
+
+impl Drop for DesktopVehicle {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            self.owner.get().return_from_desktop(runtime);
+        }
+    }
+}
+
+type StreamedRig = (crate::stream_cells::CellKey, u64);
+type RigPart = ([f64; 3], Option<(usize, [f64; 3])>, [f32; 3]);
+
+struct PendingRig {
+    sequence: u64,
+    cell: StreamedRig,
+    owner: Option<Py<crate::vehicles::PyVehicleRuntime>>,
+    runtime: Option<Runtime>,
+    parts: Vec<RigPart>,
+    limit: NonZeroU32,
+    contact: Option<DesktopVehicleContact>,
+}
+
+impl Drop for PendingRig {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            self.owner
+                .as_ref()
+                .unwrap()
+                .get()
+                .return_from_desktop(runtime);
+        }
+    }
+}
+
+#[derive(Default)]
+struct VehicleFeedState {
+    pending: Mutex<Option<PendingRig>>,
+    installed: AtomicU64,
+}
+
+#[pyclass(
+    name = "_DesktopVehicleFeed",
+    module = "manifoldx._core_native",
+    frozen
+)]
+struct DesktopVehicleFeed {
+    state: Arc<VehicleFeedState>,
+}
+
+#[pymethods]
+impl DesktopVehicleFeed {
+    #[new]
+    fn new() -> Self {
+        Self {
+            state: Arc::new(VehicleFeedState::default()),
+        }
+    }
+
+    /// Admit a Runtime with a prepared scene cell. The cell contains one entity per
+    /// declared part followed by an invisible Transform for the chassis centre.
+    #[pyo3(signature = (sequence, owner, cell, parts, limit, contact=None))]
+    fn publish(
+        &self,
+        sequence: u64,
+        owner: Py<crate::vehicles::PyVehicleRuntime>,
+        cell: StreamedRig,
+        parts: Vec<RigPart>,
+        limit: u32,
+        contact: Option<(Py<crate::contact::PyContactFeed>, f64, f64)>,
+    ) -> PyResult<bool> {
+        let limit = NonZeroU32::new(limit)
+            .filter(|limit| limit.get() <= 120)
+            .ok_or_else(|| PyValueError::new_err("vehicle substep budget must be in 1..=120"))?;
+        if parts.len() > 128
+            || parts.iter().any(|(offset, wheel, scale)| {
+                !offset.iter().all(|value| value.is_finite())
+                    || wheel
+                        .as_ref()
+                        .is_some_and(|(_, pivot)| !pivot.iter().all(|value| value.is_finite()))
+                    || !scale.iter().all(|value| value.is_finite() && *value > 0.0)
+            })
+        {
+            return Err(PyValueError::new_err("invalid streamed vehicle parts"));
+        }
+        let contact = contact
+            .map(|(feed, radius, grip)| {
+                if !(radius.is_finite() && radius > 0.0 && grip.is_finite() && grip >= 0.0) {
+                    return Err(PyValueError::new_err(
+                        "invalid vehicle contact radius or grip",
+                    ));
+                }
+                Ok(DesktopVehicleContact {
+                    feed: Arc::clone(&feed.get().0),
+                    loaded: None,
+                    radius,
+                    grip,
+                })
+            })
+            .transpose()?;
+        let mut pending = self.state.pending.lock().unwrap();
+        if pending.is_some() || sequence <= self.state.installed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let runtime = owner.get().take_for_desktop()?;
+        *pending = Some(PendingRig {
+            sequence,
+            cell,
+            owner: Some(owner),
+            runtime: Some(runtime),
+            parts,
+            limit,
+            contact,
+        });
+        Ok(true)
+    }
+
+    fn installed(&self) -> u64 {
+        self.state.installed.load(Ordering::Acquire)
+    }
+}
+
+type VehicleMotion = ([f64; 3], [f64; 4], [f64; 3], i32, f64, f64);
+type FrameObservation = (
+    u64,
+    [f64; 3],
+    [f64; 3],
+    [u32; 2],
+    Option<VehicleMotion>,
+    Option<(u64, [f64; 2])>,
+);
+
+type ApplicationAction = (u64, u32, [f64; 4]);
+type ViewObservation = (
+    u64,
+    [f64; 3],
+    [f64; 3],
+    [u32; 2],
+    [f64; 2],
+    Option<[f64; 5]>,
+    Option<(u32, [f64; 5])>,
+);
+
+type VehicleObservation = (
+    u64,
+    f64,
+    [f64; 2],
+    [u32; 2],
+    u32,
+    u64,
+    VehicleMotion,
+    [bool; 4],
+);
+
+struct FeedbackSample {
+    frame: FrameObservation,
+    view: ViewObservation,
+    vehicle: Option<VehicleObservation>,
+}
+
+#[derive(Default)]
+struct FeedbackState {
+    sample: Mutex<Option<FeedbackSample>>,
+    action: Mutex<Option<ApplicationAction>>,
+    acknowledgement: AtomicU64,
+}
+
+impl FeedbackState {
+    fn publish_action(&self, output: &FrameOutput) {
+        let id = output.action_id;
+        let Ok(mut action) = self.action.try_lock() else {
+            return;
+        };
+        if action.is_none() && id > self.acknowledgement.load(Ordering::Acquire) {
+            *action = Some((id, output.action_kind, output.action_data));
+        }
+    }
+}
+
+#[pyclass(name = "_DesktopFeedback", module = "manifoldx._core_native", frozen)]
+struct DesktopFeedback {
+    state: Arc<FeedbackState>,
+}
+
+#[pymethods]
+impl DesktopFeedback {
+    #[new]
+    fn new() -> Self {
+        Self {
+            state: Arc::new(FeedbackState::default()),
+        }
+    }
+
+    /// Latest complete tick, camera eye and target in world coordinates,
+    /// viewport size, and optional vehicle position, rotation, velocity,
+    /// gearbox, RPM and wheel ground height, followed by any pending relocation.
+    /// Called by asynchronous readers.
+    fn latest(&self, py: Python<'_>, after: Option<u64>) -> Option<FrameObservation> {
+        py.detach(|| {
+            self.state
+                .sample
+                .lock()
+                .ok()
+                .and_then(|sample| sample.as_ref().map(|sample| sample.frame))
+                .filter(|sample| after.is_none_or(|tick| sample.0 > tick))
+        })
+    }
+
+    /// Frame, world eye and target, viewport, origin, terrain focus and application view.
+    fn latest_view(&self, py: Python<'_>, after: Option<u64>) -> Option<ViewObservation> {
+        py.detach(|| {
+            self.state
+                .sample
+                .lock()
+                .ok()
+                .and_then(|sample| sample.as_ref().map(|sample| sample.view))
+                .filter(|sample| after.is_none_or(|tick| sample.0 > tick))
+        })
+    }
+
+    /// Frame, time, world origin, viewport, view tag, completed relocation, motion and assist lamps.
+    fn latest_vehicle(&self, py: Python<'_>, after: Option<u64>) -> Option<VehicleObservation> {
+        py.detach(|| {
+            self.state
+                .sample
+                .lock()
+                .ok()
+                .and_then(|sample| sample.as_ref().and_then(|sample| sample.vehicle))
+                .filter(|sample| after.is_none_or(|tick| sample.0 > tick))
+        })
+    }
+
+    /// The action persists until an asynchronous consumer acknowledges it.
+    fn pending_action(&self) -> Option<ApplicationAction> {
+        self.state.action.lock().ok().and_then(|action| *action)
+    }
+
+    fn acknowledge_action(&self, id: u64) -> bool {
+        let Ok(mut action) = self.state.action.lock() else {
+            return false;
+        };
+        if !action.is_some_and(|(current, _, _)| current == id) {
+            return false;
+        }
+        self.state.acknowledgement.store(id, Ordering::Release);
+        *action = None;
+        true
+    }
+}
+
 struct WindowFrames<'a> {
     owner: &'a FrameLoop,
+    native_only: bool,
+    frame_policy: Option<NativeFramePolicy>,
+    feedback: Option<Arc<FeedbackState>>,
+    gui_feed: Option<Arc<crate::gui::GuiMailbox>>,
+    cut_feed: Option<Arc<crate::cut::CutMailbox>>,
+    line_feed: Option<Arc<graphics::LineMailbox>>,
+    recenter: Option<f64>,
+    vehicle: Option<DesktopVehicle>,
+    vehicle_feed: Option<Arc<VehicleFeedState>>,
+    vehicle_cell: Option<StreamedRig>,
+    retired_vehicle: Option<DesktopVehicle>,
     registrations: Option<Vec<Prepared>>,
     startup: Option<Py<PyAny>>,
     keyboard: Option<Py<PyAny>>,
@@ -1716,23 +2532,38 @@ impl WindowFrames<'_> {
             *self.owner.owner.lock().unwrap() = self.world.take();
         }
         let events = std::mem::take(&mut self.events);
-        let updates = attach_frame_python(|py| {
+        let entry = frame_probe::span(Site::Begin);
+        let attach = frame_probe::span(Site::BeginAttach);
+        let mut detach = None;
+        let updates = crate::attach_python(|py| {
+            drop(attach);
             let elapsed = self.clock.time();
-            let result = if self.realtime {
-                begin.call1(
-                    py,
-                    (size, dpi, elapsed, events, owner_slot, self.clock.dt()),
-                )?
-            } else {
-                begin.call1(py, (size, dpi, elapsed, events, owner_slot))?
+            let result = {
+                let _callback = frame_probe::span(Site::BeginCallback);
+                if self.realtime {
+                    begin.call1(
+                        py,
+                        (size, dpi, elapsed, events, owner_slot, self.clock.dt()),
+                    )
+                } else {
+                    begin.call1(py, (size, dpi, elapsed, events, owner_slot))
+                }
             };
-            result
-                .extract::<Option<Vec<Registration>>>(py)
-                .and_then(|rows| {
-                    rows.map(|rows| rows.into_iter().map(|row| prepare(py, row)).collect())
-                        .transpose()
+            let updates = {
+                let _registration = frame_probe::span(Site::BeginRegistration);
+                result.and_then(|rows| {
+                    rows.extract::<Option<Vec<Registration>>>(py)
+                        .and_then(|rows| {
+                            rows.map(|rows| rows.into_iter().map(|row| prepare(py, row)).collect())
+                                .transpose()
+                        })
                 })
+            };
+            detach = Some(frame_probe::span(Site::BeginDetach));
+            updates
         });
+        drop(detach);
+        drop(entry);
         if owner_slot {
             self.world = self.owner.owner.lock().unwrap().take();
         }
@@ -1791,7 +2622,10 @@ impl WindowFrames<'_> {
                 runner.profile,
             )
             .map_err(|error| RenderError::Window(error.to_string()))?;
-            runner.systems.truncate(original);
+            {
+                let _release = frame_probe::span(Site::CallbackRelease);
+                runner.systems.truncate(original);
+            }
             runner.systems.extend(extra.systems);
         }
         Ok(())
@@ -1807,7 +2641,137 @@ impl WindowFrames<'_> {
         }
     }
 
+    fn observe(&self, size: [u32; 2], policy: Option<&FrameOutput>) {
+        let Some(feedback) = &self.feedback else {
+            return;
+        };
+        let Ok(scene) = self.scene.try_lock() else {
+            return;
+        };
+        let [ox, oz] = scene.origin;
+        let global = |[x, y, z]: [f32; 3]| [f64::from(x) + ox, f64::from(y), f64::from(z) + oz];
+        let (eye, target) = (global(scene.camera.position), global(scene.camera.target));
+        drop(scene);
+        let runtime = self
+            .vehicle
+            .as_ref()
+            .and_then(|vehicle| vehicle.runtime.as_ref());
+        let motion = runtime.and_then(Runtime::vehicle_motion);
+        if let Ok(mut sample) = feedback.sample.try_lock() {
+            let relocation = self
+                .vehicle
+                .as_ref()
+                .and_then(|vehicle| vehicle.pending_relocation);
+            let sequence = self.clock.tick();
+            let focus = policy
+                .filter(|output| output.set_terrain_focus != 0)
+                .map(|output| output.terrain_focus);
+            let view = policy
+                .filter(|output| output.view_tag != 0)
+                .map(|output| (output.view_tag, output.view_data));
+            *sample = Some(FeedbackSample {
+                frame: (sequence, eye, target, size, motion, relocation),
+                view: (sequence, eye, target, size, [ox, oz], focus, view),
+                vehicle: motion
+                    .zip(runtime.and_then(Runtime::vehicle_assist_lamps))
+                    .map(|(motion, lamps)| {
+                        let tag = policy.map_or(0, |output| output.view_tag);
+                        let placed = self
+                            .vehicle
+                            .as_ref()
+                            .map_or(0, |vehicle| vehicle.relocation_complete);
+                        (
+                            sequence,
+                            self.clock.time(),
+                            [ox, oz],
+                            size,
+                            tag,
+                            placed,
+                            motion,
+                            lamps,
+                        )
+                    }),
+            });
+        }
+    }
+
+    fn install_vehicle(&mut self) -> Result<(), RenderError> {
+        let Some(feed) = &self.vehicle_feed else {
+            return Ok(());
+        };
+        if let Some(retired) = self.retired_vehicle.as_mut() {
+            if !retired
+                .owner
+                .get()
+                .try_return_from_desktop(&mut retired.runtime)
+            {
+                return Ok(());
+            }
+            self.retired_vehicle = None;
+        }
+        let Ok(mut slot) = feed.pending.try_lock() else {
+            return Ok(());
+        };
+        let Some(pending) = slot.as_ref() else {
+            return Ok(());
+        };
+        let Ok(mut scene) = self.scene.try_lock() else {
+            return Ok(());
+        };
+        let Some(ids) = scene.streamed_entities(pending.cell.0, pending.cell.1) else {
+            return Ok(());
+        };
+        let Some((&target, pieces)) = ids.split_last() else {
+            return Err(RenderError::Window(
+                "streamed vehicle needs a chassis Transform".into(),
+            ));
+        };
+        if pieces.len() != pending.parts.len() {
+            return Err(RenderError::Window(
+                "streamed vehicle entity count does not match the declared parts".into(),
+            ));
+        }
+        let parts = pieces
+            .iter()
+            .zip(&pending.parts)
+            .map(|(&target, &(offset, wheel, scale))| DesktopVehiclePart {
+                target,
+                offset,
+                wheel,
+                scale,
+            })
+            .collect();
+        let mut pending = slot.take().unwrap();
+        let _install = frame_probe::span(Site::NativeVehicleRig);
+        let mut vehicle = DesktopVehicle {
+            owner: pending.owner.take().unwrap(),
+            runtime: pending.runtime.take(),
+            controller: VehicleController::new(pending.limit),
+            target,
+            parts,
+            transform: None,
+            scale: [1.0; 3],
+            keymap: std::array::from_fn(|_| Vec::new()),
+            pressed: HashSet::new(),
+            contact: pending.contact.take(),
+            relocation_complete: self
+                .vehicle
+                .as_ref()
+                .map_or(0, |previous| previous.relocation_complete),
+            pending_relocation: None,
+        };
+        let world = self.world.as_mut().expect("desktop start owns the World");
+        vehicle.start(world)?;
+        if let Some((key, version)) = self.vehicle_cell.replace(pending.cell) {
+            scene.hide_streamed(world, key, version)?;
+        }
+        self.retired_vehicle = self.vehicle.replace(vehicle);
+        feed.installed.store(pending.sequence, Ordering::Release);
+        Ok(())
+    }
+
     fn update(&mut self, size: [u32; 2], dpi: f64) -> Result<bool, RenderError> {
+        let _update = frame_probe::span(Site::Update);
         let started = Instant::now();
         if self.realtime {
             if let Some(previous) = self.last_update.replace(started) {
@@ -1851,10 +2815,126 @@ impl WindowFrames<'_> {
                 )));
             }
         }
+        self.install_vehicle()?;
+        let origin = if self.frame_policy.is_some() || self.vehicle.is_some() {
+            frame_probe::lock(&self.scene, Site::SceneLock)
+                .unwrap()
+                .origin
+        } else {
+            [0.0; 2]
+        };
+        let action_ack = self.feedback.as_ref().map_or(0, |feedback| {
+            feedback.acknowledgement.load(Ordering::Acquire)
+        });
+        let policy = self
+            .frame_policy
+            .as_mut()
+            .map(|policy| {
+                policy.step(
+                    &self.clock,
+                    size,
+                    dpi,
+                    origin,
+                    self.vehicle.as_ref(),
+                    action_ack,
+                )
+            })
+            .transpose()?;
+        if let Some(vehicle) = &mut self.vehicle {
+            let world = self.world.as_mut().expect("desktop start owns the World");
+            vehicle.update(
+                world,
+                Duration::from_secs_f64(self.clock.dt()),
+                origin,
+                policy.as_ref(),
+            )?;
+        }
+        if let Some(policy) = policy.as_ref().filter(|policy| policy.set_camera != 0) {
+            let camera = graphics::camera_from_input((
+                policy.eye,
+                policy.target,
+                policy.up,
+                policy.fov,
+                policy.near,
+                policy.far,
+                policy.vertical_scale,
+            ))
+            .map_err(|error| RenderError::Window(error.into()))?;
+            frame_probe::lock(&self.scene, Site::SceneLock)
+                .unwrap()
+                .camera = camera;
+        }
         if let Some((_, after)) = &self.application {
-            attach_frame_python(|py| after.call0(py))
+            let _entry = frame_probe::span(Site::Prepare);
+            crate::attach_python(|py| after.call0(py))
                 .map_err(|error| RenderError::Window(error.to_string()))?;
         }
+        if policy.is_some() || self.gui_feed.is_some() {
+            let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+            let page = policy
+                .as_ref()
+                .and_then(|policy| (policy.set_gui_page != 0).then_some(policy.gui_page))
+                .or(scene.hosted_gui_page);
+            let updated = match &self.gui_feed {
+                Some(feed) => scene
+                    .gui
+                    .accept_page_update(feed)
+                    .map_err(|error| RenderError::Window(error.into()))?,
+                None => false,
+            };
+            let shown = if policy.is_some() || page.is_some() {
+                scene.gui.show_page(page, size, dpi)
+            } else {
+                Ok(())
+            };
+            if updated {
+                frame_probe::record(Site::NativeGuiPage, 0);
+                self.gui_feed.as_ref().unwrap().complete();
+            }
+            shown.map_err(|error| RenderError::Window(error.into()))?;
+        }
+        if let Some(feed) = &self.cut_feed {
+            let focus = policy
+                .as_ref()
+                .filter(|output| output.set_terrain_focus != 0);
+            let focus = focus.map(|output| (output.terrain_focus, size[1]));
+            if let Some(([x, z, height, fov, far], _)) = focus {
+                if ![x, z, height, fov, far]
+                    .iter()
+                    .all(|value| value.is_finite())
+                    || !(0.0 < fov && fov < 180.0)
+                    || far <= 0.0
+                {
+                    return Err(RenderError::Window("invalid native terrain focus".into()));
+                }
+            }
+            feed.advance(focus);
+        }
+        if let Some(lines) = self.line_feed.as_ref().and_then(|feed| feed.take()) {
+            let _publication = frame_probe::span(Site::NativeLines);
+            frame_probe::lock(&self.scene, Site::SceneLock)
+                .unwrap()
+                .accept_lines(lines);
+        }
+        if self.native_only {
+            let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
+            scene.animate(self.clock.time());
+            if let Some(radius) = self.recenter {
+                scene.recenter(
+                    self.world.as_mut().expect("desktop start owns the World"),
+                    radius,
+                )?;
+            }
+        }
+        if let Some(output) = policy.as_ref().filter(|output| output.action_id != 0) {
+            let feedback = self.feedback.as_ref().ok_or_else(|| {
+                RenderError::Window(
+                    "native frame action requires a desktop feedback channel".into(),
+                )
+            })?;
+            feedback.publish_action(output);
+        }
+        self.observe(size, policy.as_ref());
         self.report.events.clear();
         let update_ns = nanos(started.elapsed());
         let (systems, over_budget) = if self.debug {
@@ -1905,13 +2985,16 @@ impl DesktopApplication for WindowFrames<'_> {
         _: &wgpu::Adapter,
     ) -> Result<bool, RenderError> {
         self.display = Some((info.clone(), renderer.adapter().to_json()));
+        let entry = frame_probe::span(Site::Startup);
         if let Some(startup) = &self.startup {
-            let active = attach_frame_python(|py| startup.call0(py)?.extract::<bool>(py))
+            let active = crate::attach_python(|py| startup.call0(py)?.extract::<bool>(py))
                 .map_err(|error| RenderError::Window(error.to_string()))?;
             if !active {
                 return Ok(false);
             }
         }
+        drop(entry);
+        frame_probe::started();
         let registrations = self
             .registrations
             .take()
@@ -1921,6 +3004,9 @@ impl DesktopApplication for WindowFrames<'_> {
             .begin(&registrations, None)
             .map_err(RenderError::Window)?;
         self.world = Some(world);
+        if let Some(vehicle) = &mut self.vehicle {
+            vehicle.start(self.world.as_ref().unwrap())?;
+        }
         if let Some(position) = self.position.take() {
             renderer.prepare_resident_positions()?;
             if registrations.iter().any(|(_, hz, reads, writes, participant)| {
@@ -1973,10 +3059,11 @@ impl DesktopApplication for WindowFrames<'_> {
             return Ok(None);
         }
         let world = self.world.as_mut().expect("desktop start owns the World");
+        let _render = frame_probe::span(Site::Render);
         let render_start = Instant::now();
-        let dispatch = graphics::compute_overrides(&self.scene)?;
+        let dispatch = graphics::compute_overrides(&self.scene, !self.native_only)?;
         let camera = {
-            let mut scene = self.scene.lock().unwrap();
+            let mut scene = frame_probe::lock(&self.scene, Site::SceneLock).unwrap();
             scene.run_compute(renderer, world, self.clock.dt() as f32, &dispatch)?;
             scene.apply(renderer, world)?
         };
@@ -2087,6 +3174,56 @@ impl DesktopApplication for WindowFrames<'_> {
             }
             _ => return Ok(()),
         };
+        if let Some(policy) = &mut self.frame_policy {
+            let phase = match name {
+                "pointer_down" if button == 1 => Some(Pointer::Down),
+                "pointer_up" if button == 1 => Some(Pointer::Up),
+                "pointer_move" => Some(Pointer::Move),
+                "wheel" => Some(Pointer::Wheel),
+                _ => None,
+            };
+            let (consumed, click) = if let Some(phase) = phase {
+                frame_probe::lock(&self.scene, Site::SceneLock)
+                    .unwrap()
+                    .gui
+                    .route_native(phase, [data[0], data[1]])
+            } else {
+                (false, None)
+            };
+            if let Some(id) = click {
+                frame_probe::record(Site::NativeGuiClick, 0);
+                policy.input.gui_click_present = 1;
+                policy.input.gui_click = id;
+            }
+            if name == "focus_lost" {
+                frame_probe::lock(&self.scene, Site::SceneLock)
+                    .unwrap()
+                    .gui
+                    .reset();
+            }
+            // Always release the application's own button state even if the pointer has crossed onto GUI.
+            if !consumed || name == "pointer_up" {
+                policy.event(name, &key, data, button);
+            }
+        }
+        if let Some(vehicle) = &mut self.vehicle {
+            match name {
+                "focus_lost" => vehicle.pressed.clear(),
+                "key_down"
+                    if vehicle
+                        .keymap
+                        .iter()
+                        .flatten()
+                        .any(|binding| binding == &key) =>
+                {
+                    vehicle.pressed.insert(key.clone());
+                }
+                "key_up" => {
+                    vehicle.pressed.remove(&key);
+                }
+                _ => {}
+            }
+        }
         if self.application.is_some() {
             let modifiers = [
                 (ModifiersState::SHIFT, "Shift"),
@@ -2099,9 +3236,10 @@ impl DesktopApplication for WindowFrames<'_> {
             .collect();
             self.events.push((name, key, data, button, modifiers));
         } else if matches!(name, "focus_lost" | "key_down" | "key_up") {
+            let key = (name != "focus_lost").then_some(key);
+            let _entry = frame_probe::span(Site::Input);
             if let Some(keyboard) = &self.keyboard {
-                let key = (name != "focus_lost").then_some(key);
-                attach_frame_python(|py| keyboard.call1(py, (key, name == "key_down")))
+                crate::attach_python(|py| keyboard.call1(py, (key, name == "key_down")))
                     .map_err(|error| RenderError::Window(error.to_string()))?;
             }
         }
@@ -2119,6 +3257,7 @@ impl DesktopApplication for WindowFrames<'_> {
             }
         }
         if self.frame_limit.is_some() {
+            frame_probe::presented(frame.sequence);
             self.frames.push(frame);
         }
         Ok(())
@@ -2209,5 +3348,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<FrameLoop>()?;
     module.add_class::<FrameSnapshot>()?;
     module.add_class::<FrameCommands>()?;
+    module.add_class::<DesktopFeedback>()?;
+    module.add_class::<DesktopVehicleFeed>()?;
+    module.add_class::<crate::gui::DesktopGuiFeed>()?;
     Ok(())
 }

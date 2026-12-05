@@ -4,6 +4,7 @@ import threading
 import time
 
 import numpy as np
+import pytest
 
 import manifoldx as mx
 from manifoldx.commands import CommandType
@@ -22,11 +23,24 @@ def full(levels):
     return lambda L, a, b: 0 <= a < (1 << (levels - L)) and 0 <= b < (1 << (levels - L))
 
 
-def streamer(levels, build=tri, origin=(0, 0), refine_ms=None):
+def streamer(levels, build=tri, origin=(0, 0), refine_ms=None, native=False):
     engine = mx.Engine("quad", width=64, height=600)
     engine.camera.far = 15000.0
+    if native:
+        module = pytest.importorskip("manifoldx._core_native")
+        if not hasattr(getattr(module, "_CutSelector", None), "budget_exhausted"):
+            pytest.skip("budgeted native selector unavailable")
+
+    def keys():
+        packed, offsets = [], [0]
+        for level in range(levels + 1):
+            side = 1 << (levels - level)
+            packed.extend((a << 32) | b for a in range(side) for b in range(side))
+            offsets.append(len(packed))
+        return np.array(packed, np.uint64), offsets
+
     return QuadStreamer(engine, CELL, origin, levels, full(levels), build, lambda L: CELL * 2**L / 16,
-                        refine_ms=refine_ms)
+                        refine_ms=refine_ms, native_cut_keys=keys if native else None)
 
 
 def focal(s):
@@ -112,6 +126,33 @@ def test_budget_spreads_the_refinement():
     s.close()
 
 
+def test_native_selection_resumes_through_camera_reversals(monkeypatch):
+    s = streamer(6, refine_ms=0.0, native=True)
+
+    def fail(_):
+        pytest.fail("native selection ran Python refinement")
+
+    monkeypatch.setattr(s, "_refine_python", fail)
+    try:
+        low = (1500.0, 1500.0, 1.0)
+        high = (6500.0, 6500.0, 4000.0)
+        s._select(*low)
+        assert settled(s, *low)
+        s._select(*high)
+        assert s._cut_selector.budget_exhausted and s._pass_started
+        for camera in [low, high, low] + [low] * 500:
+            selected = s._select(*camera)
+            assert tiles(s, 6)
+            distances = [s._distance(node, *camera) for node in selected]
+            assert distances == sorted(distances)
+            assert all(d <= s.engine.camera.far for d in distances)
+        # Hysteresis can keep a different cut after a reversal. It must still
+        # settle with no remaining splits or merges at the final camera.
+        assert settled(s, *low) and not s._pass_started
+    finally:
+        s.close()
+
+
 def test_high_camera_is_bounded():
     s = streamer(13)
     assert len(s._select(800_000.0, 800_000.0, 5000.0)) < 2000
@@ -125,7 +166,8 @@ def test_negative_cells():
     s.close()
 
 
-def test_parent_stays_until_children_ready():
+@pytest.mark.parametrize("native", [False, True])
+def test_parent_stays_until_children_ready(native):
     gate = threading.Event()
 
     def build(L, a, b):
@@ -133,7 +175,7 @@ def test_parent_stays_until_children_ready():
             gate.wait(5)
         return tri()
 
-    s = streamer(1, build)
+    s = streamer(1, build, native=native)
     for _ in range(200):  # high up: the root alone, built and drawn
         s.focus(200.0, 200.0, 10_000.0)
         if (1, 0, 0) in s.drawn():

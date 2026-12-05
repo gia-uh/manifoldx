@@ -44,12 +44,12 @@ def test_workspace_has_the_production_members_and_excludes_the_spikes():
 
 def test_core_has_no_python_dependency():
     core = _load("crates/manifoldx-core/Cargo.toml")
-    # The simulation uses glam for vector math. The locked math crate is
-    # standalone, so it cannot pull Python bindings in transitively.
-    assert set(core["dependencies"]) == {"glam"}
+    # The core uses Rust libraries for vector math and contour solids.
+    dependencies = {"glam", "manifold-rust"}
+    assert set(core["dependencies"]) == dependencies
     packages = _load("Cargo.lock")["package"]
     (locked_core,) = [p for p in packages if p["name"] == "manifoldx-core"]
-    assert locked_core["dependencies"] == ["glam"]
+    assert set(locked_core["dependencies"]) == dependencies
     (math_crate,) = [p for p in packages if p["name"] == "glam"]
     assert not math_crate.get("dependencies")
 

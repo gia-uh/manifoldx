@@ -175,3 +175,43 @@ def test_the_streamer_gives_each_drawn_node_with_an_image_a_layer_and_takes_it_b
     settle(2600.0)
     assert sorted(layers().values()) == [-1.0, -1.0, -1.0, 0.0] and written == [0, 0]
     s.close()
+
+
+def test_terrain_blends_two_tiles_across_one_face():
+    from manifoldx.resources import SURFACE_TERRAIN
+
+    eng, canvas = _offscreen()
+    square = _square(SURFACE_TERRAIN, (0.42, 0.42, 0.42))
+    x = square["positions"][:, 0]
+    square["facade"] = np.column_stack((1 - x, x, x * 0, x * 0)).astype(np.float32)
+    arr = texture_array(eng, layers=8, size=4)
+    for layer, rgba in [(0, (210, 0, 0, 255)), (1, (0, 0, 210, 255)),
+                        (4, (188, 188, 255, 255)), (5, (188, 188, 255, 255))]:
+        write_layer(eng, arr, layer, layer_mips(np.tile(np.uint8(rgba), (4, 4, 1))))
+    mat = StandardMaterial("#ffffff", roughness=1.0, vertex_colors=True, baked=arr, faded=True)
+    eng.spawn(Mesh(square), Material(mat), Transform(), Fade(value=1.0))
+    eng._draw_frame()
+    left, right = _colours(canvas)
+    assert left[0] > left[2] > left[1] and right[2] > right[0] > right[1]
+
+
+def test_water_draws_its_reflection_instead_of_the_bed_colour():
+    from manifoldx.resources import SURFACE_WATER
+
+    eng, canvas = _offscreen()
+    square = _square(SURFACE_WATER, (0.9, 0.02, 0.01))
+    square["facade"] = np.tile(np.float32([0.8, 0.6, 20, 1]), (4, 1))
+    arr = texture_array(eng, layers=9, size=4)
+    flat = np.tile(np.uint8([188, 188, 188, 128]), (4, 4, 1))
+    write_layer(eng, arr, 8, layer_mips(flat))
+    mat = StandardMaterial("#ffffff", vertex_colors=True, baked=arr, faded=True)
+    eng._draw_frame()
+    background, _ = _colours(canvas)
+    h = eng.spawn(Mesh(square), Material(mat), Transform(), Fade(value=1.0))
+    eng._draw_frame()
+    left, right = _colours(canvas)
+    assert left[2] > left[0] and right[2] > right[0]
+    eng.store._components["Fade"][h.index] = 0.0
+    eng._draw_frame()
+    hidden, _ = _colours(canvas)
+    assert np.array_equal(hidden, background)
