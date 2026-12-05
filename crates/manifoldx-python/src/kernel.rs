@@ -32,6 +32,7 @@ impl KernelProgram {
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<KernelProgram>()?;
+    module.add_class::<RigidProgram>()?;
     module.add_class::<SelectionProgram>()
 }
 
@@ -54,5 +55,22 @@ impl SelectionProgram {
         let program = manifoldx_core::selection::Program::decode(queries, code, requirements)
             .map_err(PyValueError::new_err)?;
         Ok(Self(Arc::new(program)))
+    }
+}
+
+#[pyclass(frozen, name = "_RigidProgram")]
+pub(crate) struct RigidProgram {
+    pub columns: [usize; 3],
+    pub gravity: [f64; 3],
+    pub dt: f64,
+}
+
+#[pymethods]
+impl RigidProgram {
+    #[new]
+    fn new(transform: usize, body: usize, collider: usize, gravity: [f64; 3], dt: f64) -> PyResult<Self> {
+        let columns = [transform, body, collider];
+        manifoldx_core::rigid::scene::RigidScene::new(columns, gravity, dt).map_err(PyValueError::new_err)?;
+        Ok(Self { columns, gravity, dt })
     }
 }

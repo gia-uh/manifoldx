@@ -20,6 +20,7 @@ from manifoldx.systems import Query
 from manifoldx.components import Transform, Mesh, Material, Colors, Layer, Tint, Fade, Palette
 from manifoldx.camera import Camera
 from manifoldx.input import KeyEvent, PointerEvent, WheelEvent, ResizeEvent
+from manifoldx.rigid import Collider as Collider, RigidBody as RigidBody
 from manifoldx.resources import PBR as PBR
 from manifoldx.resources import cube, sphere, plane, basic, phong, standard
 from manifoldx.texture import Texture as Texture
@@ -118,6 +119,8 @@ __all__ = [
     "Float",
     "Color",
     "EntityStore",
+    "RigidBody",
+    "Collider",
     "ComponentView",
     "Query",
     "Transform",

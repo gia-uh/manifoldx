@@ -55,15 +55,17 @@ type Registration = (String, Option<f64>, Vec<usize>, Vec<usize>, Py<PyAny>);
 type Prepared = (String, Option<f64>, Vec<usize>, Vec<usize>, Participant);
 
 enum CpuProgram {
+    Rigid(manifoldx_core::rigid::scene::RigidScene),
     Entity(usize, Arc<Program>),
     Selection(Arc<manifoldx_core::selection::Program>),
 }
 
 impl CpuProgram {
-    fn dispatch(&self, world: &mut World, clock: &FrameClock) -> Result<usize, String> {
+    fn dispatch(&mut self, world: &mut World, clock: &FrameClock) -> Result<usize, String> {
         let dt = clock.dt() as f32;
         let time = (clock.time() + clock.dt()) as f32;
         match self {
+            Self::Rigid(scene) => scene.dispatch(world, clock.dt()),
             Self::Entity(column, program) => program.dispatch_at(world, *column, dt, time)
                 .map_err(|error| error.to_string()),
             Self::Selection(program) => program.dispatch(world, dt, time),
@@ -85,6 +87,11 @@ fn prepare(py: Python<'_>, registration: Registration) -> PyResult<Prepared> {
             return Err(PyValueError::new_err("kernel must run on the frame lane"));
         }
         Participant::Kernel(CpuProgram::Entity(column, Arc::clone(&program.0)))
+    } else if let Ok(program) = callback.bind(py).extract::<PyRef<'_, kernel::RigidProgram>>() {
+        if hz.is_some() { return Err(PyValueError::new_err("rigid physics requires the native frame lane")); }
+        let scene = manifoldx_core::rigid::scene::RigidScene::new(program.columns,program.gravity,program.dt)
+            .map_err(PyValueError::new_err)?;
+        Participant::Kernel(CpuProgram::Rigid(scene))
     } else if let Ok(program) = callback.bind(py).extract::<PyRef<'_, kernel::SelectionProgram>>() {
         if hz.is_some() {
             return Err(PyValueError::new_err("selection system must run on the frame lane"));
@@ -810,7 +817,7 @@ impl Loop {
         world: &mut Option<World>,
         control: &Control,
         frames: u64,
-        step: Duration,
+        step_seconds: f64,
         paced: bool,
         batches_per_frame: usize,
     ) -> Result<Report, String> {
@@ -822,7 +829,8 @@ impl Loop {
         }
         let mut previous = None;
         let mut scheduled = None;
-        let mut clock = FrameClock::new(step);
+        let mut clock = FrameClock::fixed(step_seconds);
+        let step = Duration::from_secs_f64(step_seconds);
         let mut cache = Cache::new();
         let mut due = Vec::with_capacity(self.systems.len());
         for _ in 0..frames {
@@ -1327,7 +1335,7 @@ impl FrameLoop {
             world: None,
             runner: None,
             scene: Arc::clone(&graphics.scene),
-            clock: FrameClock::new(Duration::from_secs_f64(1.0 / hz)),
+            clock: FrameClock::fixed(1.0 / hz),
             report: Report::default(),
             report_python_entries: 0,
             cache: Cache::new(),
@@ -1526,11 +1534,7 @@ impl FrameLoop {
             )
             .map_err(PyValueError::new_err)?;
         let mut world = Some(world);
-        let step = if freeze_clock {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64(1.0 / hz)
-        };
+        let step = if freeze_clock { 0.0 } else { 1.0 / hz };
         let bridge = bridge.map(|(reads, callback)| Bridge { reads, callback });
         let execution = py.detach(|| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

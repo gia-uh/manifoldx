@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Simulate boxes, spheres and cylinders in the native desktop engine with `RigidBody` and `Collider`. The brick-wall example in `design.md` declares sleeping bricks that wake on contact with a moving sphere.
+
 - `manifoldx.modeling.Model`, `Path` and `SDF`: immutable authoring values over the existing triangle mesh. `Model.box(...).bevel(...)` rounds a closed box, `Model.profile(...).revolve(...)` turns any simple profile (axis vertices included, so a hollow lip and floor come out closed), `Model.rectangle(...).sweep(Path.arch(...))` reuses `sweep_profile`, and `Model.lsystem(...)` grows a deterministic three-dimensional turtle with stack, `+`, `-`, `/`, `F` and supplied leaf geometry. `SDF` composes capsules, spheres and ellipsoids with union, smooth union and reflection, and `surface(cell_size)` extracts a closed mesh with the existing surface nets.
 - `mx.Texture.marble` and `mx.Texture.grass`: seeded procedural textures accepted by `mx.PBR(color=...)`. Marble samples local 3-D coordinates in metres, so every mesh shares one physical vein scale and no UV seam; grass builds a tileable image with several octaves of spatial variation. The native typed-entity path bakes marble vertex colours, uploads the grass albedo and submits the resulting PBR material.
 - Model a closed 2-D profile along an open 3-D path with `manifoldx.modeling.primitives.sweep_profile`. Width and depth may vary independently at each station.

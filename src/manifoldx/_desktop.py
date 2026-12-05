@@ -241,7 +241,10 @@ class _SceneEntity:
 class _Scene:
     def __init__(self, engine, name):
         self._engine = engine
+        from manifoldx.rigid import _PhysicsSettings
+
         self.name = name
+        self.physics = _PhysicsSettings()
         self.camera = Camera()
         self._startup = []
         self._selections = []
@@ -339,6 +342,7 @@ class _Scene:
                 callback(event)
             for selection, function in self._selections:
                 selection._register(function)
+            self.physics._register(self._engine._world)
             self._engine.camera = self.camera
         finally:
             self._setting_up = False
