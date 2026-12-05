@@ -1509,7 +1509,11 @@ impl FrameLoop {
             fullscreen,
             monitor,
             present_mode,
-            renderer: RendererOptions::default(),
+            renderer: RendererOptions {
+                allow_software: frame_limit.is_some()
+                    && std::env::var("MANIFOLDX_ALLOW_SOFTWARE").as_deref() == Ok("1"),
+                ..RendererOptions::default()
+            },
             sample_limit: frame_limit,
             gpu_timings,
             suppress_present,

@@ -52,7 +52,7 @@ jobs:
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
-          export MANIFOLDX_CORE=rust MANIFOLDX_DESKTOP_FRAMES=8
+          export MANIFOLDX_CORE=rust MANIFOLDX_DESKTOP_FRAMES=8 MANIFOLDX_ALLOW_SOFTWARE=1
           export XDG_RUNTIME_DIR="$RUNNER_TEMP"
           python="$RUNNER_TEMP/manifoldx-cp314t/bin/python"
           for entry in hello_world_scene:3 nbody_select:2080 sculpture_garden:9 rigid_bodies:194; do
