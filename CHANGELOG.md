@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Simulate boxes, spheres and cylinders in the native desktop engine with `RigidBody` and `Collider`. The brick-wall example in `design.md` declares sleeping bricks that wake on contact with a moving sphere.
+
 - Model a closed 2-D profile along an open 3-D path with `manifoldx.modeling.primitives.sweep_profile`. Width and depth may vary independently at each station.
 - Native camera vertical scale: under `MANIFOLDX_CORE=rust`, `Camera.vertical_scale` now stretches world heights on screen as the Python reference does, by scaling the view matrix's world-y column, instead of raising `NotImplementedError`. A relief map's exaggeration works in the native renderer; `_camera_input` passes the scale through and rejects a non-positive one.
 - Exact-size native video export (private Rust slice): under `MANIFOLDX_CORE=rust`, the documented `app.py --render` entrypoint and `manifoldx run app.py -- --render` write the requested width and height instead of imageio-ffmpeg's padded multiple of 16, keep the requested fps and duration, and preserve frame order. Odd sizes use `yuv444p` so they stay exact. A missing `imageio-ffmpeg` reports the install hint, an encoder that exits with an error or writes no frames removes the partial file and raises, and a frame failure propagates without leaving a video behind. `scripts/gates/native-mp4-export.py` checks the installed wheel with ffprobe, the decoded red-then-green frame order, 0.1 s timestamps, the failure cleanup and a frozen negative control.
