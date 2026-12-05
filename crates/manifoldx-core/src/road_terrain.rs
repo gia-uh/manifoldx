@@ -28,6 +28,38 @@ pub struct Face {
 
 pub type SolidMesh = (Vec<[f64; 3]>, Vec<[usize; 3]>, Vec<u16>);
 
+/// Each vertex is [x, z, lower y, upper y]. Adjacent columns may have
+/// different gradients and share only part of an edge.
+pub type TriangleColumn = [[f32; 4]; 3];
+
+/// Take the solid union without interpolating another column's top plane.
+pub fn union_triangle_columns(
+    columns: Vec<TriangleColumn>,
+    surfaces: [u16; 3],
+) -> Result<SolidMesh, String> {
+    let mut shells = Vec::with_capacity(columns.len());
+    for column in columns {
+        let plan = column.map(|[x, z, _, _]| [x, z]);
+        let heights = column.map(|[_, _, low, high]| [low, high]);
+        let prism = ContourPrisms::new(
+            plan.to_vec(),
+            vec![[0, 1, 2]],
+            2,
+            heights.into_iter().flatten().collect(),
+        )?;
+        let faces = prism.shell(&[Some(surfaces)], 0..1)?;
+        if !faces.is_empty() {
+            let vertices = prism.positions().iter().map(|p| p.map(f64::from)).collect();
+            let (indices, materials) = faces.into_iter().map(|f| (f.vertices, f.surface)).unzip();
+            shells.push((vertices, indices, materials));
+        }
+    }
+    if shells.is_empty() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    union_solid_shells(shells)
+}
+
 /// Union closed, oriented shells and preserve the surface ID of each exposed face.
 pub fn union_solid_shells(solids: Vec<SolidMesh>) -> Result<SolidMesh, String> {
     use manifold_rust::manifold::Manifold;
@@ -647,6 +679,31 @@ fn cross(a: Point, b: Point) -> Point {
 #[cfg(test)]
 mod contour_tests {
     use super::*;
+
+    #[test]
+    fn adjoining_columns_preserve_a_crease_and_remove_the_shared_wall() {
+        let a = [[0., 0., -1., 1.], [1., 0., -1., 2.], [0., 1., -1., 2.]];
+        let b = [a[1], a[2], [1., 1., -1., 1.]];
+        let (p, faces, surfaces) = union_triangle_columns(vec![a, b], [0, 2, 1]).unwrap();
+        assert!(!faces.is_empty());
+        let mut top_area = 0.0;
+        for (f, material) in faces.iter().zip(surfaces) {
+            let tri = f.map(|i| p[i]);
+            if material == 1 {
+                assert!(!tri.iter().all(|v| (v[0] + v[2] - 1.0).abs() < 1e-8));
+            }
+            if material == 2 {
+                let [a, b, c] = tri;
+                let x = (a[0] + b[0] + c[0]) / 3.0;
+                let z = (a[2] + b[2] + c[2]) / 3.0;
+                let y = (a[1] + b[1] + c[1]) / 3.0;
+                assert!((y - (2.0 - (x + z - 1.0).abs())).abs() < 1e-8);
+                top_area +=
+                    ((b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])).abs() / 2.0;
+            }
+        }
+        assert!((top_area - 1.0).abs() < 1e-8);
+    }
 
     #[test]
     fn union_removes_internal_faces_and_keeps_source_surfaces() {
