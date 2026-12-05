@@ -10,10 +10,14 @@
 //! nothing downstream can mistake it for a working native runtime.
 
 pub mod clock;
+pub mod contact;
 pub mod ecs;
+pub mod frame_probe;
 pub mod kernel;
+pub mod road_terrain;
 pub mod runtime;
 pub mod rigid;
+pub mod streaming;
 pub mod vehicles;
 
 /// The runtime's name, as the bindings' bootstrap reports it.

@@ -1556,15 +1556,17 @@ def fade_shader(source: str) -> str:
             1,
         )
         .replace(
-            "    let N = normalize(in.world_normal);\n",
-            "    if (fade_dropped(in.position.xy, in.fade)) {\n        discard;\n    }\n"
-            "    let N = normalize(in.world_normal);\n",
+            "fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n",
+            "fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n"
+            "    if (fade_dropped(in.position.xy, in.fade)) {\n        discard;\n    }\n",
             1,
         )
     )
 
 
 DETAIL_ASPHALT = 10  # surface id (vcolor.w) of asphalt for a StandardMaterial with detail=True
+SURFACE_WATER = 14  # shore water using the ninth layer of the terrain array
+SURFACE_TERRAIN = 13  # four terrain weights in the facade column, four colours + four normal/roughness layers
 SURFACE_BAKED = 12  # surface id of a vertex coloured by a baked image (StandardMaterial with baked=)
 
 
@@ -1648,6 +1650,42 @@ def baked_shader(source: str) -> str:
         "    }\n"
         + out[end:]
     )
+    if "in.vfacade" in out:
+        # Keep the ordinary baked path, including buildings, in the same pipeline.
+        helper = files("manifoldx").joinpath("terrain.wgsl").read_text(encoding="utf-8")
+        out = out.replace(BAKED_WGSL, BAKED_WGSL + helper, 1)
+        out = out.replace("let N = normalize(in.world_normal);", "var N = normalize(in.world_normal);")
+        start = out.index("    let F0 = mix(vec3<f32>(0.04), vertex_albedo")
+        head, lighting = out[:start], out[start:]
+        head += """    let tile_dx = dpdx(sp_w.xz) * 0.25;
+    let tile_dy = dpdy(sp_w.xz) * 0.25;
+    var wet_tint = vec3<f32>(0.0);
+    var wet_share = 0.0;
+    if i32(in.vcolor.w + 0.5) == 14 && textureNumLayers(baked_tex) >= 9u {
+        let view = globals.camera_pos - in.world_pos;
+        var water = shore_water(baked_tex, baked_sampler, in.vcolor.xyz * material.albedo, in.vfacade, sp_w.xz,
+            max(length(tile_dx), length(tile_dy)), view, globals.time, normalize(-globals.sun_direction));
+        if globals.fog_enabled != 0u {
+            water = mix(water, globals.fog_color, clamp((length(view) - globals.fog_start) /
+                max(globals.fog_end - globals.fog_start, 1.0), 0.0, 1.0));
+        }
+        wet_share = smoothstep(0.0, mix(0.85, 1.65, in.vfacade.w), in.vfacade.z);
+        if wet_share >= 1.0 { return vec4<f32>(water, material.opacity); }
+        wet_tint = water;
+        vertex_albedo = in.vcolor.xyz * material.albedo;
+    }
+    var tile_rough = material.roughness;
+    if i32(in.vcolor.w + 0.5) == 13 {
+        let tile = terrain_sample(baked_tex, baked_sampler, in.vcolor.xyz * material.albedo, N,
+            tile_rough, in.vfacade, sp_w.xz, tile_dx, tile_dy, distance(globals.camera_pos, in.world_pos));
+        vertex_albedo = tile.color;
+        tile_rough = tile.roughness;
+        N = tile.normal;
+    }
+"""
+        lighting = lighting.replace("return vec4<f32>(color, material.opacity);",
+                                    "return vec4<f32>(mix(color, wet_tint, wet_share), material.opacity);")
+        out = head + lighting.replace("material.roughness", "tile_rough")
     if "vertex_albedo_s" not in out or "baked_tex" not in out:
         raise ValueError("baked needs a vertex-colour StandardMaterial shader")
     return out
@@ -1775,7 +1813,8 @@ def detail_shader(source: str) -> str:
     head, sep, tail = source.partition("    let F0 = mix(vec3<f32>(0.04), vertex_albedo, material.metallic);\n")
     if not sep:
         raise ValueError("detail needs a vertex-colour StandardMaterial shader")
-    tail = tail.replace("vertex_albedo", "detail_albedo").replace("material.roughness", "detail_rough")
+    roughness = "tile_rough" if "var tile_rough =" in head else "material.roughness"
+    tail = tail.replace("vertex_albedo", "detail_albedo").replace(roughness, "detail_rough")
     head = (
         head.replace(
             "    _pad_ibl:        vec2<f32>,     // offset 232\n",
@@ -1800,7 +1839,7 @@ def detail_shader(source: str) -> str:
         + "    let dt = detail_surface(vertex_albedo, i32(in.vcolor.w + 0.5), sp_w.xz, dt_fw,\n"
         "                            distance(globals.camera_pos, in.world_pos));\n"
         "    let detail_albedo = dt.xyz;\n"
-        "    let detail_rough = clamp(material.roughness + dt.w, 0.04, 1.0);\n"
+        f"    let detail_rough = clamp({roughness} + dt.w, 0.04, 1.0);\n"
         "    let F0 = mix(vec3<f32>(0.04), detail_albedo, material.metallic);\n"
         + tail
     )

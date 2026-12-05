@@ -214,6 +214,8 @@ def _pack_mesh(data, side, *, native):
         geo["baked_uv"] = geo["positions"][:, [0, 2]] / np.float32(side)  # the node's square, seen from above
         levels = layer_mips(data.albedo)
     if native:
+        pos = geo["positions"]
+        geo["stream_bounds"] = [pos.min(axis=0).tolist(), pos.max(axis=0).tolist()]
         vbytes, info = _pack_native_vertices(geo), None
     else:
         vbytes, info = pack_vertices(geo)
@@ -444,7 +446,7 @@ class _Uploads:
         if previous is not None:
             cell, gpu, old_draw = previous
             new_draw = self._drawn.get(key)
-            if new_draw is not old_draw:
+            if new_draw is not None and new_draw is not old_draw:
                 self._free_layers.extend(new_draw.layers)
             self._ready[key], self._gpu[key], self._drawn[key] = cell, gpu, old_draw
         elif key in self._drawn:
@@ -524,25 +526,30 @@ class _Uploads:
         while up["part"] < len(cell.parts) and spent < room:
             part = up["part"]
             mesh, _ = cell.parts[part]
+            lengths = [len(mesh.vbytes), len(mesh.ibytes)]
             if part == len(up["ids"]):
                 identity = next(self.engine._mesh_ids)
-                pos = mesh.geo["positions"]
-                bounds = [pos.min(axis=0).tolist(), pos.max(axis=0).tolist()]
-                self._native.stream_begin(identity, bounds, len(mesh.vbytes), len(mesh.ibytes))
+                bounds = mesh.geo["stream_bounds"]
+                if not self._native.try_stage_mesh_begin(identity, bounds, *lengths):
+                    break
                 up["ids"].append(identity)
-            lengths = [len(mesh.vbytes), len(mesh.ibytes)]
+            identity = up["ids"][part]
             for k, data in enumerate((mesh.vbytes, mesh.ibytes)):
-                at = up["at"][k]
-                size = min(len(data) - at, room - spent)
-                if size:
-                    self._native.stream_write(up["ids"][part], k == 0, data[at:at + size])
+                while up["at"][k] < lengths[k] and spent < room:
+                    at = up["at"][k]
+                    size = min(lengths[k] - at, room - spent, 256 * 1024)
+                    if not self._native.try_stage_mesh_write(identity, k == 0, data[at:at + size]):
+                        break
                     up["at"][k] += size
                     spent += size
-            if up["at"] == lengths:
-                up["part"] += 1
-                up["at"] = [0, 0]
-                mesh.vbytes = mesh.ibytes = None
-        if up["part"] == len(cell.parts):
+                if up["at"][k] < lengths[k]:
+                    break
+            if up["at"] != lengths or not self._native.try_stage_mesh_finish(identity):
+                break
+            up["part"] += 1
+            up["at"] = [0, 0]
+            mesh.vbytes = mesh.ibytes = None
+        if up["part"] == len(cell.parts) and self._native.take_staged_meshes(up["ids"]):
             up["done"] = True
             self._landed += 1
             self._note("landed", key)
@@ -619,7 +626,15 @@ class _Uploads:
                                 float(layer) if self._baked is not None else None))
             draw = _NativeDraw(identity, version, tuple(layers), len(updates))
             rows, tiles = ((), ()) if cell is None else (cell.rows, cell.tiles)
-            self._native.stream_commit(identity, version, updates, pos, rows, tiles, True)
+            try:
+                accepted = self._native.stream_commit(identity, version, updates, pos, rows, tiles, True)
+            except ValueError as exc:
+                self._free_layers.extend(layers)
+                self._invalidate_result(c, exc)
+                return
+            if not accepted:
+                self._free_layers.extend(layers)
+                return False
             self._results[c] = self._drawn[c] = draw
             self._stats["uploaded"] += 1
             self._note("drawn", c)
@@ -648,7 +663,10 @@ class _Uploads:
             self._destroy(c, handle)
             previous = self._held_versions.get(c)
             if previous is not None:
-                self._retire_held_version(c, release_layers=previous[2] is not handle)
+                old_draw = previous[2]
+                if old_draw is not handle:
+                    self._destroy(c, old_draw)
+                self._retire_held_version(c, release_layers=False)
 
     def _take_layer(self, cell) -> int:
         """A free layer of the baked array holding cell's image, or -1: no image, or every layer taken (the
@@ -789,7 +807,8 @@ class Streamer(_Uploads):
                 and c in self._ready
                 and self._on_gpu(c)
             ):
-                self._draw(c, (c[0] * self.cell, 0.0, c[1] * self.cell))
+                if self._draw(c, (c[0] * self.cell, 0.0, c[1] * self.cell)) is False:
+                    break
                 budget -= 1
 
     def invalidate(self, i: int, j: int) -> None:
@@ -871,10 +890,17 @@ class QuadStreamer(_Uploads):
     With `root_fallback=True`, a camera inside the root can use one coarse mesh while detail loads.
     Set it to False to build local detail first even when the camera is inside a sparse tree's root.
 
+    To opt into native cut selection for a source with immutable existence and errors, pass
+    `native_cut_keys`, a callback returning the flat uint64 keys `(a << 32) | b` grouped by level
+    and the `levels + 2` offsets delimiting them. Without a budget-capable native extension, the
+    Python selector is used and the callback is skipped.
+
         streamer = QuadStreamer(engine, cell=200.0, origin=(-2048, -1024), levels=13,
                                 exists=tree.exists, build=build_node, error=lambda L: 200.0 * 2**L / 16)
         streamer.focus(cam_x, cam_z, height=cam_y)   # world float64, once a frame
     """
+
+    _cut_selector = None
 
     def __init__(
         self,
@@ -897,7 +923,7 @@ class QuadStreamer(_Uploads):
         cache: int = 256,
         crossfade: float | None = None,
         focus_radius: float | None = None,
-        *, request=False, seed=0, materials=None, convert=None, root_fallback=True,
+        *, request=False, seed=0, materials=None, convert=None, root_fallback=True, native_cut_keys=None,
     ):
         if crossfade and material is None:
             from manifoldx.resources import StandardMaterial
@@ -905,11 +931,27 @@ class QuadStreamer(_Uploads):
             material = StandardMaterial("#ffffff", roughness=0.9, vertex_colors=True, faded=True)
         if crossfade and not getattr(material, "faded", False):
             raise ValueError("crossfade needs a StandardMaterial made with faded=True")
+        # A caller opts in by supplying the immutable tree's packed keys and level offsets.
+        if native_cut_keys is not None:
+            try:
+                from manifoldx._core_native import _CutSelector
+            except ImportError:
+                pass
+            else:
+                if hasattr(_CutSelector, "budget_exhausted"):
+                    keys, offsets = native_cut_keys()
+                    self._cut_selector = _CutSelector(
+                        levels, cell, *origin, keys, offsets, [error(L) for L in range(levels + 1)],
+                        cell / 8 if move is None else move,
+                    )
         self._start(engine, build, None, upload_bytes_per_frame, workers, material, builders, warm,
                     request=request, seed=seed, materials=materials, convert=convert)
         self.in_flight, self.cache = 2 * self.builders, int(cache)
         self._todo: list = []  # the nodes to build next, most error on screen last
         self.crossfade = float(crossfade) if crossfade else None
+        self._native_crossfade = bool(self.crossfade and hasattr(self._native, "stream_transition"))
+        self._fade_staged = set()
+        self._fade_receipt = None
         self._fading: dict = {}  # node -> (handle, started, out): drawn while it fades in, or out once undrawn
         self.cell, self.origin, self.levels = float(cell), (int(origin[0]), int(origin[1])), int(levels)
         self.exists, self.error, self.tau, self.merge = exists, error, float(tau), float(merge)
@@ -969,6 +1011,16 @@ class QuadStreamer(_Uploads):
             self._kids[node] = kids
         return kids
 
+    _focus_view = None
+
+    def _projection(self, *, include_far=False):
+        if self._focus_view is not None:
+            return self._focus_view
+        camera = self.engine.camera
+        height = self.engine.h
+        far = camera.far if include_far else None
+        return camera.fov, far, (getattr(self.engine, "w", height), height), None
+
     def _select(self, x, z, height) -> list:
         """The nodes to draw this frame, nearest first: the kept cut, refined within `refine_ms`.
 
@@ -977,9 +1029,38 @@ class QuadStreamer(_Uploads):
         into its children, and four siblings merge into their parent once its error is under tau / merge.
         Without a budget, passes run until one changes nothing, which is the full walk's answer: a
         parent's error is at least twice its child's, so a fixed point of these two rules is the walk's."""
-        cam = self.engine.camera
-        focal = self.engine.h / (2.0 * math.tan(math.radians(cam.fov) / 2.0))
-        here = (x, z, height, cam.fov, cam.far, self.engine.h, self.tau)
+        fov, far, (_, viewport), _ = self._projection(include_far=True)
+        here = (x, z, height, fov, far, viewport, self.tau)
+        selector = self._cut_selector
+        if selector is not None:
+            try:
+                if getattr(self.engine, "_desktop_ran", False) and getattr(self.engine, "_hosted_cut", None) is selector:
+                    if getattr(self.engine, "_desktop_native_only", False):
+                        result = selector.hosted_selection()
+                        cut, pass_started = (selector.nodes(), True) if result is None else result
+                    else:
+                        cut, pass_started = selector.select_hosted(*here, self.merge, budget_ms=self.refine_ms)
+                else:
+                    cut = selector.select(*here, self.merge, budget_ms=self.refine_ms)
+                    pass_started = selector.pass_started
+            except ValueError:  # Python also accepts parameters outside the native selector's domain.
+                self._cut_selector = None
+                self._pass_started = False
+                self._native_cut_bytes = None
+            else:
+                self._pass_started = pass_started
+                if cut != getattr(self, "_native_cut_bytes", None):
+                    self._native_cut_bytes = cut
+                    self._cut = {tuple(node) for node in np.frombuffer(cut, np.uint32).reshape(-1, 3).tolist()}
+                    self._cut_changed = True
+                return self._order_selection(here)
+
+        self._refine_python(here)
+        return self._order_selection(here)
+
+    def _refine_python(self, here):
+        x, z, height, fov, far, viewport, _ = here
+        focal = viewport / (2.0 * math.tan(math.radians(fov) / 2.0))
         first = self._cut is None
         if first:  # refined to the end: the first frame asks for the nodes it will draw, not for coarser ones
             root = (self.levels, 0, 0)
@@ -1001,15 +1082,18 @@ class QuadStreamer(_Uploads):
                     break
             if stop is not None and checked >= 16 and perf_counter() > stop:
                 break
-            self._check(self._queue.pop(), x, z, height, focal, cam.far)
+            self._check(self._queue.pop(), x, z, height, focal, far)
             checked += 1
+
+    def _order_selection(self, here) -> list:
+        x, z, height, _, far, _, _ = here
         if self._cut_changed or self._order is None:
             self._order = list(self._cut)
             self._order_boxes = self._boxes(self._order) if len(self._order) >= _VECTOR_FROM else None
             self._cut_changed, self._sel = False, None
         if self._sel is None or self._moved(self._sel_at, here):
             d = self._distances(self._order, x, z, height, self._order_boxes)
-            near = np.flatnonzero(d <= cam.far)
+            near = np.flatnonzero(d <= far)
             self._sel = [self._order[k] for k in near[np.argsort(d[near], kind="stable")]]
             self._sel_at = here
         return self._sel
@@ -1050,16 +1134,23 @@ class QuadStreamer(_Uploads):
         for up in range(1, self.levels - L + 1):
             yield (L + up, a >> up, b >> up)
 
-    def focus(self, x: float, z: float, height: float = 0.0) -> None:
+    def focus(self, x: float, z: float, height: float = 0.0, *, view=None) -> None:
         """Move the camera to world position (x, height, z) and stream for it. Call it once a frame.
 
         A camera that has not moved, with every selected node drawn and nothing building, costs
         nothing: the last frame's answer stands."""
+        self._focus_view = view
         got = self._tick()
-        if self._fading:
+        if self._fade_receipt is not None:
+            if self._native.stream_result(self._fade_receipt) is None:
+                return
+            self._finish_native_fade()
+            self._shown_for = None
+            self._quiet = False
+        elif self._fading:
             self._fade()
-        cam = self.engine.camera
-        still = (float(x), float(z), float(height), cam.fov, cam.far, self.engine.h, self.tau)
+        fov, far, (_, viewport), _ = self._projection(include_far=True)
+        still = (float(x), float(z), float(height), fov, far, viewport, self.tau)
         last = self._still
         if (self._quiet and not got and not self._fading and last is not None and last[3:] == still[3:]
                 and max(abs(last[0] - still[0]), abs(last[1] - still[1]), abs(last[2] - still[2])) < self.cell * 1e-3):
@@ -1111,11 +1202,26 @@ class QuadStreamer(_Uploads):
             else:
                 room -= self._upload(n, room)
 
-        for n in [n for n in self._drawn if n not in show]:
-            self._undraw(n)
-        for n in sorted(show - set(self._drawn), key=lambda n: self._distance(n, x, z, height)):
-            x0, z0, _ = self._box(n)
-            self._draw(n, (x0, 0.0, z0))
+        ordered = sorted(show - set(self._drawn), key=lambda n: self._distance(n, x, z, height))
+
+        if self._native is not None and not self._drawn.keys() <= show:
+            # Keep receipt-backed coverage for nodes the next cut would remove.
+            # When the next cut retains every drawn node, there is nothing to protect.
+            visible, _, _ = self._plan(selected, x, z, height, visible_only=True)
+            show_with_fallback = show | visible
+            keep.update(visible)
+        else:
+            show_with_fallback = show
+        native_cut_waiting = False
+        if self._native_crossfade:
+            native_cut_waiting = not self._publish_native_cut(show, show_with_fallback, ordered)
+        else:
+            for n in [n for n in self._drawn if n not in show_with_fallback]:
+                self._undraw(n)
+            for n in ordered:
+                x0, z0, _ = self._box(n)
+                if self._draw(n, (x0, 0.0, z0)) is False:
+                    break
 
         # The built nodes in use move to the end of _ready; past `cache` others, the least recently used go.
         for n in keep:
@@ -1128,7 +1234,10 @@ class QuadStreamer(_Uploads):
             self._stats["dropped"] += 1
             self._note("dropped", n)
         # Quiet: the refinement settled, nothing builds, and every selected node is drawn.
-        self._shown_for, self._shown_landed, self._waiting = selected, landed, bool(wanted)
+        publishing = self._native is not None and (bool(self._results) or not show <= self._drawn.keys())
+        publishing = publishing or native_cut_waiting or self._fade_receipt is not None
+        self._shown_for = None if publishing else selected
+        self._shown_landed, self._waiting = landed, bool(wanted) or publishing
         self._quiet = not (self._queue or self._pass_started or self._pending or self._waiting)
 
     def cancel(self) -> None:
@@ -1169,13 +1278,14 @@ class QuadStreamer(_Uploads):
             return
         with self._lock:
             self._todo = []  # no done callback submits to a pool shut down
+        self._cancel_native_fade()
         for c, (handle, _, out) in list(self._fading.items()):
             if out:
                 self._destroy(c, handle)
         self._fading.clear()
         super().close()
 
-    def _plan(self, selected, x, z, height) -> tuple[set, list, list]:
+    def _plan(self, selected, x, z, height, *, visible_only=False) -> tuple[set, list, list]:
         """What to draw for the selected nodes, the nodes to build for it, most error on screen first, and
         the built nodes waiting under a node drawn in their place, to keep till their siblings land.
 
@@ -1185,6 +1295,28 @@ class QuadStreamer(_Uploads):
         covers yet asks for its own selected nodes and for the level above them. With root fallback enabled,
         a camera inside the root can also ask for it: after a cold start or a teleport one build covers the
         whole tree. Once the root is drawn, it covers gaps until their detail lands."""
+        native_plan = getattr(self._cut_selector, "plan_coverage", None)
+        if native_plan is None:
+            show, wanted, parked = self._plan_coverage_python(selected, x, z, visible_only=visible_only)
+        else:
+            show, wanted, parked = self._plan_coverage_native(native_plan, selected, x, z, visible_only=visible_only)
+        if wanted and not visible_only:
+            fov, _, (_, viewport), _ = self._projection()
+            focal = viewport / (2.0 * math.tan(math.radians(fov) / 2.0))
+            d = self._distances(wanted, x, z, height)
+            err = np.array([self.error(n[0]) for n in wanted]) * focal / d
+            wanted = [wanted[k] for k in np.lexsort((-err, self._tiers(wanted, x, z, height)))]
+        return show, wanted, parked
+
+    def _plan_coverage_native(self, plan, selected, x, z, *, visible_only=False):
+        if not selected:
+            return set(), [], []
+        drawn = [node for node in self._drawn if not visible_only or node not in self._results]
+        drawable = drawn if visible_only else [node for node in self._ready if self._on_gpu(node)]
+        show, wanted, parked = plan(selected, drawable, drawn, x, z, self.root_fallback)
+        return set(show), wanted, parked
+
+    def _plan_coverage_python(self, selected, x, z, *, visible_only=False):
         sel = self._selected
         inner = set()  # the ancestors of the selected nodes
         for n in selected:
@@ -1198,10 +1330,16 @@ class QuadStreamer(_Uploads):
         below: dict | None = None  # node -> the drawn nodes under it, built on need
         wanted, parked = [], []
 
+        def visible(n):
+            return n in self._drawn and n not in self._results
+
         def ready(n):
+            if visible_only:
+                return visible(n)
             return n in self._ready and self._on_gpu(n)
 
-        def cover(n):
+        # Pass recursion explicitly so the working sets are released when planning ends.
+        def cover(n, visit):
             """The nodes that draw n's square now, and whether they cover all of what is picked in it."""
             nonlocal below
             if n in sel:
@@ -1211,6 +1349,8 @@ class QuadStreamer(_Uploads):
                 if below is None:
                     below = {}
                     for d in self._drawn:
+                        if visible_only and not visible(d):
+                            continue
                         for u in self._ancestors(d):
                             below.setdefault(u, []).append(d)
                 kept = below.get(n, [])
@@ -1219,7 +1359,7 @@ class QuadStreamer(_Uploads):
                 return [], True  # nothing in it is picked: beyond the far plane
             parts, short = [], []
             for k in self._children(n):
-                p, whole = cover(k)
+                p, whole = visit(k, visit)
                 parts += p
                 if not whole:
                     short.append(k)
@@ -1238,22 +1378,17 @@ class QuadStreamer(_Uploads):
             if use_root and not ready(root):
                 covered = set()
                 for d in self._drawn:
+                    if visible_only and not visible(d):
+                        continue
                     covered.add(d)
                     covered.update(self._ancestors(d))
                 if any(n not in covered for n in selected):
                     # One build covers the whole island: a cold start or a teleport never leaves a square
                     # empty once that build lands, and it draws under the detail as that detail comes in.
                     wanted.append(root)
-            parts, _ = cover(root)
+            parts, _ = cover(root, cover)
             show.update(parts)
-        if wanted:
-            wanted = list(dict.fromkeys(wanted))  # a node can be reached twice; build and upload it once
-            cam = self.engine.camera
-            focal = self.engine.h / (2.0 * math.tan(math.radians(cam.fov) / 2.0))
-            d = self._distances(wanted, x, z, height)
-            err = np.array([self.error(n[0]) for n in wanted]) * focal / d
-            wanted = [wanted[k] for k in np.lexsort((-err, self._tiers(wanted, x, z, height)))]
-        return show, wanted, parked
+        return show, list(dict.fromkeys(wanted)), parked
 
     def _tiers(self, nodes, x, z, height) -> np.ndarray:
         """Each node's turn to build: 0 near the camera, 1 in its view, 2 the rest. A node takes its parent's
@@ -1267,12 +1402,15 @@ class QuadStreamer(_Uploads):
         """Whether each node's square reaches into the camera's view, seen from above: within the horizontal
         field of view round the way the camera looks, or under it (within `height` metres of the point below
         it, which a camera looking down sees). A camera looking straight down sees every way."""
-        cam = self.engine.camera
-        fx, fz = float(cam.target[0] - cam.position[0]), float(cam.target[2] - cam.position[2])
+        fov, _, (width, viewport), direction = self._projection()
+        if direction is None:
+            cam = self.engine.camera
+            direction = cam.target - cam.position
+        fx, fy, fz = direction
         flat = math.hypot(fx, fz)
-        if flat < 1e-6 * max(float(np.linalg.norm(cam.target - cam.position)), 1e-9):
+        if flat < 1e-6 * max(math.hypot(fx, fy, fz), 1e-9):
             return np.ones(len(nodes), bool)
-        half = math.atan(math.tan(math.radians(cam.fov) / 2.0) * self.engine.w / max(self.engine.h, 1))
+        half = math.atan(math.tan(math.radians(fov) / 2.0) * width / max(viewport, 1))
         x0, z0, side = self._boxes(nodes)
         vx, vz = x0 + side / 2 - x, z0 + side / 2 - z
         dist = np.hypot(vx, vz)
@@ -1281,6 +1419,56 @@ class QuadStreamer(_Uploads):
         angle = np.arccos(np.clip(cos, -1.0, 1.0))
         reach = np.arcsin(np.clip(r / np.maximum(dist, 1e-9), 0.0, 1.0))
         return (dist <= r) | (dist - r <= height) | (angle <= half + reach)
+
+    def _cancel_native_fade(self):
+        if self._fade_receipt is not None:
+            self._native.stream_discard_results([self._fade_receipt])
+            self._finish_native_fade()
+        self._fade_staged.clear()
+
+    def _finish_native_fade(self):
+        self._fade_receipt = None
+        for node, (handle, _, _) in self._fading.items():
+            self._destroy(node, handle)
+        self._fading.clear()
+
+    def _publish_native_cut(self, show, fallback, ordered):
+        """Keep old coverage until all incoming cells are resident."""
+        for node in self._fade_staged - show:
+            self._undraw(node)
+        self._fade_staged.intersection_update(show)
+        for node in ordered:
+            x, z, _ = self._box(node)
+            if super()._draw(node, (x, 0.0, z)) is False:
+                return False
+            if node in self._drawn:
+                self._fade_staged.add(node)
+        if self._results or not show <= self._drawn.keys():
+            return False
+
+        outgoing = self._drawn.keys() - fallback
+        incoming = self._fade_staged & show
+
+        def members(nodes):
+            return [(draw.key, draw.version) for node in sorted(nodes)
+                    if (draw := self._drawn[node]) is not None and draw.parts]
+
+        fade_in, fade_out = members(incoming), members(outgoing)
+        if fade_in or fade_out:
+            receipt = next(self.engine._cell_versions)
+            if not self._native.stream_transition(receipt, fade_in, fade_out, self.crossfade):
+                return False
+            self._fade_receipt = receipt
+        self._fade_staged.difference_update(incoming)
+        for node in outgoing:
+            handle = self._drawn.pop(node)
+            self._note("undrawn", node)
+            if handle is not None:
+                if self._fade_receipt is None:
+                    self._destroy(node, handle)
+                else:
+                    self._fading[node] = (handle, 0.0, True)
+        return True
 
     @_deferred.deferred_in_pipeline(find=_streamer_engine)
     def _draw(self, c, pos):
@@ -1293,12 +1481,13 @@ class QuadStreamer(_Uploads):
             self._note("drawn", c)
             self._fading[c] = (handle, 2 * perf_counter() - started - self.crossfade, False)
             return
-        super()._draw(c, pos)
-        if self._drawn[c] is not None:
+        if super()._draw(c, pos) is False:
+            return False
+        if self._drawn.get(c) is not None:
             self._fading[c] = (self._drawn[c], perf_counter(), False)
 
     def _undraw(self, c):
-        if self._closed or not self.crossfade or self._drawn.get(c) is None:
+        if self._native_crossfade or self._closed or not self.crossfade or self._drawn.get(c) is None or c in self._results:
             self._fading.pop(c, None)
             return super()._undraw(c)
         handle = self._drawn.pop(c)
@@ -1321,6 +1510,9 @@ class QuadStreamer(_Uploads):
         """Step every fade; a node faded out is destroyed and stays built, for the cache to keep or free."""
         now = perf_counter()
         for c, (handle, started, out) in list(self._fading.items()):
+            if c in self._results:
+                self._fading[c] = (handle, now, out)
+                continue
             t = min((now - started) / self.crossfade, 1.0)
             if t < 1.0:
                 self._set_fade(handle, -(1.0 - t) if out else t)
@@ -1333,12 +1525,12 @@ class QuadStreamer(_Uploads):
 
     def drawn(self) -> set[tuple[int, int, int]]:
         """The nodes drawn now, empty ones (build returned None) included; not those fading out."""
-        return set(self._drawn)
+        return self._drawn.keys() - self._fade_staged
 
     @property
     def settled(self) -> bool:
         """Nothing building or uploading, and every node the camera needs is drawn."""
-        return self._quiet and not self._fading
+        return self._quiet and not self._fading and self._fade_receipt is None
 
     def stats(self) -> dict:
         """held (built or building), drawn nodes by level, built, dropped, and the longest frame in ms."""

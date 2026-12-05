@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use crate::contact::ContactSnapshot;
+
 use super::sim::V3;
 use super::terrain::{Obstacle, Surface, Terrain};
 
@@ -14,6 +16,10 @@ pub enum Ground {
     Tiles {
         terrain: Arc<Terrain>,
         origin: V3,
+    },
+    Snapshot {
+        contact: Arc<ContactSnapshot>,
+        grip: f64,
     },
     Flat {
         level: f64,
@@ -95,6 +101,27 @@ impl Ground {
         }
     }
 
+    pub fn contact_snapshot(contact: Arc<ContactSnapshot>, grip: f64) -> Result<Self, String> {
+        if !grip.is_finite() || grip < 0.0 {
+            return Err("contact snapshot needs a finite, non-negative grip".into());
+        }
+        Ok(Self::Snapshot { contact, grip })
+    }
+
+    pub(super) fn wheel_contact(&self, x: f64, z: f64, near: f64) -> Option<(f64, V3, f64)> {
+        if let Self::Snapshot { contact, grip } = self {
+            const STEP: f64 = 0.05;
+            let height = contact.height(x, z, Some(near)).ok()?;
+            let neighbor = |x, z| contact.height(x, z, Some(height)).unwrap_or(height);
+            let dx = (height - neighbor(x + STEP, z)) / STEP;
+            let dz = (height - neighbor(x, z + STEP)) / STEP;
+            let length = dx.hypot(dz).hypot(1.0);
+            return Some((height, [dx / length, 1.0 / length, dz / length], *grip));
+        }
+        self.surface(x, z, near)
+            .map(|s| (s.height, s.normal, s.grip))
+    }
+
     pub fn surface(&self, x: f64, z: f64, near: f64) -> Option<Surface> {
         let Self::Tiles { terrain, origin } = self else {
             return None;
@@ -128,6 +155,7 @@ impl Ground {
     pub(super) fn height_if_present(&self, x: f64, z: f64, near: f64) -> Option<f64> {
         match self {
             Self::Tiles { .. } => self.surface(x, z, near).map(|sample| sample.height),
+            Self::Snapshot { contact, .. } => contact.height(x, z, Some(near)).ok(),
             _ => Some(self.height(x, z, near)),
         }
     }
@@ -139,6 +167,9 @@ impl Ground {
             Self::Tiles { .. } => self
                 .surface(x, z, near)
                 .map_or(f64::NEG_INFINITY, |s| s.height),
+            Self::Snapshot { .. } => self
+                .height_if_present(x, z, near)
+                .unwrap_or(f64::NEG_INFINITY),
             Self::Flat { level, .. } => *level,
             Self::Profile {
                 points,
@@ -170,7 +201,9 @@ impl Ground {
     pub fn grip(&self, _x: f64, _z: f64) -> f64 {
         match self {
             Self::Tiles { .. } => self.surface(_x, _z, 0.0).map_or(0.0, |s| s.grip),
-            Self::Flat { grip, .. } | Self::Profile { grip, .. } => *grip,
+            Self::Flat { grip, .. } | Self::Profile { grip, .. } | Self::Snapshot { grip, .. } => {
+                *grip
+            }
         }
     }
 }
