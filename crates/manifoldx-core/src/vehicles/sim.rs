@@ -583,7 +583,7 @@ fn step_inner(
             for along in SAMPLES {
                 let x = mount[0] + ax[0] * wheel.radius * along;
                 let z = mount[2] + ax[2] * wheel.radius * along;
-                if let Some(contact) = ground.wheel_contact(x, z, near[index]) {
+                if let Some(contact) = ground.wheel_contact(x, z, near[index], mount[1]) {
                     let centre = contact.0 + wheel.radius * (1.0 - along * along).sqrt();
                     if best.is_none_or(|(height, _)| centre > height) {
                         best = Some((centre, contact));
@@ -1062,10 +1062,11 @@ fn body_on_ground(
     let mut touching = false;
     for offset in &offsets {
         let height = ground
-            .height_if_present(
+            .body_support(
                 body.pos[0] + offset[0],
                 body.pos[2] + offset[2],
                 body.pos[1] + offset[1],
+                body.pos[1],
             )
             .unwrap_or(f64::NEG_INFINITY);
         heights.push(height);

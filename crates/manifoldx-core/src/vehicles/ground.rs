@@ -108,11 +108,23 @@ impl Ground {
         Ok(Self::Snapshot { contact, grip })
     }
 
-    pub(super) fn wheel_contact(&self, x: f64, z: f64, near: f64) -> Option<(f64, V3, f64)> {
+    pub(super) fn wheel_contact(
+        &self,
+        x: f64,
+        z: f64,
+        near: f64,
+        mount_height: f64,
+    ) -> Option<(f64, V3, f64)> {
         if let Self::Snapshot { contact, grip } = self {
             const STEP: f64 = 0.05;
-            let height = contact.height(x, z, Some(near)).ok()?;
-            let neighbor = |x, z| contact.height(x, z, Some(height)).unwrap_or(height);
+            let height = contact.support(x, z, Some(near), mount_height).ok()??;
+            let neighbor = |x, z| {
+                contact
+                    .support(x, z, Some(height), mount_height)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(height)
+            };
             let dx = (height - neighbor(x + STEP, z)) / STEP;
             let dz = (height - neighbor(x, z + STEP)) / STEP;
             let length = dx.hypot(dz).hypot(1.0);
@@ -157,6 +169,15 @@ impl Ground {
             Self::Tiles { .. } => self.surface(x, z, near).map(|sample| sample.height),
             Self::Snapshot { contact, .. } => contact.height(x, z, Some(near)).ok(),
             _ => Some(self.height(x, z, near)),
+        }
+    }
+
+    pub(super) fn body_support(&self, x: f64, z: f64, near: f64, center_y: f64) -> Option<f64> {
+        match self {
+            Self::Snapshot { contact, .. } => {
+                contact.support(x, z, Some(near), center_y).ok().flatten()
+            }
+            _ => self.height_if_present(x, z, near),
         }
     }
 

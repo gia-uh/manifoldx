@@ -190,8 +190,20 @@ impl ContactSnapshot {
 
     /// Resolve wheel contact, preferring the deck nearest a finite height hint.
     pub fn height(&self, x: f64, z: f64, hint: Option<f64>) -> Result<f64, Uncovered> {
+        self.support(x, z, hint, f64::INFINITY)
+            .map(|height| height.expect("unbounded contact always falls back to terrain"))
+    }
+
+    /// Find a support surface reachable from below the given upper limit.
+    pub(crate) fn support(
+        &self,
+        x: f64,
+        z: f64,
+        hint: Option<f64>,
+        ceiling: f64,
+    ) -> Result<Option<f64>, Uncovered> {
         if !x.is_finite() || !z.is_finite() {
-            return Ok(f64::NAN);
+            return Ok(Some(f64::NAN));
         }
         let hint = hint.filter(|h| h.is_finite());
         let rank = |y: f64| hint.map_or(-y, |h| (y - h).abs());
@@ -203,6 +215,7 @@ impl ContactSnapshot {
                 .roads
                 .iter()
                 .filter_map(|t| t.height(x, z, self.rules.edge_epsilon))
+                .filter(|&y| y <= ceiling)
             {
                 if best.is_none_or(|old| rank(y) < rank(old)) {
                     best = Some(y);
@@ -224,14 +237,17 @@ impl ContactSnapshot {
             }
         }
         let ground = || tile.ground.height(&self.grid, x, z);
-        let Some(y) = road else { return Ok(ground()) };
+        let Some(y) = road else {
+            let bank = ground();
+            return Ok((ceiling == f64::INFINITY || bank <= ceiling).then_some(bank));
+        };
         if let Some(h) = hint.filter(|h| h - y > 0.5) {
             let bank = ground();
-            if bank - y > 1.0 && h >= bank - self.rules.bank_clearance {
-                return Ok(bank);
+            if bank <= ceiling && bank - y > 1.0 && h >= bank - self.rules.bank_clearance {
+                return Ok(Some(bank));
             }
         }
-        Ok(y)
+        Ok(Some(y))
     }
 
     /// Find the lowest roof within range above the given height.
@@ -332,6 +348,40 @@ mod tests {
         assert!(state.load.iter().sum::<f64>() > 0.0);
         assert!(sim.place(40.0, 6.0, 40.0, 0.0).is_err());
         assert_eq!(sim.pose().0, position);
+    }
+
+    #[test]
+    fn a_vehicle_below_a_surface_does_not_snap_through_it() {
+        use crate::vehicles::{sim::test_car, Controls, Ground, Sim};
+
+        let tile = Arc::new(ContactTile {
+            ground: GroundWindow::new([0, 0], [2, 2], vec![8.0; 4]).unwrap(),
+            roads: vec![triangle(0.0)],
+            roofs: vec![],
+            obstacles: vec![],
+        });
+        let contact = Arc::new(snapshot(HashMap::from([((0, 0), tile)])));
+        let mut sim = Sim::new(test_car()).unwrap();
+        sim.set_ground(Ground::contact_snapshot(contact, 1.0).unwrap());
+        sim.place(4.5, 0.0, 3.0, 0.0).unwrap();
+        sim.set_controls(Controls {
+            throttle: 0.6,
+            ..Controls::default()
+        })
+        .unwrap();
+
+        for tick in 1..=180 {
+            sim.step();
+            let state = sim.snapshot();
+            assert!(
+                state.position[1] < 2.0 && state.velocity[1].abs() < 5.0,
+                "step {tick}: position {:?}, velocity {:?}, supports {:?}",
+                state.position,
+                state.velocity,
+                state.ground_y,
+            );
+        }
+        assert!(sim.pose().0[0] > 6.0);
     }
 
     #[test]
