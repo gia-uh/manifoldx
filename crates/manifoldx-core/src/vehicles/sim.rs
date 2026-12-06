@@ -368,6 +368,11 @@ impl Sim {
             &self.ground,
             self.controls,
         );
+        if let Ground::Snapshot { contact, grip } = &self.ground {
+            let contact = contact.clone();
+            let grip = *grip;
+            super::collision::snapshot_walls(self, &contact, grip);
+        }
     }
 
     /// Run `substeps` fixed steps. Zero or an unbounded count is rejected.
