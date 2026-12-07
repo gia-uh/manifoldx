@@ -1456,7 +1456,12 @@ class QuadStreamer(_Uploads):
         fade_in, fade_out = members(incoming), members(outgoing)
         if fade_in or fade_out:
             receipt = next(self.engine._cell_versions)
-            if not self._native.stream_transition(receipt, fade_in, fade_out, self.crossfade):
+            # Hidden staged cells do not cover the complementary dither mask.
+            # Activate a first cut whole, with no old geometry to fade against.
+            covered = any(draw is not None and draw.parts
+                          for node, draw in self._drawn.items() if node not in self._fade_staged)
+            duration = self.crossfade if covered else 0.0
+            if not self._native.stream_transition(receipt, fade_in, fade_out, duration):
                 return False
             self._fade_receipt = receipt
         self._fade_staged.difference_update(incoming)
