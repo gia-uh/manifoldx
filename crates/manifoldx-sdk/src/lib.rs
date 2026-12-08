@@ -221,3 +221,54 @@ pub struct FrameOutput {
 /// and output expire when the call returns. Unwinding across the ABI is invalid.
 pub type FramePolicyFn =
     unsafe extern "C" fn(*mut c_void, *const FrameInput, *mut FrameOutput) -> i32;
+
+/// Private desktop extension. The v7 capsule and its layouts remain valid.
+pub const FRAME_POLICY_V8_NAME: &CStr = c"manifoldx.frame_policy.v8";
+pub const MAX_FRAME_QUADS: usize = 256;
+
+/// One solid quad in physical pixels, with a top-left screen origin.
+/// Positive rotation (radians) is clockwise about the center. Straight-alpha
+/// sRGB channels are in [0, 1]. Later quads paint over earlier ones.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FrameQuad {
+    pub center: [f32; 2],
+    pub size: [f32; 2],
+    pub rotation: f32,
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FrameInputV8 {
+    pub base: FrameInput,
+    /// Highest capture ID admitted. Repeat a pending ID until admitted.
+    pub capture_ack: u64,
+    /// 1 if the acquired target supports frame capture, otherwise 0.
+    pub capture_supported: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FrameOutputV8 {
+    pub base: FrameOutput,
+    /// Zero disables capture. A fresh, increasing ID requests the frame
+    /// drawn with this output. When full, the engine leaves the ID unacknowledged.
+    pub capture_id: u64,
+    pub quad_count: u32,
+    pub quads: [FrameQuad; MAX_FRAME_QUADS],
+}
+
+impl Default for FrameOutputV8 {
+    fn default() -> Self {
+        Self {
+            base: FrameOutput::default(),
+            capture_id: 0,
+            quad_count: 0,
+            quads: [FrameQuad::default(); MAX_FRAME_QUADS],
+        }
+    }
+}
+
+pub type FramePolicyV8Fn =
+    unsafe extern "C" fn(*mut c_void, *const FrameInputV8, *mut FrameOutputV8) -> i32;
