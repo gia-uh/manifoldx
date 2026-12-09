@@ -17,7 +17,31 @@
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
+mod contact;
+mod cut;
+mod frames;
+
+// Record the attachment itself, including any wait before Python starts. The
+// thread-local probe counts owner-thread entries without counting workers.
+pub(crate) fn attach_python<F, R>(f: F) -> R
+where
+    F: for<'py> FnOnce(Python<'py>) -> R + pyo3::marker::Ungil,
+    R: pyo3::marker::Ungil,
+{
+    use manifoldx_core::frame_probe::{self, Site};
+    frames::count_desktop_python_entry();
+    let _entry = frame_probe::span(Site::PythonAttach);
+    Python::attach(f)
+}
+
+mod graphics;
+mod gui;
+mod kernel;
+mod road_terrain;
 mod runtime;
+mod stream_builder;
+mod stream_cells;
+mod vehicles;
 
 use manifoldx_core::ecs::{
     ColumnData, ComponentPayload, ElementType, EntityError, EntityId, EntitySlots, SlotState,
@@ -36,6 +60,7 @@ fn bootstrap(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     info.set_item("core", manifoldx_core::RUNTIME_NAME)?;
     info.set_item("version", manifoldx_core::VERSION)?;
     info.set_item("runtime", manifoldx_core::RUNTIME_STATUS)?;
+    info.set_item("graphics", "native desktop base")?;
     info.set_item("python", format!("{}.{}", pyver.major, pyver.minor))?;
     Ok(info)
 }
@@ -556,6 +581,35 @@ impl PyNativeWorld {
         result.map_err(map_world_error)
     }
 
+    fn register_scene_component(&self, name: &str, kind: &str, width: u32) -> PyResult<usize> {
+        let element = parse_element(kind)?;
+        self.lock()?
+            .register_scene_component(name, element, width)
+            .map_err(map_world_error)
+    }
+
+    fn live_handles(&self, slots: Vec<u32>) -> PyResult<Vec<(u32, u64)>> {
+        let world = self.lock()?;
+        Ok(slots
+            .into_iter()
+            .filter_map(|slot| world.live_identity(slot))
+            .map(|entity| (entity.slot(), entity.generation()))
+            .collect())
+    }
+
+    fn live_mask<'py>(
+        &self,
+        py: Python<'py>,
+        handles: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let ids = decode_handles(py, handles)?;
+        let live: Vec<u8> = {
+            let world = self.lock()?;
+            ids.into_iter().map(|id| u8::from(world.live_identity(id.slot()) == Some(id))).collect()
+        };
+        Ok(PyBytes::new(py, &live))
+    }
+
     /// Publish `count` entities with `{component_name: 2-D array}` payloads.
     ///
     /// Each payload is C-contiguous with dtype `float32` or `uint32` and shape
@@ -868,6 +922,7 @@ impl PyNativeWorld {
         dict.set_item("name", &readout.schema.name)?;
         dict.set_item("kind", readout.schema.element.as_str())?;
         dict.set_item("width", readout.schema.width)?;
+        dict.set_item("version", readout.version)?;
         dict.set_item("count", readout.ids.len())?;
         dict.set_item("handles", PyBytes::new(py, &handles))?;
         dict.set_item("membership", PyBytes::new(py, &membership))?;
@@ -919,7 +974,21 @@ impl PyNativeWorld {
 fn _core_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bootstrap, m)?)?;
     m.add_class::<PyEntitySlots>()?;
+    m.add_class::<contact::PyContactTile>()?;
+    m.add_class::<contact::PyContactSnapshot>()?;
+    m.add_class::<contact::PyContactFeed>()?;
     m.add_class::<PyNativeWorld>()?;
     m.add_class::<runtime::PyNativeRuntime>()?;
+    graphics::register(m)?;
+    road_terrain::register(m)?;
+    stream_builder::register(m)?;
+    frames::register(m)?;
+    kernel::register(m)?;
+    cut::register(m)?;
+    m.add_class::<vehicles::PyVehicleSim>()?;
+    m.add_class::<vehicles::PyVehicleFleet>()?;
+    m.add_class::<vehicles::PyFleetCheckpoint>()?;
+    m.add_class::<vehicles::PyVehicleTerrain>()?;
+    m.add_class::<vehicles::PyVehicleRuntime>()?;
     Ok(())
 }

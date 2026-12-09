@@ -420,3 +420,23 @@ def test_a_build_reports_its_job_from_a_process(tmp_path):
         assert sorted(tuple(j["key"]) for j in jobs)[0] == (-2, -2)
     finally:
         counters.stop()
+
+
+def build_two_dimensional(i, j):
+    """A square whose triangle list is (M, 3), the shape the registry also accepts."""
+    pos = np.array([[0, 0, 0], [8, 0, 0], [0, 0, 8], [8, 0, 8]], np.float32)
+    return MeshData(pos, np.tile([0, 1, 0], (4, 1)).astype(np.float32), np.full((4, 3), 0.5, np.float32),
+                    np.array([[0, 2, 1], [1, 2, 3]], np.uint32))
+
+
+def test_a_two_dimensional_triangle_list_draws_every_index():
+    """index_count is the number of indices, not the number of triangles."""
+    engine = _offscreen_engine()
+    s = Streamer(engine, cell=8.0, build=build_two_dimensional)
+    try:
+        _settle(engine, s, 4.0, 4.0)
+        cell = s._ready[(0, 0)]
+        buffers = engine._geometry_registry.get_gpu_buffers(s._gpu[(0, 0)]["id"])
+        assert buffers["index_count"] == cell.geo["indices"].size == 6
+    finally:
+        s.close()

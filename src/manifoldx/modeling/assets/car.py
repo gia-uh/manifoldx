@@ -1738,31 +1738,37 @@ def _cabin(p: CarParams, parts, piece, xu):
 # --- in an engine --------------------------------------------------------------------------------------------
 
 
-def spawn_car(engine, car: Vehicle, at=(0.0, 0.0, 0.0), yaw=0.0, palette=None, lights=True, texture=None) -> dict:
-    """Spawn every piece of the car; returns {part name: [entity handles]}. With lights, lamps and beacons draw unlit.
-
-    texture: the path of an albedo image laid out as ATLAS; it replaces the palette's colours on everything but
-    the glass and the lit lamps. The car's own palette adds a colour for each hex livery it wears.
-    """
-    from manifoldx.components import Material, Mesh as MeshComponent, Transform
+def car_drawables(engine, car: Vehicle, palette=None, lights=True, texture=None):
+    """Yield each closed model part, its geometry and its graphics material."""
     from manifoldx.resources import BasicMaterial, StandardMaterial
     from manifoldx.textures import load_texture
 
     pal = {**car.palette, **(palette or {})}
     lit = ("lamp", "tail", "beacon_a", "beacon_b")
     albedo = load_texture(engine, texture) if texture else None
-    handles = {}
     for part in car.parts:
-        handles[part.name] = []
         for mat, mesh in part.pieces.items():
             colour, rough, metal = pal[mat]
             if lights and mat in lit:
-                m = BasicMaterial(color=colour)
+                material = BasicMaterial(color=colour)
             elif mat == "glass":
-                m = StandardMaterial(color=colour, roughness=rough, metallic=metal, opacity=0.55)
+                material = StandardMaterial(color=colour, roughness=rough, metallic=metal, opacity=0.55)
             else:
-                m = StandardMaterial(color=colour, roughness=rough, metallic=metal, albedo_map=albedo)
-            handles[part.name].append(engine.spawn(MeshComponent(mesh.to_geometry()), Material(m), Transform()))
+                material = StandardMaterial(color=colour, roughness=rough, metallic=metal, albedo_map=albedo)
+            yield part, mesh.to_geometry(), material
+
+
+def spawn_car(engine, car: Vehicle, at=(0.0, 0.0, 0.0), yaw=0.0, palette=None, lights=True, texture=None) -> dict:
+    """Spawn every piece of the car; returns {part name: [entity handles]}. With lights, lamps and beacons draw unlit.
+
+    texture: the path of an albedo image laid out as ATLAS; it replaces the palette's colours on everything but
+    the glass and the lit lamps. The car's own palette adds a colour for each hex livery it wears.
+    """
+    from manifoldx.components import Material, Mesh, Transform
+
+    handles = {part.name: [] for part in car.parts}
+    for part, geometry, material in car_drawables(engine, car, palette, lights, texture):
+        handles[part.name].append(engine.spawn(Mesh(geometry), Material(material), Transform()))
     place_car(handles, car, at, yaw)
     return handles
 

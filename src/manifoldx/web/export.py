@@ -47,6 +47,10 @@ def capture_engine(module: str | None, script: str | None, app_args: list[str]):
     (None, None) when it never did."""
     from manifoldx.engine import Engine
 
+    # Capture patches the Python reference's `Engine.run` and transpiles that
+    # frame; the Rust core does not cross to the browser or to glTF yet.
+    os.environ.setdefault("MANIFOLDX_CORE", "python")
+
     captured = []
 
     def run(engine):

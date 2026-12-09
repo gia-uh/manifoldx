@@ -4,6 +4,10 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+[dependencies]
+glam = "0.30"
+manifold-rust = "0.19.6"
+
 [lib]
 name = "manifoldx_core"
 path = "src/lib.rs"

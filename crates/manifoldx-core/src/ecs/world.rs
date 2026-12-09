@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use super::entity_slots::{EntityError, EntityId, EntitySlots};
+use super::entity_slots::{EntityError, EntityId, EntitySlots, SlotState};
 
 /// The widest row a component can declare, in scalars.
 ///
@@ -175,6 +175,8 @@ pub struct ComponentPayload {
 pub struct ComponentReadout {
     /// The component's registered schema.
     pub schema: ComponentSchema,
+    /// Committed column version.
+    pub version: u64,
     /// The entities read, in request order or ascending slot order.
     pub ids: Vec<EntityId>,
     /// Membership flags, parallel to `ids`.
@@ -382,6 +384,7 @@ impl From<EntityError> for WorldError {
 
 #[derive(Debug)]
 struct Column {
+    version: u64,
     schema: ComponentSchema,
     data: ColumnData,
     /// One bit per slot, in slot order.
@@ -408,6 +411,7 @@ impl Column {
             })?;
         members.resize(words, 0);
         Ok(Self {
+            version: 0,
             schema,
             data,
             members,
@@ -448,6 +452,7 @@ pub struct F32Rows<'a> {
     target_members: &'a [u64],
     source_members: &'a [u64],
     width: usize,
+    excluded_slot: Option<usize>,
 }
 
 impl F32Rows<'_> {
@@ -461,7 +466,9 @@ impl F32Rows<'_> {
             .enumerate()
         {
             let bit = 1u64 << (slot % 64);
-            if self.target_members[slot / 64] & self.source_members[slot / 64] & bit != 0 {
+            if Some(slot) != self.excluded_slot
+                && self.target_members[slot / 64] & self.source_members[slot / 64] & bit != 0
+            {
                 visit(target, source);
                 count += 1;
             }
@@ -484,6 +491,19 @@ impl World {
     /// Lend two distinct, equally wide non-marker f32 columns to a native kernel.
     /// Dead rows never carry membership; callers cannot retain the borrow.
     pub fn f32_rows(&mut self, target: usize, source: usize) -> Result<F32Rows<'_>, &'static str> {
+        self.f32_rows_except(target, source, None)
+    }
+
+    /// Exclude a solver-owned identity, allowing a later occupant of its slot.
+    pub(crate) fn f32_rows_except(
+        &mut self,
+        target: usize,
+        source: usize,
+        excluded: Option<EntityId>,
+    ) -> Result<F32Rows<'_>, &'static str> {
+        let excluded_slot = excluded
+            .filter(|id| self.slots.validate_alive(std::slice::from_ref(id)).is_ok())
+            .map(|id| id.slot() as usize);
         if target == source {
             return Err("native columns must be distinct");
         }
@@ -504,6 +524,7 @@ impl World {
             let (left, right) = self.columns.split_at_mut(target);
             (&mut right[0], &left[source])
         };
+        t.version = self.version;
         let (ColumnData::F32(target), ColumnData::F32(source)) = (&mut t.data, &s.data) else {
             unreachable!()
         };
@@ -513,7 +534,70 @@ impl World {
             target_members: &t.members,
             source_members: &s.members,
             width: t.schema.width as usize,
+            excluded_slot,
         })
+    }
+
+    pub(crate) fn visit_kernel_entity(
+        &mut self,
+        index: usize,
+        entity: EntityId,
+        writes: bool,
+        visit: impl FnOnce(&mut [f32]),
+    ) -> Result<usize, &'static str> {
+        if self.live_identity(entity.slot()) != Some(entity) {
+            return Ok(0);
+        }
+        let column = self.columns.get_mut(index).ok_or("unknown kernel column")?;
+        if !column.is_member(entity.slot()) {
+            return Ok(0);
+        }
+        let ColumnData::F32(data) = &mut column.data else {
+            return Err("kernel column requires float32 rows");
+        };
+        let width = column.schema.width as usize;
+        let start = entity.slot() as usize * width;
+        visit(&mut data[start..start + width]);
+        if writes {
+            self.version += 1;
+            column.version = self.version;
+        }
+        Ok(1)
+    }
+
+    /// Visit contiguous runs of native members, in ascending slot order.
+    pub(crate) fn visit_kernel_runs(
+        &mut self,
+        index: usize,
+        writes: bool,
+        mut visit: impl FnMut(&mut [f32]),
+    ) -> Result<usize, &'static str> {
+        let column = self.columns.get_mut(index).ok_or("unknown kernel column")?;
+        let ColumnData::F32(data) = &mut column.data else {
+            return Err("kernel column requires float32 rows");
+        };
+        let width = column.schema.width as usize;
+        if width == 0 {
+            return Err("kernel column cannot be a marker");
+        }
+        let mut count = 0;
+        for (word_id, &members) in column.members.iter().enumerate() {
+            let mut active = members;
+            while active != 0 {
+                let first = active.trailing_zeros();
+                let len = (active >> first).trailing_ones();
+                let start = (word_id * 64 + first as usize) * width;
+                let end = start + len as usize * width;
+                visit(&mut data[start..end]);
+                count += len as usize;
+                active &= !((u64::MAX >> (64 - len)) << first);
+            }
+        }
+        if writes && count != 0 {
+            self.version += 1;
+            column.version = self.version;
+        }
+        Ok(count)
     }
 
     /// Allocate the fixed slot table and an empty schema.
@@ -530,6 +614,14 @@ impl World {
     /// Fixed entity capacity.
     pub const fn capacity(&self) -> u32 {
         self.slots.capacity()
+    }
+
+    /// Current identity of a live slot, if any.
+    pub fn live_identity(&self, slot: u32) -> Option<EntityId> {
+        if self.slots.state_of(slot) != Some(SlotState::Alive) {
+            return None;
+        }
+        self.slots.current_identity(slot).ok()
     }
 
     /// Number of live entities.
@@ -563,6 +655,26 @@ impl World {
         element: ElementType,
         width: u32,
     ) -> Result<usize, WorldError> {
+        self.register_column(name, element, width, false)
+    }
+
+    /// Add an empty column while the scene owner has exclusive access.
+    pub fn register_scene_component(
+        &mut self,
+        name: &str,
+        element: ElementType,
+        width: u32,
+    ) -> Result<usize, WorldError> {
+        self.register_column(name, element, width, true)
+    }
+
+    fn register_column(
+        &mut self,
+        name: &str,
+        element: ElementType,
+        width: u32,
+        allow_published: bool,
+    ) -> Result<usize, WorldError> {
         if name.trim().is_empty() {
             return Err(WorldError::EmptyName);
         }
@@ -571,7 +683,7 @@ impl World {
                 name: name.to_string(),
             });
         }
-        if self.published {
+        if self.published && !allow_published {
             return Err(WorldError::SchemaLocked {
                 name: name.to_string(),
             });
@@ -622,9 +734,65 @@ impl World {
         count: u32,
         payloads: &[ComponentPayload],
     ) -> Result<Vec<EntityId>, WorldError> {
+        self.spawn_batches([(count, payloads)])
+    }
+
+    /// Publish all batches with one reservation after validating every payload.
+    pub fn spawn_batches<'a>(
+        &mut self,
+        batches: impl IntoIterator<Item = (u32, &'a [ComponentPayload])>,
+    ) -> Result<Vec<EntityId>, WorldError> {
+        let batches: Vec<_> = batches.into_iter().collect();
+        let mut count = 0u32;
+        for &(n, payloads) in &batches {
+            self.validate_spawn(n, payloads)?;
+            count = count.checked_add(n).ok_or(WorldError::LengthOverflow {
+                component: "spawn batch".into(),
+                rows: count as usize,
+                width: n,
+            })?;
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let ids = self.slots.reserve(count)?;
+        if let Err(error) = self.slots.commit(&ids) {
+            let _ = self.slots.cancel(&ids);
+            return Err(error.into());
+        }
+        self.published = true;
+
+        for id in &ids {
+            for column in &mut self.columns {
+                column.clear_row(id.slot());
+            }
+        }
+        let mut start = 0;
+        for (count, payloads) in batches {
+            let end = start + count as usize;
+            let batch = &ids[start..end];
+            for payload in payloads {
+                let column = &mut self.columns[payload.component];
+                column.version = self.version + 1;
+                let width = column.schema.width as usize;
+                for (row, id) in batch.iter().enumerate() {
+                    let start = id.slot() as usize * width;
+                    payload
+                        .data
+                        .copy_row_into(row, width, &mut column.data, start);
+                    column.set_member(id.slot(), true);
+                }
+            }
+            start = end;
+        }
+        self.version += 1;
+        Ok(ids)
+    }
+
+    fn validate_spawn(&self, count: u32, payloads: &[ComponentPayload]) -> Result<(), WorldError> {
         if count == 0 {
             if payloads.is_empty() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             return Err(WorldError::PayloadForEmptyBatch);
         }
@@ -667,32 +835,7 @@ impl World {
                 });
             }
         }
-
-        let ids = self.slots.reserve(count)?;
-        if let Err(error) = self.slots.commit(&ids) {
-            let _ = self.slots.cancel(&ids);
-            return Err(error.into());
-        }
-        self.published = true;
-
-        for id in &ids {
-            for column in &mut self.columns {
-                column.clear_row(id.slot());
-            }
-        }
-        for payload in payloads {
-            let column = &mut self.columns[payload.component];
-            let width = column.schema.width as usize;
-            for (row, id) in ids.iter().enumerate() {
-                let start = id.slot() as usize * width;
-                payload
-                    .data
-                    .copy_row_into(row, width, &mut column.data, start);
-                column.set_member(id.slot(), true);
-            }
-        }
-        self.version += 1;
-        Ok(ids)
+        Ok(())
     }
 
     /// Overwrite whole rows of an existing component on selected entities.
@@ -762,6 +905,7 @@ impl World {
             );
         }
         self.version += 1;
+        column.version = self.version;
         Ok(ids.len())
     }
 
@@ -838,6 +982,7 @@ impl World {
             _ => unreachable!("payload kind is validated before a field write"),
         }
         self.version += 1;
+        column.version = self.version;
         Ok(ids.len())
     }
 
@@ -852,7 +997,10 @@ impl World {
         self.slots.destroy(ids)?;
         for id in ids {
             for column in &mut self.columns {
-                column.clear_row(id.slot());
+                if column.is_member(id.slot()) {
+                    column.version = self.version + 1;
+                    column.clear_row(id.slot());
+                }
             }
         }
         self.version += 1;
@@ -873,6 +1021,24 @@ impl World {
     pub fn is_member(&self, component: usize, id: EntityId) -> Result<bool, WorldError> {
         let flags = self.memberships(component, std::slice::from_ref(&id))?;
         Ok(flags[0])
+    }
+
+    /// Select live entities carrying every requested component, in slot order.
+    pub fn select_members(&self, components: &[usize]) -> Result<Vec<EntityId>, WorldError> {
+        if components.is_empty() {
+            return Ok(Vec::new());
+        }
+        let columns = components
+            .iter()
+            .map(|&index| {
+                self.columns
+                    .get(index)
+                    .ok_or(WorldError::UnknownComponentIndex { index })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ids = self.slots.alive_ids();
+        ids.retain(|id| columns.iter().all(|column| column.is_member(id.slot())));
+        Ok(ids)
     }
 
     /// Owned readback of one component.
@@ -929,6 +1095,7 @@ impl World {
         }
         Ok(ComponentReadout {
             schema: column.schema.clone(),
+            version: column.version,
             ids: ids.to_vec(),
             membership: ids.iter().map(|id| column.is_member(id.slot())).collect(),
             data,
@@ -993,6 +1160,85 @@ mod tests {
                 name: "late".into()
             }
         );
+    }
+
+    #[test]
+    fn the_scene_owner_can_add_an_unpopulated_column() {
+        let (mut world, position, _, _) = world(8);
+        let original = world
+            .spawn(
+                1,
+                &[ComponentPayload {
+                    component: position,
+                    data: f32_rows(&[&[1.0, 2.0, 3.0]]),
+                }],
+            )
+            .unwrap();
+        let late = world
+            .register_scene_component("late", ElementType::U32, 1)
+            .unwrap();
+        let readout = world.read_component(late, Some(&original)).unwrap();
+        assert_eq!(readout.ids, original);
+        assert_eq!(readout.membership, vec![false]);
+        assert_eq!(readout.data, u32_rows(&[&[0]]));
+        assert_eq!(
+            world
+                .read_component(position, Some(&original))
+                .unwrap()
+                .data,
+            f32_rows(&[&[1.0, 2.0, 3.0]]),
+        );
+    }
+
+    #[test]
+    fn select_members_keeps_only_entities_carrying_every_column() {
+        let (mut world, position, mesh, marker) = world(8);
+        let pos = world
+            .spawn(1, &[ComponentPayload { component: position, data: f32_rows(&[&[1.0, 2.0, 3.0]]) }])
+            .unwrap();
+        let pos_mesh = world
+            .spawn(
+                1,
+                &[
+                    ComponentPayload { component: position, data: f32_rows(&[&[4.0, 5.0, 6.0]]) },
+                    ComponentPayload { component: mesh, data: u32_rows(&[&[7]]) },
+                ],
+            )
+            .unwrap();
+        let mesh_marker = world
+            .spawn(
+                1,
+                &[
+                    ComponentPayload { component: mesh, data: u32_rows(&[&[8]]) },
+                    ComponentPayload { component: marker, data: ColumnData::U32(Vec::new()) },
+                ],
+            )
+            .unwrap();
+        let all = world
+            .spawn(
+                1,
+                &[
+                    ComponentPayload { component: position, data: f32_rows(&[&[9.0, 10.0, 11.0]]) },
+                    ComponentPayload { component: mesh, data: u32_rows(&[&[12]]) },
+                    ComponentPayload { component: marker, data: ColumnData::U32(Vec::new()) },
+                ],
+            )
+            .unwrap();
+        let mut expected_mesh = pos_mesh.clone();
+        expected_mesh.extend(&mesh_marker);
+        expected_mesh.extend(&all);
+        let mut expected_position_mesh = pos_mesh.clone();
+        expected_position_mesh.extend(&all);
+        assert_eq!(world.select_members(&[mesh]).unwrap(), expected_mesh);
+        assert_eq!(
+            world.select_members(&[position, mesh]).unwrap(),
+            expected_position_mesh
+        );
+        assert_eq!(world.select_members(&[position, marker]).unwrap(), all);
+        assert_eq!(world.select_members(&[]).unwrap(), Vec::new());
+        assert_eq!(world.select_members(&[position, mesh, marker]).unwrap(), all);
+        assert_eq!(world.select_members(&[position]).unwrap().len(), 3);
+        assert!(world.select_members(&[position]).unwrap().contains(&pos_mesh[0]));
     }
 
     #[test]
@@ -1297,5 +1543,165 @@ mod tests {
         );
         assert!(reused[0].generation() > ids[3].generation());
         assert_eq!(world.high_water(), 5);
+    }
+}
+
+/// A typed scalar in selection and command IR.
+#[derive(Clone, Copy, Debug)]
+pub enum Scalar {
+    F32(f32),
+    U32(u32),
+}
+
+/// Supported scalar comparisons at a command boundary.
+#[derive(Clone, Copy, Debug)]
+pub enum Compare {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+impl Compare {
+    fn test<T: PartialOrd>(self, lhs: T, rhs: T) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::Le => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Ge => lhs >= rhs,
+        }
+    }
+}
+
+/// A lazy conjunction over fields of registered component rows.
+#[derive(Debug)]
+pub struct Selection {
+    pub component: usize,
+    pub predicates: Vec<(usize, usize, Compare, Scalar)>,
+}
+
+impl Column {
+    fn validate_scalar(&self, field: usize, scalar: Scalar) -> Result<(), String> {
+        if field >= self.schema.width as usize {
+            return Err(format!("field outside '{}' row", self.schema.name));
+        }
+        match (&self.data, scalar) {
+            (ColumnData::F32(_), Scalar::F32(value)) if value.is_finite() => Ok(()),
+            (ColumnData::U32(_), Scalar::U32(_)) => Ok(()),
+            _ => Err(format!("invalid scalar for '{}' field", self.schema.name)),
+        }
+    }
+}
+
+impl World {
+    fn ir_column(&self, index: usize) -> Result<&Column, String> {
+        self.columns
+            .get(index)
+            .ok_or_else(|| format!("unknown component {index}"))
+    }
+
+    pub fn entity_version(&self) -> u64 {
+        self.slots.version()
+    }
+
+    pub fn column_version(&self, component: usize) -> Result<u64, String> {
+        Ok(self.ir_column(component)?.version)
+    }
+
+    pub fn select(&self, selection: &Selection) -> Result<Vec<EntityId>, String> {
+        let root = self.ir_column(selection.component)?;
+        for &(index, field, _, value) in &selection.predicates {
+            self.ir_column(index)?.validate_scalar(field, value)?;
+        }
+        let mut ids = self.slots.alive_ids();
+        ids.retain(|id| {
+            root.is_member(id.slot())
+                && selection
+                    .predicates
+                    .iter()
+                    .all(|&(index, field, cmp, value)| {
+                        let column = &self.columns[index];
+                        if !column.is_member(id.slot()) {
+                            return false;
+                        }
+                        let offset = id.slot() as usize * column.schema.width as usize + field;
+                        match (&column.data, value) {
+                            (ColumnData::F32(data), Scalar::F32(value)) => {
+                                cmp.test(data[offset], value)
+                            }
+                            (ColumnData::U32(data), Scalar::U32(value)) => {
+                                cmp.test(data[offset], value)
+                            }
+                            _ => unreachable!("validated selection"),
+                        }
+                    })
+        });
+        Ok(ids)
+    }
+
+    pub fn set_selected(
+        &mut self,
+        selection: &Selection,
+        component: usize,
+        field: usize,
+        value: Scalar,
+    ) -> Result<usize, String> {
+        let target = self.ir_column(component)?;
+        target.validate_scalar(field, value)?;
+        let ids = self.select(selection)?;
+        for id in &ids {
+            if !target.is_member(id.slot()) {
+                return Err(format!("{id:?} does not carry '{}'", target.schema.name));
+            }
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let width = target.schema.width as usize;
+        let target = &mut self.columns[component];
+        for id in &ids {
+            let offset = id.slot() as usize * width + field;
+            match (&mut target.data, value) {
+                (ColumnData::F32(data), Scalar::F32(value)) => data[offset] = value,
+                (ColumnData::U32(data), Scalar::U32(value)) => data[offset] = value,
+                _ => unreachable!("validated assignment"),
+            }
+        }
+        self.version += 1;
+        target.version = self.version;
+        Ok(ids.len())
+    }
+}
+
+impl World {
+    pub(crate) fn selection_field(
+        &self, id: EntityId, component: usize, offset: usize, width: usize,
+    ) -> Result<&[f32], &'static str> {
+        let column = self.columns.get(component).ok_or("unknown selection column")?;
+        let ColumnData::F32(data) = &column.data else {
+            return Err("selection field requires an f32 column");
+        };
+        let stride = column.schema.width as usize;
+        if offset + width > stride || !column.is_member(id.slot()) {
+            return Err("selection field is outside a member row");
+        }
+        let start = id.slot() as usize * stride + offset;
+        Ok(&data[start..start + width])
+    }
+
+    pub(crate) fn write_selection_field(
+        &mut self, id: EntityId, component: usize, offset: usize, value: &[f32],
+    ) -> Result<(), &'static str> {
+        self.selection_field(id, component, offset, value.len())?;
+        let column = &mut self.columns[component];
+        let ColumnData::F32(data) = &mut column.data else { unreachable!() };
+        let start = id.slot() as usize * column.schema.width as usize + offset;
+        data[start..start + value.len()].copy_from_slice(value);
+        self.version += 1;
+        column.version = self.version;
+        Ok(())
     }
 }

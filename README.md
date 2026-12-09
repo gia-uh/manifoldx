@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/pypi/l/manifold-gfx)](LICENSE)
 [![Tests](https://github.com/gia-uh/manifoldx/actions/workflows/test.yml/badge.svg)](https://github.com/gia-uh/manifoldx/actions/workflows/test.yml)
 
-A real-time 3D rendering engine built on pure [wgpu](https://github.com/gfx-rs/wgpu) with an Entity Component System (ECS) architecture. Written in Python with numpy for high-performance data handling.
+A real-time 3D rendering engine with an Entity Component System (ECS) architecture. The core — frame loop, entity store, scheduler, renderer and streaming — is Rust; applications are Python, with numpy for data preparation and their own systems.
 
 > ⚠️ **Beta / Academic Project** — This is an experimental proof-of-concept exploring the extent to which Python can be used for high-performance graphics via wgpu. Not recommended for production use. Expect bugs, breaking changes, and missing features.
 
@@ -86,6 +86,10 @@ packaging only:
 
 - `crates/manifoldx-core` — the runtime core; it must stay free of any Python
   dependency.
+- `crates/manifoldx-render` — the native offscreen renderer slice: one wgpu
+  device, indexed instanced meshes driven by World transforms, a depth buffer
+  and an owned readback. The window, textures and the remaining paths are
+  later slices.
 - `crates/manifoldx-python` — the PyO3 bindings, built into the
   `manifold-gfx` wheel as one extension, `manifoldx._core_native`.
 - `crates/manifoldx-sdk` — the native SDK for out-of-process builders.
