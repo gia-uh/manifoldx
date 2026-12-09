@@ -232,11 +232,7 @@ pub(super) fn walls(
 ) {
     let (lo, hi) = Footprint::of(sim).bounds();
     for wall in ground.obstacles(lo, hi) {
-        let Some(hit) = Footprint::of(sim).wall(wall) else {
-            continue;
-        };
-        let mut body = sim.body();
-        if let Some((normal, impulse)) = resolve(&mut body, None, hit, wall.strength, friction) {
+        if let Some((normal, impulse)) = resolve_wall(sim, wall, friction) {
             contacts.push(Contact {
                 a: index,
                 b: None,
@@ -244,7 +240,21 @@ pub(super) fn walls(
                 impulse,
             });
         }
-        sim.set_body(body);
+    }
+}
+
+fn resolve_wall(sim: &mut Sim, wall: Obstacle, friction: f64) -> Option<(V3, V3)> {
+    let hit = Footprint::of(sim).wall(wall)?;
+    let mut body = sim.body();
+    let applied = resolve(&mut body, None, hit, wall.strength, friction);
+    sim.set_body(body);
+    applied
+}
+
+pub(super) fn snapshot_walls(sim: &mut Sim, contact: &crate::contact::ContactSnapshot, grip: f64) {
+    let (lo, hi) = Footprint::of(sim).bounds();
+    for wall in contact.obstacles(lo, hi) {
+        resolve_wall(sim, wall, grip);
     }
 }
 

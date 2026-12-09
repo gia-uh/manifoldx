@@ -368,6 +368,11 @@ impl Sim {
             &self.ground,
             self.controls,
         );
+        if let Ground::Snapshot { contact, grip } = &self.ground {
+            let contact = contact.clone();
+            let grip = *grip;
+            super::collision::snapshot_walls(self, &contact, grip);
+        }
     }
 
     /// Run `substeps` fixed steps. Zero or an unbounded count is rejected.
@@ -409,6 +414,52 @@ impl Sim {
     /// The body's position and quaternion, for pose publication.
     pub fn pose(&self) -> (V3, Quaternion) {
         (self.state.position, self.state.rotation)
+    }
+
+    /// Pose a model-space part. Wheel meshes are authored at their rest pivot;
+    /// the world transform rotates them about that pivot and adds suspension travel.
+    pub fn model_part_pose(
+        &self,
+        offset: V3,
+        wheel: Option<(usize, V3)>,
+    ) -> Option<(V3, Quaternion)> {
+        let (position, body) = self.pose();
+        let (offset, local) = if let Some((index, pivot)) = wheel {
+            let wheel = self.spec.wheels.get(index)?;
+            let steering = self.state.steer_angle[index] / 2.0;
+            let spin = -self.state.wheel_turn[index] / 2.0;
+            let steer = [0.0, steering.sin(), 0.0, steering.cos()];
+            let turn = [0.0, 0.0, spin.sin(), spin.cos()];
+            let local = compose_rotation(steer, turn);
+            let rest = self.spec.mass * G / self.spec.wheels.len() as f64 / wheel.spring.max(1.0);
+            let travel = self.state.compression[index] - rest;
+            let pivot_offset = add(pivot, scale(rotate(local, pivot), -1.0));
+            (add(offset, add(pivot_offset, [0.0, travel, 0.0])), local)
+        } else {
+            (offset, [0.0, 0.0, 0.0, 1.0])
+        };
+        let model = add(self.spec.model_origin, offset);
+        Some((
+            add(position, rotate(body, model)),
+            compose_rotation(body, local),
+        ))
+    }
+
+    /// Driver assistance indicators for a presentation observer.
+    pub fn assist_lamps(&self) -> [bool; 4] {
+        self.state.lit
+    }
+
+    pub fn motion(&self) -> (V3, Quaternion, V3, i32, f64, f64) {
+        let ground = self.state.ground_y.iter().sum::<f64>() / self.state.ground_y.len() as f64;
+        (
+            self.state.position,
+            self.state.rotation,
+            self.state.velocity,
+            self.state.gear,
+            self.state.rpm,
+            ground,
+        )
     }
 
     pub fn velocity(&self) -> V3 {
@@ -521,7 +572,7 @@ fn step_inner(
     let mut heights = vec![0.0; n];
     let mut dist = vec![0.0; n];
     let mut normal = vec![[0.0, 1.0, 0.0]; n];
-    let tiled = matches!(ground, Ground::Tiles { .. });
+    let tiled = matches!(ground, Ground::Tiles { .. } | Ground::Snapshot { .. });
     let mut tile_grip = vec![0.0; n];
     let tilt = ay[1].max(0.2);
     let upright = ay[1] > 0.3;
@@ -532,18 +583,18 @@ fn step_inner(
             for along in SAMPLES {
                 let x = mount[0] + ax[0] * wheel.radius * along;
                 let z = mount[2] + ax[2] * wheel.radius * along;
-                if let Some(surface) = ground.surface(x, z, near[index]) {
-                    let centre = surface.height + wheel.radius * (1.0 - along * along).sqrt();
+                if let Some(contact) = ground.wheel_contact(x, z, near[index], mount[1]) {
+                    let centre = contact.0 + wheel.radius * (1.0 - along * along).sqrt();
                     if best.is_none_or(|(height, _)| centre > height) {
-                        best = Some((centre, surface));
+                        best = Some((centre, contact));
                     }
                 }
             }
-            if let Some((centre, surface)) = best {
+            if let Some((centre, (height, direction, grip))) = best {
                 dist[index] = (mount[1] - centre) / tilt;
-                heights[index] = surface.height;
-                normal[index] = surface.normal;
-                tile_grip[index] = surface.grip;
+                heights[index] = height;
+                normal[index] = direction;
+                tile_grip[index] = grip;
             } else {
                 heights[index] = near[index];
                 dist[index] = wheel.travel;
@@ -838,16 +889,21 @@ fn torques(
     };
     let curve = y0 + (y1 - y0) * (r - x0) / (x1 - x0).max(1e-9);
     let off = (1.0 - pedal / OFF_PEDAL).clamp(0.0, 1.0);
-    let mut engine_torque = (curve * pedal
-        - engine.engine_brake * (rpm - engine.idle_rpm).max(0.0) * off)
-        * (1.0 - state.drive_cut);
-    if timer > 0.0 || neutral {
-        engine_torque = if neutral { 0.0 } else { engine_torque.min(0.0) };
-    }
-    if engine_torque > 0.0 {
-        engine_torque *= spec.gearbox.efficiency;
-    }
+    let coupling = 1.0 - state.drive_cut;
+    let engine_torque = if timer > 0.0 || neutral {
+        0.0
+    } else {
+        curve * pedal * coupling * spec.gearbox.efficiency
+    };
     let per = engine_torque * ratio / k.n_driven;
+    // The selected gear signs propulsion. Off-pedal drag must oppose each
+    // driven wheel's actual spin and never carry it through zero.
+    let engine_brake = if neutral {
+        0.0
+    } else {
+        engine.engine_brake * (rpm - engine.idle_rpm).max(0.0) * off * coupling * ratio.abs()
+            / k.n_driven
+    };
     let mut drive = vec![0.0; n];
     for (index, wheel) in spec.wheels.iter().enumerate() {
         if wheel.driven {
@@ -859,6 +915,7 @@ fn torques(
     let mut brakes = vec![0.0; n];
     for (index, wheel) in spec.wheels.iter().enumerate() {
         brakes[index] = pedal_brake * wheel.brake_share * state.brake_scale[index]
+            + if wheel.driven { engine_brake } else { 0.0 }
             + if wheel.handbrake { handbrake } else { 0.0 }
             + spec.rolling * state.load[index] * wheel.radius
             + state.extra_brake[index];
@@ -1011,10 +1068,11 @@ fn body_on_ground(
     let mut touching = false;
     for offset in &offsets {
         let height = ground
-            .height_if_present(
+            .body_support(
                 body.pos[0] + offset[0],
                 body.pos[2] + offset[2],
                 body.pos[1] + offset[1],
+                body.pos[1],
             )
             .unwrap_or(f64::NEG_INFINITY);
         heights.push(height);
@@ -1094,6 +1152,22 @@ fn ackermann(spec: &VehicleSpec, k: &Constants, steer: f64) -> Vec<f64> {
             }
         })
         .collect()
+}
+
+fn compose_rotation(a: Quaternion, b: Quaternion) -> Quaternion {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+fn rotate(rotation: Quaternion, [x, y, z]: V3) -> V3 {
+    let (a, b, c) = rotation_columns(rotation);
+    add(add(scale(a, x), scale(b, y)), scale(c, z))
 }
 
 pub(super) fn rotation_columns(q: Quaternion) -> (V3, V3, V3) {
@@ -1226,6 +1300,31 @@ mod tests {
         sim.set_ground(Ground::flat(0.0, 1.0).unwrap());
         sim.place(0.0, 0.0, 0.0, 0.0).unwrap();
         sim
+    }
+
+    #[test]
+    fn model_parts_preserve_rest_pivots_and_use_the_configured_origin() {
+        let mut spec = test_car();
+        spec.model_origin = [0.2, 0.4, -0.3];
+        let mut sim = Sim::new(spec).unwrap();
+        sim.place(3.0, 0.0, 7.0, 0.5).unwrap();
+        let (body, rotation) = sim.pose();
+        let origin = add(body, rotate(rotation, sim.spec.model_origin));
+        assert_eq!(
+            sim.model_part_pose([0.0; 3], None),
+            Some((origin, rotation))
+        );
+        let pivot = [1.0, 0.3, -0.8];
+        let transform_pivot = |(offset, rotation)| add(offset, rotate(rotation, pivot));
+        let initial = transform_pivot(sim.model_part_pose([0.0; 3], Some((0, pivot))).unwrap());
+        sim.state.wheel_turn[0] = 0.6;
+        sim.state.steer_angle[0] = 0.2;
+        let articulated = transform_pivot(sim.model_part_pose([0.0; 3], Some((0, pivot))).unwrap());
+        assert!(initial
+            .iter()
+            .zip(articulated)
+            .all(|(a, b)| (a - b).abs() < 1e-12));
+        assert!(sim.model_part_pose([0.0; 3], Some((100, pivot))).is_none());
     }
 
     #[test]
@@ -1439,6 +1538,58 @@ mod tests {
         let state = sim.snapshot();
         assert!(state.position[0] > 50.0, "{}", state.position[0]);
         assert!(state.rotation.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn off_pedal_engine_braking_never_accelerates_driven_wheel_spin() {
+        let mut spec = test_car();
+        for (index, wheel) in spec.wheels.iter_mut().enumerate() {
+            wheel.driven = index < 2;
+        }
+        for gear in [1, -1] {
+            for spin in [-50.0_f64, 0.0, 50.0] {
+                for handbrake in [0.0, 1.0] {
+                    let mut sim = Sim::new(spec.clone()).unwrap();
+                    sim.set_ground(Ground::flat(0.0, 0.0).unwrap());
+                    sim.place(0.0, 0.0, 0.0, 0.0).unwrap();
+                    sim.state.gear = gear;
+                    sim.state.omega[..2].fill(spin);
+                    sim.set_controls(Controls::new(0.0, 0.0, 0.0, handbrake).unwrap())
+                        .unwrap();
+                    sim.step_many(1).unwrap();
+                    let after = sim.state.omega[0];
+                    if spin == 0.0 {
+                        assert_eq!(after, 0.0);
+                    } else {
+                        assert!(
+                            after * spin >= 0.0 && after.abs() < spin.abs(),
+                            "gear={gear} spin={spin} handbrake={handbrake} after={after}"
+                        );
+                    }
+                    sim.step_many(4096).unwrap();
+                    let state = sim.snapshot();
+                    assert!(state.omega.iter().all(|value| value.is_finite()));
+                    assert!(state.position.iter().all(|value| value.is_finite()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_launch_and_service_brake_follow_the_selected_direction() {
+        let mut sim = flat_sim();
+        sim.set_controls(Controls::new(0.0, 0.0, 1.0, 0.0).unwrap())
+            .unwrap();
+        sim.step_many(240).unwrap();
+        let launch = sim.snapshot();
+        assert_eq!(launch.gear, -1);
+        assert!(launch.position[0] < -1.0 && launch.velocity[0] < -2.0);
+        sim.set_controls(Controls::new(0.0, 1.0, 0.0, 0.0).unwrap())
+            .unwrap();
+        sim.step_many(15).unwrap();
+        let braked = sim.snapshot();
+        assert_eq!(braked.gear, -1);
+        assert!(braked.velocity[0] > launch.velocity[0] && braked.velocity[0] < 0.0);
     }
 
     #[test]

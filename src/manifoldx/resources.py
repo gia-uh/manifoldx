@@ -2591,6 +2591,25 @@ def phong(color, shininess: float = 32.0):
     return PhongMaterial(color, shininess)
 
 
+def PBR(*, color, roughness=0.5, metallic=0.0):
+    """Create the scene's physically based material.
+
+    ``color`` is an sRGB header or a seeded ``Texture``. A procedural texture
+    carries how it colours geometry: marble bakes local-space vertex colours,
+    while grass attaches a tileable albedo image when the renderer has a device.
+    """
+    from manifoldx.texture import ProceduralTexture
+
+    if isinstance(color, str):
+        color = {"blue": "#0000ff", "green": "#008000", "red": "#ff0000"}.get(color, color)
+    if isinstance(color, ProceduralTexture):
+        material = StandardMaterial(color="#ffffff", roughness=roughness, metallic=metallic,
+                                    vertex_colors=color.mode == "vertex")
+        material.procedural = color
+        return material
+    return StandardMaterial(color=color, roughness=roughness, metallic=metallic)
+
+
 def standard(color, roughness: float = 0.5, metallic: float = 0.0) -> StandardMaterial:
     """Create PBR material."""
     return StandardMaterial(color, roughness, metallic)

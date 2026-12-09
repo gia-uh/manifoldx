@@ -225,6 +225,133 @@ class _EntityHandle:
         )
 
 
+class _SceneEntity:
+    def __init__(self, scene, entity):
+        self._scene = scene
+        self._entity = entity
+
+    def system(self, function):
+        from manifoldx.compute.kernel import _compile_entity
+
+        self._scene._require_setup()
+        world = self._scene._engine._world
+        world._register_kernel(_compile_entity(function), "cpu", self._entity)
+
+
+class _Scene:
+    def __init__(self, engine, name):
+        self._engine = engine
+        from manifoldx.rigid import _PhysicsSettings
+
+        self.name = name
+        self.physics = _PhysicsSettings()
+        self.camera = Camera()
+        self._startup = []
+        self._selections = []
+        self._owners = {}
+        self._geometry = {}
+        self._setting_up = False
+
+    def _require_setup(self):
+        if not self._setting_up:
+            raise RuntimeError("scene entities and systems must be declared during startup")
+
+    def on(self, event):
+        if event != "startup":
+            raise ValueError("the scene supports only startup handlers")
+
+        def register(callback):
+            if self._engine._desktop_ran:
+                raise RuntimeError("scene startup registration has closed")
+            if iscoroutinefunction(callback):
+                raise TypeError("scene startup requires a synchronous setup function")
+            self._startup.append(callback)
+            return callback
+
+        return register
+
+    def select(self, component):
+        """Declare a live collection of the given component type."""
+        from manifoldx.compute._selection import _SceneSelection
+
+        if not isinstance(component, type) or not issubclass(component, (Component, Transform, Mesh)):
+            raise TypeError("scene.select requires a component class")
+        if issubclass(component, Component):
+            self._engine._register_component(component)
+        return _SceneSelection(self, component)
+
+    def spawn(self, geometry, *, color=None, position=None):
+        """Spawn a named entity or a single mesh with a transform."""
+        from manifoldx.modeling import Mesh as Geometry
+        from manifoldx.resources import PBR
+
+        self._require_setup()
+        if isinstance(geometry, Entity) and geometry._owner is None:
+            if color is not None or position is not None:
+                raise TypeError("named entities provide their own components")
+            fields = {
+                name: kind for name, kind in get_type_hints(type(geometry)).items()
+                if name not in Entity.__annotations__
+            }
+            provided = geometry._components
+            unknown = provided.keys() - fields.keys()
+            if unknown:
+                raise TypeError(f"unknown entity components: {', '.join(sorted(unknown))}")
+            components = []
+            for name, kind in fields.items():
+                if name not in provided and kind is Mesh:
+                    continue
+                value = provided.get(name)
+                if type(value) is not kind or not isinstance(value, (Transform, Mesh, Component)):
+                    raise TypeError(f"entity component {name!r} must be {kind.__name__}")
+                if isinstance(value, Mesh):
+                    shape = value._geometry
+                    texture = getattr(value._material, "procedural", None)
+                    if isinstance(shape, Geometry):
+                        key = id(shape)
+                        if key not in self._geometry:
+                            self._geometry[key] = (shape, shape.to_geometry())
+                        shape = self._geometry[key][1]
+                    elif hasattr(shape, "to_geometry"):
+                        key = (id(shape), id(texture))
+                        if key not in self._geometry:
+                            self._geometry[key] = (shape, shape.to_geometry(texture))
+                        shape = self._geometry[key][1]
+                    components.append(Mesh(shape, material=value._material))
+                    if value._material is not None:
+                        components.append(Material(value._material))
+                else:
+                    components.append(value)
+            identity = self._engine.spawn(*components)._entities[0]
+            self._owners[identity] = {name: fields[name] for name in provided}
+            return identity
+
+        if not (isinstance(geometry, Geometry) or hasattr(geometry, "to_geometry")):
+            raise TypeError("scene.spawn requires an Entity or modeling geometry")
+        components = [Mesh(geometry.to_geometry()), Transform(pos=position)]
+        if color is not None:
+            components.append(Material(PBR(color=color)))
+        identity = self._engine.spawn(*components)._entities[0]
+        self._owners[identity] = {"transform": Transform, "mesh": Mesh}
+        return _SceneEntity(self, identity)
+
+    def _setup(self, event):
+        self._setting_up = True
+        try:
+            for callback in self._startup:
+                callback(event)
+            for selection, function in self._selections:
+                selection._register(function)
+            self.physics._register(self._engine._world)
+            self._engine.camera = self.camera
+        finally:
+            self._setting_up = False
+            self._startup.clear()
+            self._selections.clear()
+            self._owners.clear()
+            self._geometry.clear()
+
+
 class _NativeEngine:
     def __init__(
         self,
@@ -284,6 +411,10 @@ class _NativeEngine:
         self.state = State()
         self.gui = _GuiRoot()
         self._gui_runtime = _NativeGui(self)
+        self._hosted_cut_feed = None
+        self._hosted_cut = None
+        self._hosted_gui_feed = None
+        self._hosted_gui_page = None
         self._event_bus = EventBus()
         self._dev_channel = None
         self._looks = []  # futures waiting for the next presented frame as PNG bytes (the dev server's look)
@@ -294,6 +425,7 @@ class _NativeEngine:
         self._task_errors = []
         self._frame_waiters = FrameWaiters(self._get_active_loop)
         self._application_systems = {}
+        self._desktop_native_only = False
         self._warned_serial_systems = False
         self._systems_changed = False
         self._registration_reload = None
@@ -327,6 +459,7 @@ class _NativeEngine:
         self._material_ids = count(1)
         self._cell_versions = count(1)
         self._streamers = WeakSet()
+        self._stream_producers = []
         self._executor = None
         self._process_executor = None
         self._pending_tasks = []
@@ -456,6 +589,8 @@ class _NativeEngine:
 
     def on(self, event):
         def register(callback):
+            if self._desktop_native_only and event not in ("startup", "shutdown"):
+                raise RuntimeError(f"native-only desktop cannot dispatch Python event {event!r}")
             if _parse_query_components(callback):
                 raise NotImplementedError("native event handlers use typed payloads without World queries")
             return self._event_bus.on(event)(callback)
@@ -672,7 +807,7 @@ class _NativeEngine:
                 resize = ResizeEvent(round(self.w / dpi), round(self.h / dpi), dpi)
                 self.input._record_resize(resize)
                 self.emit("resize", resize)
-                if self.gui or self._debug_hud:
+                if self._hosted_gui_page is None and (self.gui or self._debug_hud):
                     self._gui_runtime.sync()
             self._window_events(events)
             self._begin_application_frame(self._last_dt)
@@ -730,9 +865,34 @@ class _NativeEngine:
         return registrations
 
     def _desktop_finish_frame(self):
-        if self.gui or self._gui_runtime._widgets or self._debug_hud:
+        if self._hosted_gui_page is None and (self.gui or self._gui_runtime._widgets or self._debug_hud):
             self._gui_runtime.sync(refresh=True)
         self._sync_scene()
+
+    def host_terrain_selector(self, selector, *, native_rules=None):
+        """Use the native window loop to advance one packed terrain selector."""
+        if self._hosted_cut_feed is None:
+            if self._desktop_ran:
+                raise RuntimeError("install the terrain selector before opening the window")
+            from manifoldx._core_native import _DesktopCutFeed
+
+            self._hosted_cut_feed = _DesktopCutFeed()
+        if selector is not None and native_rules is not None:
+            selector.configure_native(*native_rules)
+        self._hosted_cut_feed.set_selector(selector)
+        self._hosted_cut = selector
+
+    def host_gui_feed(self, feed):
+        """Use a native GUI feed for predeclared pages selected by the application."""
+        if self._desktop_ran:
+            raise RuntimeError("install the GUI feed before opening the window")
+        self._hosted_gui_feed = feed
+
+    def select_host_gui_page(self, id):
+        if id == self._hosted_gui_page:
+            return
+        self._graphics.host_gui_page(id)
+        self._hosted_gui_page = id
 
     def component(self, cls):
         cls = _make_component_class(cls, None)
@@ -1046,7 +1206,7 @@ class _NativeEngine:
         others = {int(index) for entity, (has_mesh, index) in owners.items()
                   if has_mesh and entity not in owned}
         registry = self._registries["Mesh"]
-        original = next((obj for mesh, obj in registry.values() if mesh in old), None)
+        original = next((obj for mesh, obj in registry.copy().values() if mesh in old), None)
         if original is not None and "positions" in original:
             n_old = len(original["positions"])
             n_new = len(np.asarray(geometry.get("positions", [])).reshape(-1, 3))
@@ -1183,6 +1343,13 @@ class _NativeEngine:
             if baked is not None and not self._owns_texture(baked):
                 raise ValueError("baked texture array belongs to a different graphics owner")
             texture = material.albedo_map
+            procedural = getattr(material, "procedural", None)
+            if texture is None and procedural is not None and procedural.mode == "image":
+                from PIL import Image
+
+                texture = self._upload_native_albedo(
+                    Image.fromarray(procedural.image()).convert("RGBA"), None)
+                material.albedo_map = texture
             if texture is not None and not self._owns_texture(texture):
                 raise ValueError("albedo texture belongs to a different graphics owner")
             view_albedo = texture is not None and texture._native_view
@@ -1626,7 +1793,7 @@ class _NativeEngine:
             ]
             self._graphics.lines(lines.visible, lines.bias, lines.feather, layers)
             self._line_rows = lines.layers
-        for _, material, version in self._registries["Material"].values():
+        for _, material, version in self._registries["Material"].copy().values():
             if material._version.value != version:
                 self._material(material)
         self._graphics.layers(_camera_layers(self.camera))
@@ -1682,13 +1849,20 @@ class _NativeEngine:
         if self._world._running or self._desktop_ran:
             self._world.stop()
 
+    def manage_stream_producer(self, close):
+        """Stop a producer before its native stream declarations are closed."""
+        self._stream_producers.append(close)
+
     def close(self):
         from manifoldx.engine import Engine
 
         if self._closed:
             return
-        self._closed = True
         self.quit()
+        for close in reversed(self._stream_producers):
+            close()
+        self._stream_producers.clear()
+        self._closed = True
         self._fail_looks(RuntimeError("the native window closed before a frame was presented"))
         self._finish_texture_reads()
         for _, future in self._texture_reads.values():
@@ -1709,11 +1883,55 @@ class _NativeEngine:
             for registry in self._registries.values():
                 registry.clear()
 
-    def run(self):
+    def _needs_application_frames(self):
+        return (
+            any(handlers for event, handlers in self._event_bus._handlers.items()
+                if event not in {"startup", "shutdown"})
+            or bool(self.gui or self._application_systems or self._dev_channel)
+            or bool(self._pending_tasks or self._tasks or self._event_bus._pending)
+            or self._registration_reload is not None
+        )
+
+    def scene(self, name):
+        return _Scene(self, name)
+
+    def run(self, scene=None):
+        self._run_desktop(None, scene)
+
+    def run_native(self, frame_policy, *, vehicle=None, vehicle_parts=None,
+                   vehicle_contact=None, feedback=None, gui_feed=None, recenter=None, vehicle_feed=None):
+        """Run the desktop window with a native frame policy and declared bindings.
+
+        Startup and shutdown still run normally. Frame callbacks, Python scene
+        systems, Python GUI trees, and the Python development channel require
+        the regular run path. Declare native pages for desktop UI.
+        Native kernels and asynchronous registrations use the regular scheduler.
+        """
+        native = dict(frame_policy=frame_policy, vehicle=vehicle, vehicle_parts=vehicle_parts,
+                      vehicle_contact=vehicle_contact, feedback=feedback, gui_feed=gui_feed,
+                      recenter=recenter, vehicle_feed=vehicle_feed, native_only=True)
+        self._run_desktop(native)
+
+    def _run_desktop(self, native, scene=None):
         if current_thread() is not main_thread():
             raise RuntimeError("run the native desktop Engine on the main thread")
         if self.last_frame is not None or self._desktop_ran:
             raise RuntimeError("native desktop Engine requires a fresh window session")
+        if scene is not None and (not isinstance(scene, _Scene) or scene._engine is not self):
+            raise ValueError("run requires a scene created by this Engine")
+        def reject_python_frame_hooks():
+            if self._application_systems or self._registration_reload is not None or self._dev_channel is not None:
+                raise RuntimeError("native-only desktop cannot use Python scene systems or development hooks")
+            events = sorted(name for name, handlers in self._event_bus._handlers.items()
+                            if handlers and name not in ("startup", "shutdown"))
+            if events:
+                raise RuntimeError(f"native-only desktop cannot dispatch Python events: {', '.join(events)}")
+            if self.gui:
+                raise RuntimeError("native-only desktop requires native pages for GUI widgets")
+
+        if native is not None:
+            reject_python_frame_hooks()
+            self._desktop_native_only = True
         self._desktop_ran = True
         frames = os.environ.get("MANIFOLDX_DESKTOP_FRAMES")
         monitor = self.monitor if self.monitor is not None else os.environ.get("MANIFOLDX_MONITOR")
@@ -1735,22 +1953,39 @@ class _NativeEngine:
 
         def startup():
             ready = self._start()
+            if native is not None:
+                reject_python_frame_hooks()
             self._world._running = ready
             return ready
 
         try:
+            # Compile scene declarations before handing registrations to Rust.
+            if scene is not None:
+                self._graphics.enable_camera_light()
+                setup = self._event_bus.on("startup")(scene._setup)
+                try:
+                    ready = startup()
+                finally:
+                    self._event_bus.off("startup", setup)
+                if not ready:
+                    return
+            application = None
+            if native is None and (scene is None or self._needs_application_frames()):
+                application = (self._desktop_begin_frame, self._desktop_finish_frame)
             self.desktop_report = self._world._loop.run_desktop(
                 self._graphics,
                 options,
                 self._world._systems,
-                startup,
-                self._desktop_key,
+                startup if scene is None else None,
+                self._desktop_key if application is not None else None,
                 self._position_binding,
                 self._desktop_probe,
-                (self._desktop_begin_frame, self._desktop_finish_frame),
+                application,
                 debug=debug,
                 pipelined=bool(self.pipelined),
                 realtime=self._fixed_dt is None and self.pipelined is not None,
+                cut_feed=self._hosted_cut_feed,
+                **(native if native is not None else {"gui_feed": self._hosted_gui_feed}),
             )
             self.elapsed = self.desktop_report["elapsed"]
             self.desktop_report["gui_getter_calls"] = self._gui_runtime.getter_total
@@ -1758,6 +1993,7 @@ class _NativeEngine:
                 Path(location).write_text(json.dumps(self.desktop_report, indent=2) + "\n")
         finally:
             self._world._running = False
+            self._world._started |= self._world._loop.stopped
             if self._position_binding is not None:
                 self._world._resident_closed = self._position_binding[0]
             self.close()
@@ -1850,7 +2086,12 @@ class _NativeEngine:
             red, green, blue = np.moveaxis(rgb.astype(np.int32), -1, 0)
             return _block_mode(red | (green << 8) | (blue << 16), supersample)
         if supersample == 1:
-            return rgb.copy()
+            # A strided three-channel copy takes NumPy's generic element loop.
+            # Copy the planes separately and keep the same owned, packed RGB.
+            packed = np.empty_like(rgb, order="C")
+            for channel in range(3):
+                packed[..., channel] = rgb[..., channel]
+            return packed
         return np.round(
             rgb.reshape(self.h, supersample, self.w, supersample, 3).mean(axis=(1, 3))
         ).astype(np.uint8)

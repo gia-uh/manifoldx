@@ -2345,6 +2345,9 @@ class Engine:
         self._closed = True
         gc.collect()
 
+    def scene(self, name):
+        raise RuntimeError("Engine.scene requires the installed native core")
+
     def run(self):
         """Run the engine with real-time rendering.
 

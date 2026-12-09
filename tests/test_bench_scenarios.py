@@ -68,7 +68,8 @@ def test_meshes_spin_shows_counters_spans_and_the_metric():
 
 
 def test_stream_walk_reports_jobs_from_a_process():
-    run = run_ours("stream_walk")
+    # Bound the walk itself; its readiness step must wait for the spawned worker.
+    run = run_scenario(SCENARIOS["stream_walk"], size=(160, 90), overrides={"metres": 800.0})
     assert run.error is None
     w = run.summary["phases"]["walk"]["workers"]["stream"]
     assert w["jobs"] >= 1 and w["processes"] == 1

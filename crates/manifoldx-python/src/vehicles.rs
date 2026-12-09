@@ -6,11 +6,14 @@
 //! commands and the pose is written into the existing `World`. No Python runs
 //! inside a substep.
 
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use manifoldx_core::ecs::{EntityId, World};
-use manifoldx_core::runtime::{Admission, Command, Control, Phase, Runtime, VehicleColumns};
+use manifoldx_core::runtime::{
+    Admission, Command, Control, Phase, Runtime, VehicleColumns, VehicleController,
+};
 use manifoldx_core::vehicles::terrain::{Heightfield, Obstacle, Terrain, Tile, TileKey, Triangle};
 use manifoldx_core::vehicles::{
     Assist, Controls, Engine, Fleet, Gearbox, Ground, Pose, Sim, Tyre, VehicleSpec, Wheel, DT,
@@ -281,6 +284,20 @@ impl PyVehicleSim {
         })
     }
 
+    /// Pin immutable streamed road and ground data for later steps.
+    fn set_contact_snapshot(
+        &self,
+        snapshot: &crate::contact::PyContactSnapshot,
+        grip: f64,
+    ) -> PyResult<()> {
+        let ground =
+            Ground::contact_snapshot(snapshot.0.clone(), grip).map_err(PyValueError::new_err)?;
+        self.with(|sim| {
+            sim.set_ground(ground);
+            Ok(())
+        })
+    }
+
     /// Let the wheels stand on the plane `y = level`.
     #[pyo3(signature = (level=0.0, grip=1.0))]
     fn set_flat_ground(&self, level: f64, grip: f64) -> PyResult<()> {
@@ -400,8 +417,60 @@ fn admission<'py>(py: Python<'py>, admitted: Admission) -> PyResult<Bound<'py, P
 )]
 pub struct PyVehicleRuntime {
     runtime: Mutex<Option<Runtime>>,
+    controller: Mutex<Option<VehicleController>>,
     owner: Arc<Mutex<Option<World>>>,
     control: Control,
+}
+
+impl PyVehicleRuntime {
+    fn with_frame_controller<T>(
+        &self,
+        f: impl FnOnce(&mut Runtime, &mut VehicleController) -> Result<T, String>,
+    ) -> PyResult<T> {
+        let mut runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("vehicle runtime lock poisoned"))?;
+        let runtime = runtime
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("runtime is running or closed"))?;
+        let mut controller = self
+            .controller
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("vehicle controller lock poisoned"))?;
+        let controller = controller
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("begin frame stepping first"))?;
+        f(runtime, controller).map_err(PyRuntimeError::new_err)
+    }
+
+    pub(crate) fn take_for_desktop(&self) -> PyResult<Runtime> {
+        let mut slot = self
+            .runtime
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("vehicle runtime lock poisoned"))?;
+        let runtime = slot
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("vehicle runtime is running or closed"))?;
+        runtime.begin().map_err(PyRuntimeError::new_err)?;
+        Ok(slot.take().unwrap())
+    }
+
+    pub(crate) fn try_return_from_desktop(&self, runtime: &mut Option<Runtime>) -> bool {
+        let Ok(mut slot) = self.runtime.try_lock() else {
+            return false;
+        };
+        if let Some(mut runtime) = runtime.take() {
+            runtime.end();
+            *slot = Some(runtime);
+        }
+        true
+    }
+
+    pub(crate) fn return_from_desktop(&self, mut runtime: Runtime) {
+        runtime.end();
+        *self.runtime.lock().unwrap() = Some(runtime);
+    }
 }
 
 #[pymethods]
@@ -475,9 +544,71 @@ impl PyVehicleRuntime {
         drop(guard);
         Ok(Self {
             runtime: Mutex::new(Some(runtime)),
+            controller: Mutex::new(None),
             owner: world.inner.clone(),
             control,
         })
+    }
+
+    /// Start a Runtime driven by bounded frame intervals from its host.
+    fn begin_frame_steps(&self, max_steps: u32) -> PyResult<()> {
+        let limit = NonZeroU32::new(max_steps)
+            .filter(|limit| limit.get() <= 120)
+            .ok_or_else(|| PyValueError::new_err("vehicle substep budget must be in 1..=120"))?;
+        let mut runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("vehicle runtime lock poisoned"))?;
+        let runtime = runtime
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("runtime is running or closed"))?;
+        let mut controller = self
+            .controller
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("vehicle controller lock poisoned"))?;
+        runtime.begin().map_err(PyRuntimeError::new_err)?;
+        *controller = Some(VehicleController::new(limit));
+        Ok(())
+    }
+
+    fn frame_ground(
+        &self,
+        snapshot: &crate::contact::PyContactSnapshot,
+        grip: f64,
+    ) -> PyResult<()> {
+        let ground =
+            Ground::contact_snapshot(snapshot.0.clone(), grip).map_err(PyValueError::new_err)?;
+        self.with_frame_controller(|runtime, controller| controller.replace_ground(runtime, ground))
+    }
+
+    fn frame_place(&self, position: [f64; 3], yaw: f64) -> PyResult<()> {
+        self.with_frame_controller(|runtime, controller| {
+            controller.relocate(runtime, position, yaw)
+        })
+    }
+
+    fn advance_frame<'py>(
+        &self,
+        py: Python<'py>,
+        input: [f64; 4],
+        dt: f64,
+    ) -> PyResult<(u32, Bound<'py, PyDict>, Pose)> {
+        let [steer, throttle, brake, handbrake] = input;
+        let controls =
+            Controls::new(steer, throttle, brake, handbrake).map_err(PyValueError::new_err)?;
+        let elapsed = Duration::try_from_secs_f64(dt)
+            .map_err(|_| PyValueError::new_err("invalid frame dt"))?;
+        let (steps, snapshot, pose) = py.detach(|| {
+            self.with_frame_controller(|runtime, controller| {
+                let steps = controller.update(runtime, controls, elapsed)?;
+                let snapshot = runtime.vehicle_state().ok_or("runtime has no vehicle")?;
+                let pose = controller
+                    .render_pose(runtime)
+                    .ok_or("runtime has no vehicle")?;
+                Ok((steps, snapshot, pose))
+            })
+        })?;
+        Ok((steps, snapshot_dict(py, &snapshot)?, pose))
     }
 
     fn __repr__(&self) -> String {

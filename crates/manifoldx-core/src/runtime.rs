@@ -217,6 +217,11 @@ impl Shared {
 #[derive(Clone)]
 pub struct Control(Arc<Shared>);
 impl Control {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        crate::frame_probe::lock(&self.0.state, crate::frame_probe::Site::ControlLock)
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn new(world: &World, capacity: usize, max_rows: usize) -> Self {
         Self::with_vehicle_support(world, capacity, max_rows, false)
     }
@@ -244,7 +249,7 @@ impl Control {
         }))
     }
     pub fn start(&self) -> Result<(), &'static str> {
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         if s.phase != Phase::Ready {
             return Err("runtime is single-shot or stopped");
         }
@@ -252,7 +257,7 @@ impl Control {
         Ok(())
     }
     pub fn complete(&self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state();
         Self::finish(&mut state);
         self.0.wake.notify_all();
     }
@@ -267,7 +272,7 @@ impl Control {
         mut apply_command: impl FnMut(Command) -> Result<Option<ComponentReadout>, String>,
     ) -> bool {
         let commands = {
-            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state();
             if s.stop {
                 return false;
             }
@@ -317,7 +322,7 @@ impl Control {
 
     /// Reserve shared queue capacity before touching an input buffer.
     pub fn reserve(&self) -> Result<Credit, Admission> {
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         if s.stop || s.phase == Phase::Stopped {
             return Err(Admission::Stopped);
         }
@@ -337,15 +342,10 @@ impl Control {
     }
 
     pub fn record_frame(&self) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats
-            .frames += 1;
+        self.state().stats.frames += 1;
     }
     pub fn wait_until(&self, deadline: Instant) {
-        let s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.state();
         let _ = self.0.wake.wait_timeout_while(
             s,
             deadline.saturating_duration_since(Instant::now()),
@@ -357,7 +357,7 @@ impl Control {
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         s.stats.bytes_in += bytes as u64;
         if s.stop || s.phase == Phase::Stopped {
             return Admission::Stopped;
@@ -376,7 +376,7 @@ impl Control {
         Admission::Admitted(sequence)
     }
     pub fn take(&self) -> Option<Outcome> {
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         let outcome = s.outcomes.pop_front()?;
         if let Ok(Some(read)) = &outcome.result {
             s.stats.bytes_out += (read.ids.len() * 17 + read.data.byte_len()) as u64;
@@ -384,17 +384,17 @@ impl Control {
         Some(outcome)
     }
     pub fn phase(&self) -> Phase {
-        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).phase
+        self.state().phase
     }
     pub fn stats(&self) -> Stats {
-        let s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.state();
         let mut result = s.stats.clone();
         result.backlog = s.queue.len() + s.staged;
         result.outcomes = s.outcomes.len();
         result
     }
     pub fn stop(&self) {
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         s.stop = true;
         if s.phase == Phase::Ready {
             Self::finish(&mut s);
@@ -444,7 +444,7 @@ impl Credit {
         }
         let bytes = self.control.0.command_bytes(&command)?;
         let control = self.control.clone();
-        let mut state = control.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = control.state();
         let sequence = self.accept(&mut state, bytes)?;
         drop(state);
         Ok(Staged {
@@ -458,7 +458,7 @@ impl Credit {
     pub fn submit(mut self, command: Command) -> Result<u64, Admission> {
         let bytes = self.control.0.command_bytes(&command)?;
         let control = self.control.clone();
-        let mut state = control.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = control.state();
         let sequence = self.accept(&mut state, bytes)?;
         state.staged -= 1;
         state.queue.push_back((sequence, command));
@@ -469,12 +469,7 @@ impl Credit {
 impl Drop for Credit {
     fn drop(&mut self) {
         if self.active {
-            self.control
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .staged -= 1;
+            self.control.state().staged -= 1;
         }
     }
 }
@@ -512,12 +507,7 @@ impl Staged {
     }
 
     fn settle(&mut self, frame: u64, result: Result<Option<ComponentReadout>, String>) {
-        let mut s = self
-            .control
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut s = self.control.state();
         s.staged -= 1;
         Control::record_outcome(&mut s, self.sequence, frame, result);
         self.settled = true;
@@ -527,12 +517,7 @@ impl Staged {
 impl Drop for Staged {
     fn drop(&mut self) {
         if !self.settled {
-            let mut s = self
-                .control
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut s = self.control.state();
             s.staged -= 1;
             s.stats.cancelled += 1;
             let frame = s.stats.frames;
@@ -554,10 +539,152 @@ pub struct VehicleColumns {
     pub angular: usize,
 }
 
+/// Converts irregular display intervals to bounded fixed vehicle ticks.
+/// Time beyond the configured budget is discarded rather than carried forward.
+pub struct VehicleClock {
+    remainder: f64,
+    max_steps: std::num::NonZeroU32,
+}
+
+impl VehicleClock {
+    pub fn new(max_steps: std::num::NonZeroU32) -> Self {
+        Self {
+            remainder: 0.0,
+            max_steps,
+        }
+    }
+
+    pub fn advance(&mut self, runtime: &mut Runtime, elapsed: Duration) -> Result<u32, String> {
+        if runtime.vehicle.is_none() {
+            return Err("vehicle clock requires an attached vehicle".into());
+        }
+        if runtime.started.is_none() || runtime.control.phase() != Phase::Running {
+            return Err("runtime must be running to advance a vehicle clock".into());
+        }
+        let ticks = self.remainder + elapsed.as_secs_f64() / DT;
+        let whole = ticks.floor();
+        self.remainder = ticks - whole;
+        let budget = (whole as u32).min(self.max_steps.get());
+        let mut steps = 0;
+        for _ in 0..budget {
+            if !runtime.step(DT as f32, None)? {
+                break;
+            }
+            steps += 1;
+        }
+        Ok(steps)
+    }
+
+    pub fn reset(&mut self) {
+        self.remainder = 0.0;
+    }
+}
+
+/// Native controls and timing for a single vehicle owned by a Runtime.
+/// The application supplies input mapping, ground, and when simulation runs.
+pub struct VehicleController {
+    clock: VehicleClock,
+}
+
+impl VehicleController {
+    pub fn new(max_steps: std::num::NonZeroU32) -> Self {
+        Self {
+            clock: VehicleClock::new(max_steps),
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        runtime: &mut Runtime,
+        controls: Controls,
+        elapsed: Duration,
+    ) -> Result<u32, String> {
+        runtime.vehicle_mut()?.set_controls(controls)?;
+        self.clock.advance(runtime, elapsed)
+    }
+
+    pub fn render_pose(&self, runtime: &Runtime) -> Option<crate::vehicles::Pose> {
+        let vehicle = runtime.vehicle.as_ref()?;
+        let (position, rotation) = vehicle.sim.pose();
+        let (previous, previous_rotation) = vehicle.previous_pose;
+        let fraction = self.clock.remainder;
+        Some((
+            std::array::from_fn(|i| previous[i] + (position[i] - previous[i]) * fraction),
+            crate::vehicles::fleet::slerp(previous_rotation, rotation, fraction),
+        ))
+    }
+
+    pub fn pause(&mut self) {
+        self.clock.reset();
+    }
+
+    pub fn replace_ground(
+        &mut self,
+        runtime: &mut Runtime,
+        ground: crate::vehicles::Ground,
+    ) -> Result<(), String> {
+        runtime.vehicle_mut()?.set_ground(ground);
+        Ok(())
+    }
+
+    pub fn relocate(
+        &mut self,
+        runtime: &mut Runtime,
+        [x, y, z]: [f64; 3],
+        yaw: f64,
+    ) -> Result<(), String> {
+        let world = runtime.world.as_mut().unwrap();
+        let vehicle = runtime
+            .vehicle
+            .as_mut()
+            .ok_or("runtime has no attached vehicle")?;
+        Runtime::validate_vehicle(world, vehicle.columns, vehicle.entity)?;
+        vehicle.sim.place(x, y, z, yaw)?;
+        vehicle.previous_pose = vehicle.sim.pose();
+        vehicle.publish(world)?;
+        self.clock.reset();
+        Ok(())
+    }
+}
+
 struct VehicleSystem {
+    previous_pose: crate::vehicles::Pose,
     sim: Sim,
     columns: VehicleColumns,
     entity: EntityId,
+}
+
+impl VehicleSystem {
+    fn publish(&self, world: &mut World) -> Result<(), String> {
+        let (position, rotation) = self.sim.pose();
+        let velocity = self.sim.velocity();
+        let angular = self.sim.angular();
+        let entity = [self.entity];
+        let rows = [
+            (
+                self.columns.position,
+                position.iter().map(|value| *value as f32).collect(),
+            ),
+            (
+                self.columns.rotation,
+                rotation.iter().map(|value| *value as f32).collect(),
+            ),
+            (
+                self.columns.velocity,
+                velocity.iter().map(|value| *value as f32).collect(),
+            ),
+            (
+                self.columns.angular,
+                angular.iter().map(|value| *value as f32).collect(),
+            ),
+        ];
+        for (component, data) in rows {
+            world
+                .update_rows(component, &entity, ColumnData::F32(data))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 /// Owns the actual World, not a copy. Run it on the intended OS/main thread.
@@ -569,6 +696,7 @@ pub struct Runtime {
     velocity: usize,
     batches_per_frame: usize,
     vehicle: Option<VehicleSystem>,
+    started: Option<Instant>,
 }
 impl Runtime {
     /// Validate the fixed native system and queue limits before taking ownership.
@@ -622,6 +750,7 @@ impl Runtime {
             velocity,
             batches_per_frame,
             vehicle: None,
+            started: None,
         })
     }
     /// Validate a World with the four pose columns one vehicle publishes into.
@@ -696,10 +825,12 @@ impl Runtime {
             velocity: columns.velocity,
             batches_per_frame,
             vehicle: Some(VehicleSystem {
+                previous_pose: sim.pose(),
                 sim,
                 columns,
                 entity,
             }),
+            started: None,
         })
     }
     pub fn control(&self) -> Control {
@@ -709,164 +840,204 @@ impl Runtime {
     pub fn vehicle_state(&self) -> Option<crate::vehicles::Snapshot> {
         self.vehicle.as_ref().map(|vehicle| vehicle.sim.snapshot())
     }
+    pub fn vehicle_pose(&self) -> Option<([f64; 3], [f64; 4])> {
+        self.vehicle.as_ref().map(|vehicle| vehicle.sim.pose())
+    }
+
+    pub fn vehicle_ground_height(&self, x: f64, z: f64, near: f64) -> Option<f64> {
+        let height = self.vehicle.as_ref()?.sim.ground().height(x, z, near);
+        height.is_finite().then_some(height)
+    }
+
+    pub fn vehicle_motion(&self) -> Option<([f64; 3], [f64; 4], [f64; 3], i32, f64, f64)> {
+        self.vehicle.as_ref().map(|vehicle| vehicle.sim.motion())
+    }
+
+    /// Driver assistance indicators from the resident vehicle.
+    pub fn vehicle_assist_lamps(&self) -> Option<[bool; 4]> {
+        self.vehicle
+            .as_ref()
+            .map(|vehicle| vehicle.sim.assist_lamps())
+    }
+
+    pub fn vehicle_model_part_pose(
+        &self,
+        offset: [f64; 3],
+        wheel: Option<(usize, [f64; 3])>,
+    ) -> Option<([f64; 3], [f64; 4])> {
+        self.vehicle.as_ref()?.sim.model_part_pose(offset, wheel)
+    }
+
+    fn vehicle_mut(&mut self) -> Result<&mut Sim, String> {
+        self.vehicle
+            .as_mut()
+            .map(|vehicle| &mut vehicle.sim)
+            .ok_or_else(|| "runtime has no attached vehicle".into())
+    }
+
+    pub fn world(&self) -> &World {
+        self.world.as_ref().unwrap()
+    }
+
+    pub fn begin(&mut self) -> Result<(), String> {
+        self.control.start()?;
+        self.started = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Advance one native tick. A stopped admission queue returns `false`.
+    pub fn step(&mut self, dt: f32, pace: Option<Duration>) -> Result<bool, String> {
+        self.validate_dt(dt)?;
+        if self.control.phase() != Phase::Running || self.started.is_none() {
+            return Err("runtime must be running to step".into());
+        }
+        let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let frame = self.control.state().stats.frames;
+            self.execute_frame(frame, dt, pace)
+        }));
+        match execution {
+            Ok(active) => Ok(active),
+            Err(_) => {
+                self.control
+                    .state()
+                    .stats
+                    .first_error
+                    .get_or_insert_with(|| "native runtime panicked".into());
+                self.end();
+                Err("native runtime panicked".into())
+            }
+        }
+    }
+
+    pub fn end(&mut self) -> Stats {
+        if let Some(started) = self.started.take() {
+            self.control.state().stats.wall_ns = nanos(started.elapsed());
+            self.control.complete();
+        }
+        self.control.stats()
+    }
+
     /// Fixed simulation dt; pacing only adds wall time and never changes dt.
     pub fn run(&mut self, frames: u64, dt: f32, pace: Option<Duration>) -> Result<Stats, String> {
-        if frames == 0 || !dt.is_finite() || dt <= 0.0 {
+        if frames == 0 {
+            return Err("frames and finite dt must be positive".into());
+        }
+        self.validate_dt(dt)?;
+        self.begin()?;
+        for _ in 0..frames {
+            if !self.step(dt, pace)? {
+                break;
+            }
+        }
+        Ok(self.end())
+    }
+
+    fn validate_dt(&self, dt: f32) -> Result<(), String> {
+        if !dt.is_finite() || dt <= 0.0 {
             return Err("frames and finite dt must be positive".into());
         }
         if self.vehicle.is_some() && (dt as f64 - DT).abs() > 1e-6 {
             return Err("a vehicle runtime steps at the fixed 120 Hz dt".into());
         }
-        self.control.start()?;
-        let start = Instant::now();
-        // Always close admission and expose failure even if a future native system panics.
-        let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.execute(frames, dt, pace)
-        }));
-        let mut s = self
-            .control
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if execution.is_err() && s.stats.first_error.is_none() {
-            s.stats.first_error = Some("native runtime panicked".into());
-        }
-        s.stats.wall_ns = nanos(start.elapsed());
-        Control::finish(&mut s);
-        drop(s);
-        match execution {
-            Ok(()) => Ok(self.control.stats()),
-            Err(_) => Err("native runtime panicked".into()),
-        }
+        Ok(())
     }
-    fn execute(&mut self, frames: u64, dt: f32, pace: Option<Duration>) {
+
+    fn execute_frame(&mut self, frame: u64, dt: f32, pace: Option<Duration>) -> bool {
         let world = self.world.as_mut().unwrap();
-        for frame in 0..frames {
-            let begin = Instant::now();
-            let vehicle = &mut self.vehicle;
-            if !self
-                .control
-                .frame_boundary_with(frame, self.batches_per_frame, |command| match command {
-                    Command::Controls {
+        let begin = Instant::now();
+        let vehicle = &mut self.vehicle;
+        if !self
+            .control
+            .frame_boundary_with(frame, self.batches_per_frame, |command| match command {
+                Command::Controls {
+                    steer,
+                    throttle,
+                    brake,
+                    handbrake,
+                } => {
+                    let vehicle = vehicle
+                        .as_mut()
+                        .expect("controls require an attached vehicle");
+                    vehicle.sim.set_controls(Controls {
                         steer,
                         throttle,
                         brake,
                         handbrake,
-                    } => {
-                        let vehicle = vehicle
-                            .as_mut()
-                            .expect("controls require an attached vehicle");
-                        vehicle.sim.set_controls(Controls {
-                            steer,
-                            throttle,
-                            brake,
-                            handbrake,
-                        })?;
-                        Ok(None)
-                    }
-                    command => apply(world, command),
-                })
-            {
-                break;
-            }
-            let vehicle_entity = self.vehicle.as_ref().map(|vehicle| vehicle.entity);
-            let is_vehicle = vehicle_entity.is_some();
-            let mut publish_error = None;
-            let (vehicle_ns, publish_ns) = if let Some(vehicle) = self.vehicle.as_mut() {
-                let native_start = Instant::now();
-                vehicle.sim.step();
-                let vehicle_ns = nanos(native_start.elapsed());
-                let publish_start = Instant::now();
-                let (position, rotation) = vehicle.sim.pose();
-                let velocity = vehicle.sim.velocity();
-                let angular = vehicle.sim.angular();
-                let entity = [vehicle.entity];
-                let rows = [
-                    (
-                        vehicle.columns.position,
-                        position.iter().map(|value| *value as f32).collect(),
-                    ),
-                    (
-                        vehicle.columns.rotation,
-                        rotation.iter().map(|value| *value as f32).collect(),
-                    ),
-                    (
-                        vehicle.columns.velocity,
-                        velocity.iter().map(|value| *value as f32).collect(),
-                    ),
-                    (
-                        vehicle.columns.angular,
-                        angular.iter().map(|value| *value as f32).collect(),
-                    ),
-                ];
-                for (component, data) in rows {
-                    if let Err(error) = world.update_rows(component, &entity, ColumnData::F32(data))
-                    {
-                        publish_error = Some(error.to_string());
-                        break;
-                    }
+                    })?;
+                    Ok(None)
                 }
-                let publish_ns = nanos(publish_start.elapsed());
-                (vehicle_ns, publish_ns)
-            } else {
-                (0, 0)
-            };
-            let linear_start = Instant::now();
-            let linear_rows = world
-                .f32_rows_except(self.position, self.velocity, vehicle_entity)
-                .expect("validated fixed schema")
-                .for_each(|p, v| {
-                    for (p, v) in p.iter_mut().zip(v) {
-                        *p += *v * dt;
-                    }
-                });
-            let native_ns = vehicle_ns + publish_ns + nanos(linear_start.elapsed());
-            let rows = linear_rows + usize::from(is_vehicle);
-            let frame_ns = nanos(begin.elapsed());
-            let mut s = self
-                .control
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            s.stats.frames += 1;
-            s.stats.native_steps += 1;
-            s.stats.rows_integrated += rows as u64;
-            s.stats.native_ns += native_ns;
-            if let Some(error) = publish_error {
-                if s.stats.first_error.is_none() {
-                    s.stats.first_error = Some(error);
+                command => apply(world, command),
+            })
+        {
+            return false;
+        }
+        let vehicle_entity = self.vehicle.as_ref().map(|vehicle| vehicle.entity);
+        let is_vehicle = vehicle_entity.is_some();
+        let mut publish_error = None;
+        let (vehicle_ns, publish_ns) = if let Some(vehicle) = self.vehicle.as_mut() {
+            let native_start = Instant::now();
+            vehicle.previous_pose = vehicle.sim.pose();
+            vehicle.sim.step();
+            let vehicle_ns = nanos(native_start.elapsed());
+            let publish_start = Instant::now();
+            publish_error = vehicle.publish(world).err();
+            let publish_ns = nanos(publish_start.elapsed());
+            (vehicle_ns, publish_ns)
+        } else {
+            (0, 0)
+        };
+        let linear_start = Instant::now();
+        let linear_rows = world
+            .f32_rows_except(self.position, self.velocity, vehicle_entity)
+            .expect("validated fixed schema")
+            .for_each(|p, v| {
+                for (p, v) in p.iter_mut().zip(v) {
+                    *p += *v * dt;
                 }
-            }
-            if is_vehicle {
-                s.stats.vehicle_steps += 1;
-                s.stats.vehicle_ns += vehicle_ns;
-                s.stats.publish_ns += publish_ns;
-            }
-            s.stats.frame_ns += frame_ns;
-            s.stats.max_frame_ns = s.stats.max_frame_ns.max(frame_ns);
-            if let Some(period) = pace {
-                let remaining = period.saturating_sub(begin.elapsed());
-                let wait_start = Instant::now();
-                let (mut waited, _) = self
-                    .control
-                    .0
-                    .wake
-                    .wait_timeout_while(s, remaining, |s| !s.stop)
-                    .unwrap();
-                waited.stats.paced_ns += nanos(wait_start.elapsed());
+            });
+        let native_ns = vehicle_ns + publish_ns + nanos(linear_start.elapsed());
+        let rows = linear_rows + usize::from(is_vehicle);
+        let frame_ns = nanos(begin.elapsed());
+        let mut s = self.control.state();
+        s.stats.frames += 1;
+        s.stats.native_steps += 1;
+        s.stats.rows_integrated += rows as u64;
+        s.stats.native_ns += native_ns;
+        if let Some(error) = publish_error {
+            if s.stats.first_error.is_none() {
+                s.stats.first_error = Some(error);
             }
         }
+        if is_vehicle {
+            s.stats.vehicle_steps += 1;
+            s.stats.vehicle_ns += vehicle_ns;
+            s.stats.publish_ns += publish_ns;
+        }
+        s.stats.frame_ns += frame_ns;
+        s.stats.max_frame_ns = s.stats.max_frame_ns.max(frame_ns);
+        if let Some(period) = pace {
+            let remaining = period.saturating_sub(begin.elapsed());
+            let wait_start = Instant::now();
+            let (mut waited, _) = self
+                .control
+                .0
+                .wake
+                .wait_timeout_while(s, remaining, |s| !s.stop)
+                .unwrap();
+            waited.stats.paced_ns += nanos(wait_start.elapsed());
+        }
+        true
     }
     /// Stop and recover the identical World. No pending batch is applied here.
     pub fn into_world(mut self) -> World {
+        self.end();
         self.control.stop();
         self.world.take().unwrap()
     }
 }
 impl Drop for Runtime {
     fn drop(&mut self) {
+        self.end();
         self.control.stop();
     }
 }
@@ -1139,6 +1310,27 @@ mod tests {
         assert_eq!(values(&r, &ids[..1]), [8.]);
     }
     #[test]
+    fn desktop_steps_stop_and_end_preserve_the_runtime_world() {
+        let (mut r, ids) = setup(1, 1);
+        assert!(r.step(1., None).is_err());
+        assert!(r.begin().is_ok());
+        assert!(r.begin().is_err());
+        assert!(matches!(
+            r.control().submit(update(&ids[..1], &[7.])),
+            Admission::Admitted(_)
+        ));
+        assert!(r.step(1., None).unwrap());
+        assert_eq!(values(&r, &ids[..1]), [8.]);
+        r.control().stop();
+        assert!(!r.step(1., None).unwrap());
+        let stats = r.end();
+        assert_eq!(stats.frames, 1);
+        assert_eq!(r.end().wall_ns, stats.wall_ns);
+        assert!(r.step(1., None).is_err());
+        assert_eq!(values(&r, &ids[..1]), [8.]);
+    }
+
+    #[test]
     fn invalid_run_does_not_consume_runtime() {
         let (mut r, _) = setup(1, 1);
         assert!(r.run(0, 1., None).is_err());
@@ -1150,7 +1342,7 @@ mod tests {
     #[test]
     fn mixed_world_steps_vehicle_at_fixed_dt_and_integrates_other_rows() {
         use crate::vehicles::sim::test_car;
-        use crate::vehicles::{Ground, Sim, DT};
+        use crate::vehicles::{Ground, Sim};
 
         let mut w = World::new(2).unwrap();
         let position = w.register("position", ElementType::F32, 3).unwrap();
@@ -1235,7 +1427,37 @@ mod tests {
             }),
             Admission::Error(_)
         ));
-        let stats = runtime.run(120, DT as f32, None).unwrap();
+        runtime.begin().unwrap();
+        let mut controller = VehicleController::new(std::num::NonZeroU32::new(4).unwrap());
+        let controls = Controls {
+            throttle: 1.0,
+            ..Controls::default()
+        };
+        assert_eq!(
+            controller
+                .update(&mut runtime, controls, Duration::from_millis(4))
+                .unwrap(),
+            0
+        );
+        controller.pause();
+        assert_eq!(
+            controller
+                .update(&mut runtime, controls, Duration::from_millis(5))
+                .unwrap(),
+            0
+        );
+        controller
+            .relocate(&mut runtime, [0.0, 0.0, 0.0], 0.0)
+            .unwrap();
+        for _ in 0..30 {
+            assert_eq!(
+                controller
+                    .update(&mut runtime, controls, Duration::from_secs(2))
+                    .unwrap(),
+                4
+            );
+        }
+        let stats = runtime.end();
         assert_eq!(stats.vehicle_steps, 120);
         assert!(stats.vehicle_ns > 0);
         assert!(stats.publish_ns > 0);
