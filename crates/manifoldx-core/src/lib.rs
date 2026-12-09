@@ -9,7 +9,16 @@
 //! an installable wheel whose extension reports this crate's real state, so
 //! nothing downstream can mistake it for a working native runtime.
 
+pub mod clock;
+pub mod contact;
 pub mod ecs;
+pub mod frame_probe;
+pub mod kernel;
+pub mod road_terrain;
+pub mod runtime;
+pub mod rigid;
+pub mod streaming;
+pub mod vehicles;
 
 /// The runtime's name, as the bindings' bootstrap reports it.
 pub const RUNTIME_NAME: &str = "manifoldx-core";
@@ -29,3 +38,5 @@ mod tests {
         assert!(!super::VERSION.is_empty());
     }
 }
+
+pub mod selection;

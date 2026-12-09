@@ -28,11 +28,12 @@ def _shape_from_annotation(tp) -> tuple:
     against compute-kernel arithmetic; the numpy forms predate Phase 2
     and stay supported.
     """
+    from manifoldx.compute.shader import f32 as _f32
     from manifoldx.compute.shader import vec3 as _vec3
     from manifoldx.compute.shader import vec4 as _vec4
     from manifoldx.types import Float, Vector3, Vector4
 
-    if tp is Float or tp is float:
+    if tp is Float or tp is float or tp is _f32:
         return (1,)
     if tp is Vector3 or tp is _vec3:
         return (3,)
@@ -139,7 +140,7 @@ class Component:
             size = int(np.prod(shape))
             value = self._field_values.get(name)
             if value is not None:
-                v = np.asarray(value, dtype=np.float32)
+                v = np.asarray(value, dtype=data.dtype)
                 if v.ndim == 0:
                     data[:, col : col + size] = v.item()
                 elif v.ndim == 1 and v.shape[0] == n and size == 1:
@@ -203,9 +204,11 @@ class Transform:
         rot: vec4
         scale: vec3
 
-    def __init__(self, pos=None, rot=None, scale=None):
+    def __init__(self, pos=None, rot=None, scale=None, *, position=None):
         """Create Transform with optional position/rotation/scale."""
-        self._pos = pos
+        if pos is not None and position is not None:
+            raise TypeError("use pos or position")
+        self._pos = pos if position is None else position
         self._rot = rot
         self._scale = scale
 
@@ -307,17 +310,25 @@ class Mesh:
 
     _layout = {"geometry_id": (0, 1)}
 
-    def __init__(self, geometry):
+    def __init__(self, geometry, *, material=None):
         """Create Mesh component with geometry."""
         # Store geometry object for later registration
         self._geometry = geometry
+        self._material = material
         self._geometry_id = None
 
     def get_data(self, n: int, registry) -> np.ndarray:
         """Get component data array for n entities."""
         # Register geometry if not already, or again after release() freed it
         if self._geometry_id is None or registry.get(self._geometry_id) is None:
-            self._geometry_id = registry.register(self._geometry)
+            geometry = self._geometry
+            from manifoldx.modeling.model import Model
+
+            if isinstance(geometry, Model):
+                geometry = geometry.to_geometry(getattr(self._material, "procedural", None))
+            elif hasattr(geometry, "to_geometry"):
+                geometry = geometry.to_geometry()
+            self._geometry_id = registry.register(geometry)
 
         # Create array with geometry_id repeated n times
         return np.full((n, 1), self._geometry_id, dtype=np.uint32)

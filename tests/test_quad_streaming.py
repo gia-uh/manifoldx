@@ -4,6 +4,7 @@ import threading
 import time
 
 import numpy as np
+import pytest
 
 import manifoldx as mx
 from manifoldx.commands import CommandType
@@ -22,11 +23,24 @@ def full(levels):
     return lambda L, a, b: 0 <= a < (1 << (levels - L)) and 0 <= b < (1 << (levels - L))
 
 
-def streamer(levels, build=tri, origin=(0, 0), refine_ms=None):
+def streamer(levels, build=tri, origin=(0, 0), refine_ms=None, native=False):
     engine = mx.Engine("quad", width=64, height=600)
     engine.camera.far = 15000.0
+    if native:
+        module = pytest.importorskip("manifoldx._core_native")
+        if not hasattr(getattr(module, "_CutSelector", None), "budget_exhausted"):
+            pytest.skip("budgeted native selector unavailable")
+
+    def keys():
+        packed, offsets = [], [0]
+        for level in range(levels + 1):
+            side = 1 << (levels - level)
+            packed.extend((a << 32) | b for a in range(side) for b in range(side))
+            offsets.append(len(packed))
+        return np.array(packed, np.uint64), offsets
+
     return QuadStreamer(engine, CELL, origin, levels, full(levels), build, lambda L: CELL * 2**L / 16,
-                        refine_ms=refine_ms)
+                        refine_ms=refine_ms, native_cut_keys=keys if native else None)
 
 
 def focal(s):
@@ -112,6 +126,33 @@ def test_budget_spreads_the_refinement():
     s.close()
 
 
+def test_native_selection_resumes_through_camera_reversals(monkeypatch):
+    s = streamer(6, refine_ms=0.0, native=True)
+
+    def fail(_):
+        pytest.fail("native selection ran Python refinement")
+
+    monkeypatch.setattr(s, "_refine_python", fail)
+    try:
+        low = (1500.0, 1500.0, 1.0)
+        high = (6500.0, 6500.0, 4000.0)
+        s._select(*low)
+        assert settled(s, *low)
+        s._select(*high)
+        assert s._cut_selector.budget_exhausted and s._pass_started
+        for camera in [low, high, low] + [low] * 500:
+            selected = s._select(*camera)
+            assert tiles(s, 6)
+            distances = [s._distance(node, *camera) for node in selected]
+            assert distances == sorted(distances)
+            assert all(d <= s.engine.camera.far for d in distances)
+        # Hysteresis can keep a different cut after a reversal. It must still
+        # settle with no remaining splits or merges at the final camera.
+        assert settled(s, *low) and not s._pass_started
+    finally:
+        s.close()
+
+
 def test_high_camera_is_bounded():
     s = streamer(13)
     assert len(s._select(800_000.0, 800_000.0, 5000.0)) < 2000
@@ -125,7 +166,8 @@ def test_negative_cells():
     s.close()
 
 
-def test_parent_stays_until_children_ready():
+@pytest.mark.parametrize("native", [False, True])
+def test_parent_stays_until_children_ready(native):
     gate = threading.Event()
 
     def build(L, a, b):
@@ -133,7 +175,7 @@ def test_parent_stays_until_children_ready():
             gate.wait(5)
         return tri()
 
-    s = streamer(1, build)
+    s = streamer(1, build, native=native)
     for _ in range(200):  # high up: the root alone, built and drawn
         s.focus(200.0, 200.0, 10_000.0)
         if (1, 0, 0) in s.drawn():
@@ -363,11 +405,11 @@ class FakePool:
         self.jobs = {}  # node -> Future, in the order submitted
         self.submitted = []
 
-    def submit(self, fn, *args):
+    def submit(self, fn, *args, **kwargs):
         from concurrent.futures import Future
 
         f = Future()
-        f.job = (fn, args)
+        f.job = (fn, args, kwargs)
         node = tuple(args[1:])
         self.jobs[node] = f
         self.submitted.append(node)
@@ -379,8 +421,8 @@ class FakePool:
             if f.cancelled():
                 del self.jobs[node]
             elif not keep(node):
-                fn, args = f.job
-                f.set_result(fn(*args))
+                fn, args, kwargs = f.job
+                f.set_result(fn(*args, **kwargs))
                 del self.jobs[node]
 
     def shutdown(self, **_):
@@ -416,7 +458,8 @@ def test_each_level_shows_as_soon_as_it_is_whole():
         lv = covering(s, (0, 0))
         if lv and (not seen or seen[-1] != lv[0]):
             seen.append(lv[0])
-    assert seen == [3, 2, 1]  # the root, then each level under the camera as soon as it is whole
+    assert seen == [3, 1]  # the root, then the level above the cells once it is whole; the root covers
+    # what a missing level used to leave empty, so level 2 is skipped rather than shown alone
     assert all(L > 0 for L, _a, _b in s.drawn()) and (3, 0, 0) not in s.drawn()
     for _ in range(12):
         s.focus(100.0, 100.0, 1.0)
@@ -425,15 +468,72 @@ def test_each_level_shows_as_soon_as_it_is_whole():
     s.close()
 
 
-def test_a_bare_spot_asks_for_the_level_above_its_nodes_not_the_root():
+def test_a_bare_spot_asks_for_the_root_so_no_square_is_empty():
     s = faked(3)
     s.in_flight = 1000
-    s.focus(100.0, 100.0, 1.0)  # nothing drawn yet, as after a teleport
+    s.focus(100.0, 100.0, 1.0)  # nothing drawn yet, as after a cold start or a teleport
     asked = set(s._pool.jobs)
-    assert (3, 0, 0) not in asked and (1, 0, 0) in asked and (0, 0, 0) in asked
-    s._pool.finish(keep=lambda n: n[0] == 0)
+    assert (3, 0, 0) in asked and (1, 0, 0) in asked and (0, 0, 0) in asked
+    s._pool.finish(keep=lambda n: n[0] != 3)  # only the root lands
     s.focus(100.0, 100.0, 1.0)
-    assert covering(s, (0, 0)) == [1]  # the first thing under the camera is one level above its cells
+    assert s.drawn() == {(3, 0, 0)}  # the whole island from one build, never an empty square
+    s._pool.finish(keep=lambda n: n[0] == 0)  # the level above the cells lands, the cells wait
+    s.focus(100.0, 100.0, 1.0)
+    assert covering(s, (0, 0)) == [1]  # the root gives way once the detail above the camera is whole
+    s.close()
+
+
+def uncovered(s):
+    """The selected nodes with nothing drawn in or over them."""
+    drawn = set()
+    for d in s._drawn:
+        drawn.add(d)
+        drawn.update(s._ancestors(d))
+    return {n for n in s._selected if n not in drawn}
+
+
+def test_a_teleport_covers_the_new_place_with_the_root():
+    s = faked(6)
+    s.engine.camera.far = 3000.0  # the view is a few cells wide, so a jump leaves where it drew
+    s.in_flight = 1000
+    for _ in range(8):
+        s.focus(200.0, 200.0, 1.0)
+        s._pool.finish()
+    assert s.drawn() and not uncovered(s)
+    s.focus(12000.0, 12000.0, 1.0)  # far from what is drawn, inside the tree
+    show, wanted, _ = s._plan(s._selected, 12000.0, 12000.0, 1.0)
+    assert (6, 0, 0) in show or (6, 0, 0) in wanted  # the root is what covers the new place, one build
+    for _ in range(4):
+        s.focus(12000.0, 12000.0, 1.0)
+        s._pool.finish()
+    assert not uncovered(s)  # no picked node is left without a drawn node in or over it
+    s.close()
+
+
+
+def test_camera_outside_the_root_requests_only_local_detail():
+    s = faked(6)
+    s.engine.camera.far = 3000.0
+    s.in_flight = 1000
+    s.focus(12_900.0, 12_000.0, 1.0)  # 100 m past the root's east edge
+    root = (6, 0, 0)
+    assert s._pool.jobs and root not in s._pool.jobs
+    s.focus(12_700.0, 12_000.0, 1.0)
+    assert root in s._pool.jobs
+    s._pool.finish(keep=lambda node: node != root)
+    s.focus(12_700.0, 12_000.0, 1.0)
+    assert s.drawn() == {root}
+    s.focus(12_900.0, 12_000.0, 1.0)
+    assert root not in s.drawn()
+    s.close()
+
+
+def test_root_fallback_can_be_disabled_for_local_detail():
+    s = faked(6, root_fallback=False)
+    s.engine.camera.far = 3000.0
+    s.in_flight = 1000
+    s.focus(12_000.0, 12_000.0, 1.0)
+    assert s._pool.jobs and (6, 0, 0) not in s._pool.jobs
     s.close()
 
 
@@ -534,7 +634,8 @@ def test_the_nodes_near_the_camera_show_long_before_the_rest():
             s._pool.finish(keep=lambda n: n != first)
         frames += 1
     assert s._quiet and shown is not None
-    assert shown < frames / 15  # near nodes and their siblings first: drawn long before the view is whole
+    assert shown < frames / 10  # near nodes and their siblings first: drawn long before the view is whole
+    # (the root takes one build slot at a cold start, and gives way to them)
     s.close()
 
 
@@ -584,7 +685,7 @@ def test_zooming_back_out_finds_the_coarse_nodes_built():
         counts[(L, a, b)] = counts.get((L, a, b), 0) + 1
         return tri()
 
-    for cache, root_builds in ((256, 1), (0, 2)):
+    for cache, root_builds in ((256, 1), (0, 3)):  # cache 0 also rebuilds the root while the ground is cold
         counts.clear()
         engine = mx.Engine("quad", width=64, height=600)
         engine.camera.far = 1e6
@@ -666,3 +767,16 @@ def test_live_lists_open_streamers_only():
     assert s in streaming.live()
     s.close()
     assert s not in streaming.live()
+
+
+def test_the_plan_lists_a_node_once_when_two_paths_reach_it():
+    """A child of a ready parent that is also 'nothing drawn here' was asked for twice."""
+    s = faked(2)
+    s._ready = {(2, 0, 0): object()}  # the root is built; nothing is drawn yet
+    s._gpu = {}
+    s._drawn = {}
+    s._selected = {(0, 0, 0)}
+    _show, wanted, _parked = s._plan([(0, 0, 0)], 1.0, 1.0, 1.0)
+    assert wanted.count((1, 0, 0)) == 1  # reached as a short child and as the parent of the picked node
+    assert wanted.count((0, 0, 0)) == 1
+    s.close()

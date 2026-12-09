@@ -23,12 +23,9 @@ def extension_path(monkeypatch, tmp_path):
     return tmp_path
 
 
-@pytest.mark.parametrize("value", [None, "", "python"])
+@pytest.mark.parametrize("value", ["", "python"])
 def test_python_constructs_existing_engine_without_native_import(monkeypatch, value):
-    if value is None:
-        monkeypatch.delenv("MANIFOLDX_CORE", raising=False)
-    else:
-        monkeypatch.setenv("MANIFOLDX_CORE", value)
+    monkeypatch.setenv("MANIFOLDX_CORE", value)
 
     class RejectNative:
         def find_spec(self, fullname, path=None, target=None):
@@ -41,6 +38,17 @@ def test_python_constructs_existing_engine_without_native_import(monkeypatch, va
     assert type(engine.store) is EntityStore
     assert type(engine.systems) is SystemRegistry
     assert engine._device is None
+    assert _selection() == ("python", None)
+
+
+def test_unset_selects_rust_when_the_extension_loads(monkeypatch):
+    monkeypatch.delenv("MANIFOLDX_CORE", raising=False)
+    pytest.importorskip("manifoldx._core_native")
+    assert _selection()[0] == "rust"
+
+
+def test_unset_falls_back_to_python_without_an_extension(monkeypatch, extension_path):
+    monkeypatch.delenv("MANIFOLDX_CORE", raising=False)
     assert _selection() == ("python", None)
 
 

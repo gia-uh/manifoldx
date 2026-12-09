@@ -91,6 +91,11 @@ def run_scenario(sc: Scenario, *, size=(640, 360), loop: str = "serial", step_dt
     `folders` maps names to folders the app fills (caches, exports), sized at the start and the end."""
     import manifoldx as mx
 
+    # The harness draws through the Python reference's private frame API
+    # (`_ensure_offscreen`, `_draw_frame`, `frame_split`). Pin that reference
+    # until the native harness exposes the same split and counters.
+    os.environ.setdefault("MANIFOLDX_CORE", "python")
+
     if loop not in LOOPS:
         raise ValueError(f"loop must be one of {', '.join(LOOPS)}, not {loop!r}")
     params = Params(sc.params, overrides)

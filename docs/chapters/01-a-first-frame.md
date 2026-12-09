@@ -79,21 +79,38 @@ engine.run()
 
 The basin is one entity among two. The next chapter fills the plaza with
 people, hundreds of them, and moves them every frame without a Python loop.
-## Selecting the engine core during the migration
+## The engine core
 
-The default Engine still uses Python. `MANIFOLDX_CORE=python` selects that same
-runtime; an unset or empty value also means Python. Values are case-sensitive;
-any other value except `rust` raises `ValueError` before Engine initialization.
+The shipped engine is the Rust core. An installed `manifold-gfx` wheel carries
+`manifoldx._core_native`, and `Engine(...)` and `manifoldx run` use it without
+any environment variable; Python keeps the application, its systems, its
+handlers, its data preparation and the public API.
 
-`MANIFOLDX_CORE=rust` requires the production `manifoldx._core_native` extension
-from a native `manifold-gfx` wheel (build one with `make native-build`). Missing
-or unloadable extensions raise `ImportError` with the original cause. The
-installed Rust bootstrap currently reports `runtime: not implemented`, so
-Engine raises `NotImplementedError` before GPU setup, state, ECS, scheduler or
-renderer construction. There is no Python runtime fallback for this selection.
-The separate `manifoldx.native` spike kernels retain their existing behavior.
+`MANIFOLDX_CORE=python` selects the Python reference engine. It is the test
+oracle and the fallback for a source checkout with no native build; an unset or
+empty value uses Rust when the extension loads and that reference when it does
+not. Values are case-sensitive; any value except `rust` and `python` raises
+`ValueError` before Engine initialization.
+
+An explicit `MANIFOLDX_CORE=rust` never falls back: a missing or unloadable
+extension raises `ImportError` with the original cause. The separate
+`manifoldx.native` spike kernels retain their existing behavior.
 
 The blocking `make native-verify` gate checks startup selection on an installed
 wheel outside the checkout, removes the real extension, verifies that Python
-remains usable while Rust fails, then restores it and verifies the unsupported
-runtime error again. These are startup checks, not entity parity tests.
+remains usable while Rust fails, then restores it. These are startup checks,
+not entity parity tests.
+
+## A scene with physical contact
+
+Run `uv run python examples/rigid_bodies.py` to see a heavy sphere strike
+a brick wall. Each brick declares a `RigidBody` for its mass and initial
+velocity, a `Collider` for its physical shape, and a mesh for its appearance.
+The box collider takes full side lengths in metres. The sphere takes a radius,
+and the cylinder takes a radius and its full height along the local Y axis.
+
+The wall uses `mx.RigidBody.dynamic(mass=2).asleep()`. Its bricks hold their
+poses under gravity until an awake dynamic body touches one. Contact wakes the
+connected bricks in the same physics step. Two stacks sharing a fixed floor can
+wake independently. Python builds the scene at startup. The native engine
+advances contact and motion at the interval set by `scene.physics.fixed_dt`.

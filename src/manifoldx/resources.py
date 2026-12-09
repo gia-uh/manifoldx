@@ -5,6 +5,7 @@ import threading
 import numpy as np
 import wgpu
 from abc import ABC, abstractmethod
+from importlib.resources import files
 from typing import Any, Dict, Optional
 
 from manifoldx import _deferred, _versions
@@ -1555,15 +1556,17 @@ def fade_shader(source: str) -> str:
             1,
         )
         .replace(
-            "    let N = normalize(in.world_normal);\n",
-            "    if (fade_dropped(in.position.xy, in.fade)) {\n        discard;\n    }\n"
-            "    let N = normalize(in.world_normal);\n",
+            "fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n",
+            "fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n"
+            "    if (fade_dropped(in.position.xy, in.fade)) {\n        discard;\n    }\n",
             1,
         )
     )
 
 
 DETAIL_ASPHALT = 10  # surface id (vcolor.w) of asphalt for a StandardMaterial with detail=True
+SURFACE_WATER = 14  # shore water using the ninth layer of the terrain array
+SURFACE_TERRAIN = 13  # four terrain weights in the facade column, four colours + four normal/roughness layers
 SURFACE_BAKED = 12  # surface id of a vertex coloured by a baked image (StandardMaterial with baked=)
 
 
@@ -1647,6 +1650,42 @@ def baked_shader(source: str) -> str:
         "    }\n"
         + out[end:]
     )
+    if "in.vfacade" in out:
+        # Keep the ordinary baked path, including buildings, in the same pipeline.
+        helper = files("manifoldx").joinpath("terrain.wgsl").read_text(encoding="utf-8")
+        out = out.replace(BAKED_WGSL, BAKED_WGSL + helper, 1)
+        out = out.replace("let N = normalize(in.world_normal);", "var N = normalize(in.world_normal);")
+        start = out.index("    let F0 = mix(vec3<f32>(0.04), vertex_albedo")
+        head, lighting = out[:start], out[start:]
+        head += """    let tile_dx = dpdx(sp_w.xz) * 0.25;
+    let tile_dy = dpdy(sp_w.xz) * 0.25;
+    var wet_tint = vec3<f32>(0.0);
+    var wet_share = 0.0;
+    if i32(in.vcolor.w + 0.5) == 14 && textureNumLayers(baked_tex) >= 9u {
+        let view = globals.camera_pos - in.world_pos;
+        var water = shore_water(baked_tex, baked_sampler, in.vcolor.xyz * material.albedo, in.vfacade, sp_w.xz,
+            max(length(tile_dx), length(tile_dy)), view, globals.time, normalize(-globals.sun_direction));
+        if globals.fog_enabled != 0u {
+            water = mix(water, globals.fog_color, clamp((length(view) - globals.fog_start) /
+                max(globals.fog_end - globals.fog_start, 1.0), 0.0, 1.0));
+        }
+        wet_share = smoothstep(0.0, mix(0.85, 1.65, in.vfacade.w), in.vfacade.z);
+        if wet_share >= 1.0 { return vec4<f32>(water, material.opacity); }
+        wet_tint = water;
+        vertex_albedo = in.vcolor.xyz * material.albedo;
+    }
+    var tile_rough = material.roughness;
+    if i32(in.vcolor.w + 0.5) == 13 {
+        let tile = terrain_sample(baked_tex, baked_sampler, in.vcolor.xyz * material.albedo, N,
+            tile_rough, in.vfacade, sp_w.xz, tile_dx, tile_dy, distance(globals.camera_pos, in.world_pos));
+        vertex_albedo = tile.color;
+        tile_rough = tile.roughness;
+        N = tile.normal;
+    }
+"""
+        lighting = lighting.replace("return vec4<f32>(color, material.opacity);",
+                                    "return vec4<f32>(mix(color, wet_tint, wet_share), material.opacity);")
+        out = head + lighting.replace("material.roughness", "tile_rough")
     if "vertex_albedo_s" not in out or "baked_tex" not in out:
         raise ValueError("baked needs a vertex-colour StandardMaterial shader")
     return out
@@ -1774,7 +1813,8 @@ def detail_shader(source: str) -> str:
     head, sep, tail = source.partition("    let F0 = mix(vec3<f32>(0.04), vertex_albedo, material.metallic);\n")
     if not sep:
         raise ValueError("detail needs a vertex-colour StandardMaterial shader")
-    tail = tail.replace("vertex_albedo", "detail_albedo").replace("material.roughness", "detail_rough")
+    roughness = "tile_rough" if "var tile_rough =" in head else "material.roughness"
+    tail = tail.replace("vertex_albedo", "detail_albedo").replace(roughness, "detail_rough")
     head = (
         head.replace(
             "    _pad_ibl:        vec2<f32>,     // offset 232\n",
@@ -1799,7 +1839,7 @@ def detail_shader(source: str) -> str:
         + "    let dt = detail_surface(vertex_albedo, i32(in.vcolor.w + 0.5), sp_w.xz, dt_fw,\n"
         "                            distance(globals.camera_pos, in.world_pos));\n"
         "    let detail_albedo = dt.xyz;\n"
-        "    let detail_rough = clamp(material.roughness + dt.w, 0.04, 1.0);\n"
+        f"    let detail_rough = clamp({roughness} + dt.w, 0.04, 1.0);\n"
         "    let F0 = mix(vec3<f32>(0.04), detail_albedo, material.metallic);\n"
         + tail
     )
@@ -1822,116 +1862,7 @@ SURFACE_PATTERNS = {
 }
 
 
-_FACADE_WGSL = """
-// ---- facades: windows, doors, shutters, balconies and wear, from a per-vertex facade coordinate ----
-// f.x counts bays along the wall (an integer is the edge between two), f.y counts floors up (0 to 1 is
-// the ground floor), f.z is the building type (0: no facade) and f.w the building's seed in [0, 1).
-fn fc_box(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, aa: vec2<f32>) -> f32 {
-    let a = smoothstep(lo - aa, lo + aa, p) * (vec2<f32>(1.0) - smoothstep(hi - aa, hi + aa, p));
-    return a.x * a.y;
-}
-fn fc_window(col: vec3<f32>, p: vec2<f32>, w: f32, sill: f32, h: f32, aa: vec2<f32>, r: f32,
-             shutters: bool, shutter: vec3<f32>) -> vec3<f32> {
-    let lo = vec2<f32>(0.5 - w * 0.5, sill);
-    let hi = vec2<f32>(0.5 + w * 0.5, sill + h);
-    let frame_w = vec2<f32>(0.035, 0.03);
-    var c = mix(col, vec3<f32>(0.78, 0.76, 0.71), fc_box(p, lo - frame_w, hi + frame_w, aa));
-    var glass = vec3<f32>(0.03, 0.045, 0.06) * (0.6 + 0.8 * r);
-    glass = mix(glass, vec3<f32>(0.12, 0.14, 0.16), smoothstep(0.55, 1.0, (p.y - sill) / h) * 0.4);
-    var fill = glass;
-    if (shutters && r < 0.45) {  // closed louvred shutters
-        let louvre = 0.8 + 0.2 * smoothstep(0.35, 0.65, fract(p.y * 34.0));
-        let split = 1.0 - 0.6 * (1.0 - smoothstep(0.0, 0.006, abs(p.x - 0.5)));
-        fill = shutter * louvre * split;
-    }
-    c = mix(c, fill, fc_box(p, lo, hi, aa));
-    // a sill under the window
-    c = mix(c, vec3<f32>(0.82, 0.8, 0.75), fc_box(p, vec2<f32>(lo.x - 0.05, sill - 0.035), vec2<f32>(hi.x + 0.05, sill), aa));
-    return c;
-}
-fn facade_albedo(base: vec3<f32>, f: vec4<f32>, fw: vec2<f32>) -> vec3<f32> {
-    let t = i32(f.z + 0.5);
-    if (t <= 0) { return base; }
-    let cell = floor(f.xy);
-    let p = fract(f.xy);
-    let aa = max(fw, vec2<f32>(1e-4)) * 0.75;
-    // The seed arrives interpolated, a few ulps apart from pixel to pixel; rounded, every pixel of a
-    // building hashes the same.
-    let seed = floor(f.w * 64.0 + 0.5);
-    let r = sp_h1(cell + vec2<f32>(seed, seed * 1.37));
-    let ground = cell.y < 0.5;
-    // Wear: soft patches, and streaks running down from each floor line.
-    let blotch = sp_vnoise(f.xy * vec2<f32>(1.3, 2.1) + vec2<f32>(seed));
-    let streak = sp_vnoise(vec2<f32>(f.x * 7.0 + seed, f.y * 0.7));
-    var col = base * (0.84 + 0.24 * blotch) * (1.0 - 0.22 * smoothstep(0.55, 0.92, streak) * (1.0 - p.y));
-    var w = 0.45; var h = 0.6; var sill = 0.2; var balcony = false; var cornice = false;
-    var shutters = false; var ribbon = false; var panels = false;
-    switch t {
-        case 1: { w = 0.46; h = 0.66; sill = 0.14; balcony = true; cornice = true; shutters = true; }  // colonial
-        case 2: { w = 0.44; h = 0.62; sill = 0.16; balcony = true; cornice = true; shutters = true; }  // eclectic
-        case 3: { w = 0.56; h = 0.5;  sill = 0.25; cornice = true; }                                 // Vedado house
-        case 4: { w = 0.92; h = 0.55; sill = 0.27; ribbon = true; }                                  // tower
-        case 5: { w = 0.42; h = 0.42; sill = 0.3;  panels = true; }                                  // prefabricated
-        case 6: { w = 0.42; h = 0.45; sill = 0.3;  shutters = true; }                                // suburban
-        default: { w = 0.55; h = 0.12; sill = 0.76; }                                               // warehouse
-    }
-    let k = i32(seed) % 4;
-    var shutter = vec3<f32>(0.05, 0.19, 0.09);
-    if (k == 1) { shutter = vec3<f32>(0.04, 0.11, 0.24); }
-    else if (k == 2) { shutter = vec3<f32>(0.17, 0.08, 0.03); }
-    else if (k == 3) { shutter = vec3<f32>(0.55, 0.55, 0.5); }
-    if (ground) {
-        if (t == 1 || t == 2) {  // tall doors and shop fronts in the old city
-            let open = r < 0.4;
-            let dark = select(shutter * 0.9 * (0.85 + 0.15 * smoothstep(0.3, 0.7, fract(p.x * 6.0))),
-                              vec3<f32>(0.025, 0.02, 0.018), open);
-            col = mix(col, vec3<f32>(0.8, 0.78, 0.72), fc_box(p, vec2<f32>(0.15, 0.0), vec2<f32>(0.85, 0.86), aa));
-            col = mix(col, dark, fc_box(p, vec2<f32>(0.19, 0.0), vec2<f32>(0.81, 0.82), aa));
-        } else if (t == 7) {
-            if (r < 0.35) {  // a roller door
-                let slat = 0.85 + 0.15 * smoothstep(0.3, 0.7, fract(p.y * 30.0));
-                col = mix(col, vec3<f32>(0.32, 0.33, 0.32) * slat, fc_box(p, vec2<f32>(0.08, 0.0), vec2<f32>(0.92, 0.55), aa));
-            }
-            col = fc_window(col, p, w, sill, h, aa, r, false, shutter);
-        } else if (t == 4) {  // a glazed lobby
-            col = fc_window(col, p, 0.86, 0.02, 0.8, aa, r, false, shutter);
-        } else if (r < 0.22) {  // a door
-            col = mix(col, vec3<f32>(0.8, 0.78, 0.72), fc_box(p, vec2<f32>(0.3, 0.0), vec2<f32>(0.7, 0.78), aa));
-            col = mix(col, shutter * 0.8, fc_box(p, vec2<f32>(0.33, 0.0), vec2<f32>(0.67, 0.75), aa));
-        } else {
-            col = fc_window(col, p, w, max(sill, 0.28), h, aa, r, shutters, shutter);
-        }
-        // the plinth
-        col = mix(col, col * 0.7, 1.0 - smoothstep(0.03, 0.05, p.y));
-    } else {
-        if (ribbon) {  // a balcony slab and a parapet band under each ribbon of windows
-            col = mix(col, vec3<f32>(0.8, 0.8, 0.77), fc_box(p, vec2<f32>(-0.1, 0.0), vec2<f32>(1.1, 0.22), aa));
-        }
-        col = fc_window(col, p, w, sill, h, aa, r, shutters, shutter);
-        if (balcony && sp_h1(vec2<f32>(cell.y, seed)) < 0.75) {  // an iron railing in front of the window
-            let lo = vec2<f32>(0.5 - w * 0.5 - 0.07, sill);
-            let hi = vec2<f32>(0.5 + w * 0.5 + 0.07, sill + 0.24);
-            let bars = 1.0 - smoothstep(0.15, 0.3, fract(p.x * 22.0));
-            let rail = 1.0 - smoothstep(0.0, 0.012, abs(p.y - hi.y));
-            let iron = vec3<f32>(0.03, 0.03, 0.03);
-            col = mix(col, iron, fc_box(p, lo, hi, aa) * max(bars * 0.85, rail));
-            col = mix(col, vec3<f32>(0.7, 0.68, 0.64), fc_box(p, vec2<f32>(lo.x, sill - 0.05), vec2<f32>(hi.x, sill), aa));
-        }
-        if (panels) {  // the joints of the prefabricated panels
-            let joint = max(1.0 - smoothstep(0.0, 0.012, min(p.x, 1.0 - p.x)), 1.0 - smoothstep(0.0, 0.015, p.y));
-            col = mix(col, col * 0.62, joint);
-        }
-    }
-    if (cornice) {  // a moulding at each floor line, lit on top and shadowed under
-        let band = fc_box(p, vec2<f32>(-0.1, 0.0), vec2<f32>(1.1, 0.045), aa);
-        col = mix(col, base * 1.3 + vec3<f32>(0.04), band * select(1.0, 0.0, cell.y < 0.5));
-        col = mix(col, col * 0.6, (1.0 - smoothstep(0.045, 0.07, p.y)) * (1.0 - band) * select(1.0, 0.0, cell.y < 0.5));
-    }
-    // Far away, the pattern fades to the average it makes, so it does not shimmer.
-    let fade = 1.0 - smoothstep(0.25, 0.6, max(fw.x, fw.y));
-    return mix(base * 0.78, col, fade);
-}
-"""
+_FACADE_WGSL = files("manifoldx").joinpath("facade.wgsl").read_text(encoding="utf-8")
 
 # The vertex-colour shader for geometry that carries a "facade" key: four floats per vertex after the
 # colour (resources.pack_vertices), which facade_albedo turns into windows, doors and wear.
@@ -2416,6 +2347,13 @@ class MaterialRegistry:
             self._version.bump()
             return new_id
 
+    def _unregister(self, material_obj):
+        with self._lock:
+            material_id = self._object_to_id.pop(id(material_obj), None)
+            if material_id is not None:
+                del self._materials[material_id]
+                self._version.bump()
+
     def get(self, material_id: int) -> Any:
         """Get material by ID."""
         return self._materials.get(material_id)
@@ -2651,6 +2589,25 @@ class PhongMaterial(BasicMaterial):
 def phong(color, shininess: float = 32.0):
     """Create Phong shading material."""
     return PhongMaterial(color, shininess)
+
+
+def PBR(*, color, roughness=0.5, metallic=0.0):
+    """Create the scene's physically based material.
+
+    ``color`` is an sRGB header or a seeded ``Texture``. A procedural texture
+    carries how it colours geometry: marble bakes local-space vertex colours,
+    while grass attaches a tileable albedo image when the renderer has a device.
+    """
+    from manifoldx.texture import ProceduralTexture
+
+    if isinstance(color, str):
+        color = {"blue": "#0000ff", "green": "#008000", "red": "#ff0000"}.get(color, color)
+    if isinstance(color, ProceduralTexture):
+        material = StandardMaterial(color="#ffffff", roughness=roughness, metallic=metallic,
+                                    vertex_colors=color.mode == "vertex")
+        material.procedural = color
+        return material
+    return StandardMaterial(color=color, roughness=roughness, metallic=metallic)
 
 
 def standard(color, roughness: float = 0.5, metallic: float = 0.0) -> StandardMaterial:

@@ -146,8 +146,12 @@ def load(modules: list[str]) -> list[Case]:
 
 def run(cases, sizes=None, profile=False, smoke=False):
     """Time each case at its sizes (or `sizes`, or its smoke size); a case that raises is an error row."""
+    import os
     import sys
     import traceback
+
+    # The micro harness draws through the Python reference's private frame API.
+    os.environ.setdefault("MANIFOLDX_CORE", "python")
 
     results = []
     for c in cases:

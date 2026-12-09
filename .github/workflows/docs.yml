@@ -18,6 +18,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Rust
+        # maturin builds manifoldx._core_native during `uv sync`.
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install a software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
 
@@ -30,4 +34,9 @@ jobs:
         run: uv sync --locked --extra offline --extra viz --extra svg --group docs
 
       - name: Docs gate
+        # The guide pins the Python reference as its oracle: the shipped
+        # default is the Rust core, and a chapter is about the public API both
+        # engines must keep.
+        env:
+          MANIFOLDX_CORE: python
         run: make ${{ inputs.target || 'docs-check' }}

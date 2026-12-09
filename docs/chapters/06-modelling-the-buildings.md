@@ -830,3 +830,64 @@ in OpenGL convention, flat at 128, 128, 255. `roughness_map(materials)` asks for
 a grayscale map, white rough and black smooth, with a value per material.
 `emission_map(lit)` makes the lit parts white on black. `edit(change, keep)`
 changes one thing and keeps the canvas and the other outlines pixel for pixel.
+
+## Models, profiles and distance fields
+
+The older operators are convenient, but a scene piece usually wants one value
+that keeps its construction. `Model` wraps a `Mesh` and every operation returns
+another `Model`, so a piece can be built once and materialised with `.mesh()` or
+`.to_geometry()`. `Model.box(...).bevel(radius)` rounds every edge and corner.
+`Model.profile(...)` returns a `Profile` of `(radius, height)` pairs;
+`Profile.revolve(axis=...)` turns a simple closed profile into a solid, and puts
+a single vertex where the profile meets the axis, so a hollow pot keeps its lip,
+wall and floor. `Model.rectangle(...).sweep(Path.arch(...))` sends a rectangular
+section along an arch, and `Model.lsystem(...)` grows a deterministic plant from
+an axiom, a rule table, a step, an angle and a leaf model.
+
+`SDF` is the other source. It composes capsules, spheres and ellipsoids with
+`union`, a polynomial `smooth_union` and `reflected(axis=...)`, and
+`surface(cell_size)` meshes the zero level with the existing surface nets. The
+result is an ordinary `Model`, so it can be placed beside a revolved column or a
+swept arch.
+
+Materials may carry a seeded procedural texture. `mx.Texture.marble(...)`
+returns a `ProceduralTexture` sampled at local 3-D coordinates in metres, so all
+the stone in a scene shares one physical vein scale and has no UV seam.
+`mx.Texture.grass(...)` builds a tileable image with several octaves of spatial
+variation. Both are accepted as `mx.PBR(color=...)`.
+
+```python
+from manifoldx.modeling import Model, Path, SDF
+
+pedestal = Model.box(width=1.4, height=.6, depth=1).bevel(.06)
+column = Model.profile([(0, 0), (.32, 0), (.32, .14), (.20, .22),
+                        (.16, 2.45), (.28, 2.52), (.28, 2.65), (0, 2.65)]).revolve(axis="y")
+arch = Model.rectangle(width=.18, depth=.30).sweep(Path.arch(span=1.6, rise=.8, jamb=1.7))
+figure = SDF.smooth_union(
+    SDF.ellipsoid(center=(0, 1.03, 0), radii=(.26, .41, .17)),
+    SDF.sphere(center=(0, 1.54, 0), radius=.18),
+    SDF.capsule((.23, 1.25, 0), (.39, .79, .08), radius=.08),
+    radius=.08,
+).surface(cell_size=.015)
+```
+
+## A moulding that changes section
+
+An eave, cable or ribbon can follow an open 3-D polyline. Give
+`sweep_profile` the stations in metres and the vertices of a simple 2-D
+cross-section, in either winding. The section travels with the tangent.
+The initial `axis` sets its first coordinate direction. An S-bend keeps
+that direction continuous through its inflection. Width and depth can change
+independently at each station. Caps use the existing perimeter vertices.
+
+```python {run}
+from manifoldx.modeling.primitives import sweep_profile
+
+moulding = sweep_profile(
+    [(0, 0, 0), (0, 1, 0), (.3, 1.8, .2)],
+    [(-1, -1), (1, -1), (1, 1), (-1, 1)],
+    scale=[(.04, .02), (.04, .02), (.016, .009)],
+    axis=(1, 0, 0),
+)
+print(len(moulding.positions), len(moulding.faces))
+```

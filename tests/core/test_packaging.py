@@ -35,6 +35,7 @@ def test_workspace_has_the_production_members_and_excludes_the_spikes():
     assert set(workspace["members"]) == {
         "crates/manifoldx-core",
         "crates/manifoldx-python",
+        "crates/manifoldx-render",
         "crates/manifoldx-sdk",
     }
     assert len(workspace["exclude"]) == 5
@@ -43,7 +44,14 @@ def test_workspace_has_the_production_members_and_excludes_the_spikes():
 
 def test_core_has_no_python_dependency():
     core = _load("crates/manifoldx-core/Cargo.toml")
-    assert "dependencies" not in core
+    # The core uses Rust libraries for vector math and contour solids.
+    dependencies = {"glam", "manifold-rust"}
+    assert set(core["dependencies"]) == dependencies
+    packages = _load("Cargo.lock")["package"]
+    (locked_core,) = [p for p in packages if p["name"] == "manifoldx-core"]
+    assert set(locked_core["dependencies"]) == dependencies
+    (math_crate,) = [p for p in packages if p["name"] == "glam"]
+    assert not math_crate.get("dependencies")
 
 
 def test_extension_name_does_not_collide_with_the_spike_loader():
