@@ -4416,6 +4416,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         albedo = tile.color;
         n = tile.normal;
         roughness = tile.roughness;
+    } else if mode == 3u && in.effects.w > 0.0 {
     } else if mode == 3u && in.effects.w > 0.0 && i32(in.surface + 0.5) != 14 {
         albedo = facade_albedo(albedo, in.facade, facade_width);
     }
