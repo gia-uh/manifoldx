@@ -40,6 +40,7 @@ impl Probe {
             suppress_present: false,
             resize_after_three: None,
             presented: None,
+            captures: None,
         };
         let (presents, _, _) = run_desktop(
             options,

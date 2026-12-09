@@ -675,6 +675,7 @@ pub struct NativeRenderer {
     rect_pass: Option<RectPass>,
     gui_frame: std::sync::Arc<GuiFrame>,
     gui_pass: Option<GuiPass>,
+    overlay_pass: Option<GuiPass>,
     gui_before_post: bool,
     lines: Option<std::sync::Arc<LineOptions>>,
     line_pass: Option<LinePass>,
@@ -991,6 +992,7 @@ impl NativeRenderer {
             rect_pass: None,
             gui_frame: std::sync::Arc::default(),
             gui_pass: None,
+            overlay_pass: None,
             gui_before_post: false,
             lines: None,
             line_pass: None,
@@ -2621,6 +2623,37 @@ impl NativeRenderer {
         result
     }
 
+    pub fn prepare_overlay(&mut self, count: usize) {
+        let pass = self
+            .overlay_pass
+            .get_or_insert_with(|| GuiPass::new(&self.gpu, self.format));
+        pass.reserve(&self.gpu, count);
+    }
+
+    pub fn draw_overlay(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        frame: &GuiFrame,
+        rotations: &[f32],
+    ) -> Result<(), RenderError> {
+        if frame.quads.is_empty() {
+            return Ok(());
+        }
+        let pass = self
+            .overlay_pass
+            .get_or_insert_with(|| GuiPass::new(&self.gpu, self.format));
+        pass.draw(
+            &self.gpu,
+            encoder,
+            target,
+            size,
+            (frame, rotations),
+            &self.textures,
+        )
+    }
+
     fn draw_gui(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2639,7 +2672,7 @@ impl NativeRenderer {
             encoder,
             output,
             size,
-            &self.gui_frame,
+            (&self.gui_frame, &[]),
             &self.textures,
         )?;
         for quad in &self.gui_frame.quads {
