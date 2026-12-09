@@ -9,8 +9,11 @@ use manifoldx_core::runtime::{
     apply, Admission, Command, Control, Runtime, Staged, VehicleController, MAX_COMMAND_BYTES,
 };
 use manifoldx_render::{
-    desktop::{self, DesktopApplication, DesktopInfo, DesktopOptions, PresentedFrame},
+    desktop::{
+        self, DesktopApplication, DesktopInfo, DesktopOptions, FrameCaptures, PresentedFrame,
+    },
     gui::Pointer,
+    gui_paint::{self, Quad, Source},
     resident::{PositionSpec, ResidentKernel},
     wgpu,
     winit::{
@@ -21,8 +24,11 @@ use manifoldx_render::{
     },
     FrameTarget, NativeRenderer, RenderError, RenderStats, RendererOptions,
 };
-use manifoldx_sdk::{ContactSample, FrameInput, FrameOutput, FramePolicyFn, FRAME_POLICY_NAME};
-use pyo3::types::{PyCapsule, PyTracebackMethods, PyTuple};
+use manifoldx_sdk::{
+    ContactSample, FrameInput, FrameInputV8, FrameOutput, FrameOutputV8, FramePolicyFn,
+    FramePolicyV8Fn, FRAME_POLICY_NAME, FRAME_POLICY_V8_NAME, MAX_FRAME_QUADS,
+};
+use pyo3::types::{PyBytes, PyCapsule, PyTracebackMethods, PyTuple};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1394,6 +1400,17 @@ impl FrameLoop {
         let frame_policy = frame_policy
             .map(|(capsule, keys)| NativeFramePolicy::new(capsule, keys))
             .transpose()?;
+        let captures = if frame_policy
+            .as_ref()
+            .is_some_and(|policy| policy.overlay.is_some())
+        {
+            let feedback = feedback.as_ref().ok_or_else(|| {
+                PyValueError::new_err("native frame policy v8 requires a desktop feedback channel")
+            })?;
+            Some(Arc::clone(&feedback.get().captures))
+        } else {
+            None
+        };
         let vehicle = vehicle
             .map(|(owner, handles, keymap, scale, limit)| {
                 let handles = handles.bind(py);
@@ -1520,6 +1537,7 @@ impl FrameLoop {
             resize_after_three: resize_after_three
                 .map(|(width, height)| PhysicalSize::new(width, height)),
             presented: Some(graphics.presented()),
+            captures,
         };
         let probe_limit = if std::env::var_os("MANIFOLDX_FRAME_PROBE").is_some() {
             Some(
@@ -1877,10 +1895,91 @@ type DesktopVehicleInput = (
 
 struct NativeFramePolicy {
     _capsule: Py<PyCapsule>,
-    function: FramePolicyFn,
+    function: PolicyFunction,
+    overlay: Option<NativeFrameOverlay>,
     context: usize,
     buttons: HashMap<String, u64>,
     input: FrameInput,
+}
+
+enum PolicyFunction {
+    V7(FramePolicyFn),
+    V8(FramePolicyV8Fn),
+}
+
+struct NativeFrameOverlay {
+    frame: gui_paint::Frame,
+    rotations: Vec<f32>,
+    capture_id: u64,
+    tick: u64,
+    capture_ack: u64,
+    capture_supported: bool,
+}
+
+impl NativeFrameOverlay {
+    fn new() -> Self {
+        Self {
+            frame: gui_paint::Frame {
+                quads: Vec::with_capacity(MAX_FRAME_QUADS),
+                atlas: None,
+            },
+            rotations: Vec::with_capacity(MAX_FRAME_QUADS),
+            capture_id: 0,
+            tick: 0,
+            capture_ack: 0,
+            capture_supported: false,
+        }
+    }
+
+    fn set(&mut self, input: &FrameInput, output: &FrameOutputV8) -> Result<(), RenderError> {
+        let invalid = || RenderError::Window("invalid native screen-space quad command".into());
+        let quads = output
+            .quads
+            .get(..output.quad_count as usize)
+            .ok_or_else(invalid)?;
+        self.frame.quads.clear();
+        self.rotations.clear();
+        let clip = [0.0, 0.0, 1.0e6, 1.0e6];
+        for quad in quads {
+            if !quad
+                .center
+                .iter()
+                .all(|value| value.is_finite() && value.abs() <= 1.0e6)
+                || !quad
+                    .size
+                    .iter()
+                    .all(|value| *value > 0.0 && *value <= 1.0e6)
+                || !quad.rotation.is_finite()
+                || !quad.color.iter().all(|value| (0.0..=1.0).contains(value))
+            {
+                return Err(invalid());
+            }
+            let [width, height] = quad.size;
+            let [r, g, b, alpha] = quad.color;
+            let mut fill = manifoldx_render::renderer::srgb_to_linear([r, g, b]);
+            fill[3] = alpha;
+            self.frame.quads.push(Quad {
+                rect: [
+                    quad.center[0] - width * 0.5,
+                    quad.center[1] - height * 0.5,
+                    width,
+                    height,
+                ],
+                clip,
+                fill,
+                border_color: [0.0; 4],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                radius: 0.0,
+                border: 0.0,
+                exact: true,
+                source: Source::Solid,
+            });
+            self.rotations.push(quad.rotation);
+        }
+        self.capture_id = output.capture_id;
+        self.tick = input.tick;
+        Ok(())
+    }
 }
 
 unsafe extern "C" fn native_frame_contact(
@@ -1929,14 +2028,31 @@ impl NativeFramePolicy {
                 "duplicate native frame policy button",
             ));
         }
-        let pointer = capsule
-            .pointer_checked(Some(FRAME_POLICY_NAME))
-            .map_err(|_| PyValueError::new_err("expected capsule manifoldx.frame_policy.v7"))?;
+        let (function, overlay) = if let Ok(pointer) =
+            capsule.pointer_checked(Some(FRAME_POLICY_NAME))
+        {
+            (
+                PolicyFunction::V7(unsafe {
+                    std::mem::transmute::<*mut std::ffi::c_void, FramePolicyFn>(pointer.as_ptr())
+                }),
+                None,
+            )
+        } else if let Ok(pointer) = capsule.pointer_checked(Some(FRAME_POLICY_V8_NAME)) {
+            (
+                PolicyFunction::V8(unsafe {
+                    std::mem::transmute::<*mut std::ffi::c_void, FramePolicyV8Fn>(pointer.as_ptr())
+                }),
+                Some(NativeFrameOverlay::new()),
+            )
+        } else {
+            return Err(PyValueError::new_err(
+                "expected capsule manifoldx.frame_policy.v7 or manifoldx.frame_policy.v8",
+            ));
+        };
         let context = capsule.context()? as usize;
         Ok(Self {
-            function: unsafe {
-                std::mem::transmute::<*mut std::ffi::c_void, FramePolicyFn>(pointer.as_ptr())
-            },
+            function,
+            overlay,
             _capsule: capsule.unbind(),
             context,
             buttons,
@@ -2007,14 +2123,28 @@ impl NativeFramePolicy {
             self.input.contact_context = Arc::as_ptr(snapshot) as usize;
             self.input.contact_query = Some(native_frame_contact);
         }
-        let mut output = FrameOutput::default();
-        // Registration validated the capsule name, and the capsule outlives the policy.
-        let status = unsafe {
-            (self.function)(
-                self.context as *mut std::ffi::c_void,
-                &self.input,
-                &mut output,
-            )
+        let context = self.context as *mut std::ffi::c_void;
+        // Registration checked each function's capsule name and pins it.
+        let (status, output) = match self.function {
+            PolicyFunction::V7(function) => {
+                let mut output = FrameOutput::default();
+                let status = unsafe { function(context, &self.input, &mut output) };
+                (status, output)
+            }
+            PolicyFunction::V8(function) => {
+                let overlay = self.overlay.as_mut().expect("v8 policy owns an overlay");
+                let input = FrameInputV8 {
+                    base: self.input,
+                    capture_ack: overlay.capture_ack,
+                    capture_supported: u32::from(overlay.capture_supported),
+                };
+                let mut output = FrameOutputV8::default();
+                let status = unsafe { function(context, &input, &mut output) };
+                if status == 0 {
+                    overlay.set(&self.input, &output)?;
+                }
+                (status, output.base)
+            }
         };
         self.input.contact_context = 0;
         self.input.contact_query = None;
@@ -2409,9 +2539,13 @@ impl FeedbackState {
     }
 }
 
+type CapturePixels<'py> = (u32, u32, bool, Bound<'py, PyBytes>);
+type DesktopCapture<'py> = (u64, u64, u64, Option<CapturePixels<'py>>, Option<String>);
+
 #[pyclass(name = "_DesktopFeedback", module = "manifoldx._core_native", frozen)]
 struct DesktopFeedback {
     state: Arc<FeedbackState>,
+    captures: Arc<FrameCaptures>,
 }
 
 #[pymethods]
@@ -2420,7 +2554,28 @@ impl DesktopFeedback {
     fn new() -> Self {
         Self {
             state: Arc::new(FeedbackState::default()),
+            captures: Arc::new(FrameCaptures::default()),
         }
+    }
+
+    /// Transfer one completed capture to an asynchronous consumer. The result
+    /// contains (ID, policy tick, render sequence, image, error). The image is
+    /// (width, height, BGRA flag, bytes), tightly packed with top row first.
+    fn take_capture<'py>(&self, py: Python<'py>) -> Option<DesktopCapture<'py>> {
+        let result = py.detach(|| self.captures.take())?;
+        let (image, error) = match result.image {
+            Ok(image) => (
+                Some((
+                    image.width,
+                    image.height,
+                    image.bgra,
+                    PyBytes::new(py, &image.pixels),
+                )),
+                None,
+            ),
+            Err(error) => (None, Some(error)),
+        };
+        Some((result.id, result.tick, result.sequence, image, error))
     }
 
     /// Latest complete tick, camera eye and target in world coordinates,
@@ -2988,6 +3143,13 @@ impl DesktopApplication for WindowFrames<'_> {
         info: &DesktopInfo,
         _: &wgpu::Adapter,
     ) -> Result<bool, RenderError> {
+        if self
+            .frame_policy
+            .as_ref()
+            .is_some_and(|policy| policy.overlay.is_some())
+        {
+            renderer.prepare_overlay(MAX_FRAME_QUADS);
+        }
         self.display = Some((info.clone(), renderer.adapter().to_json()));
         let entry = frame_probe::span(Site::Startup);
         if let Some(startup) = &self.startup {
@@ -3080,6 +3242,7 @@ impl DesktopApplication for WindowFrames<'_> {
             clear: renderer.background(),
             ..target
         };
+        let output = target.color;
         let draw = renderer.encode_world_to_target(
             encoder,
             target,
@@ -3087,12 +3250,44 @@ impl DesktopApplication for WindowFrames<'_> {
             graphics::source(world)?,
             &camera,
         )?;
+        if let Some(overlay) = self
+            .frame_policy
+            .as_ref()
+            .and_then(|policy| policy.overlay.as_ref())
+        {
+            renderer.draw_overlay(encoder, output, size, &overlay.frame, &overlay.rotations)?;
+        }
         if self.debug {
             self.pending_metrics
                 .get_or_insert_with(FrameMetrics::default)
                 .render_ns = nanos(render_start.elapsed());
         }
         Ok(Some(draw))
+    }
+
+    fn capture_supported(&mut self, supported: bool) {
+        if let Some(overlay) = self
+            .frame_policy
+            .as_mut()
+            .and_then(|policy| policy.overlay.as_mut())
+        {
+            overlay.capture_supported = supported;
+        }
+    }
+
+    fn capture_request(&self) -> Option<(u64, u64)> {
+        let overlay = self.frame_policy.as_ref()?.overlay.as_ref()?;
+        (overlay.capture_id != 0).then_some((overlay.capture_id, overlay.tick))
+    }
+
+    fn capture_admitted(&mut self, id: u64) {
+        if let Some(overlay) = self
+            .frame_policy
+            .as_mut()
+            .and_then(|policy| policy.overlay.as_mut())
+        {
+            overlay.capture_ack = id;
+        }
     }
 
     fn submitted(&mut self) -> Result<bool, RenderError> {
