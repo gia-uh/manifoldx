@@ -100,3 +100,17 @@ The blocking `make native-verify` gate checks startup selection on an installed
 wheel outside the checkout, removes the real extension, verifies that Python
 remains usable while Rust fails, then restores it. These are startup checks,
 not entity parity tests.
+
+## A scene with physical contact
+
+Run `uv run python examples/rigid_bodies.py` to see a heavy sphere strike
+a brick wall. Each brick declares a `RigidBody` for its mass and initial
+velocity, a `Collider` for its physical shape, and a mesh for its appearance.
+The box collider takes full side lengths in metres. The sphere takes a radius,
+and the cylinder takes a radius and its full height along the local Y axis.
+
+The wall uses `mx.RigidBody.dynamic(mass=2).asleep()`. Its bricks hold their
+poses under gravity until an awake dynamic body touches one. Contact wakes the
+connected bricks in the same physics step. Two stacks sharing a fixed floor can
+wake independently. Python builds the scene at startup. The native engine
+advances contact and motion at the interval set by `scene.physics.fixed_dt`.

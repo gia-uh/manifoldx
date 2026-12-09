@@ -75,6 +75,7 @@ docs:
 # it), every block ran (scriptorium prints a failing block's traceback and
 # exits 0), and every example runs on its own.
 docs-test:
+	uv run --group docs scriptorium tangle --test design.md -d .
 	for c in docs/chapters/*.md; do uv run --group docs scriptorium tangle --test $$c -d docs || exit 1; done
 	for e in docs/examples/*.py; do [ $$(basename $$e) = __init__.py ] || grep -q "export=$${e#docs/}" docs/chapters/*.md || { echo "$$e is not tangled from the docs"; exit 1; }; done
 	$(MAKE) docs

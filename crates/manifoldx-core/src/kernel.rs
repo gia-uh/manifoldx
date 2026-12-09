@@ -1,6 +1,6 @@
 //! Per-entity evaluation of validated kernel IR on the frame thread.
 
-use crate::ecs::{ElementType, World};
+use crate::ecs::{ElementType, EntityId, World};
 
 pub const VERSION: u32 = 1;
 const MAX_VALUES: usize = 256;
@@ -27,6 +27,9 @@ enum Compare {
 #[derive(Clone, Copy)]
 enum Instruction {
     Literal(usize, f32),
+    Time(usize),
+    Sin(usize, usize),
+    RotateY(usize, usize),
     Load(usize, usize, usize),
     Store(usize, usize, usize),
     Copy(usize, usize),
@@ -48,6 +51,7 @@ pub struct Program {
     writes: bool,
     registers: usize,
     branches: bool,
+    entity: Option<EntityId>,
 }
 
 // op, destination, operands (or field offset / jump address), and literal.
@@ -60,6 +64,17 @@ impl Program {
         component: String,
         width: usize,
         words: Vec<Word>,
+    ) -> Result<Self, &'static str> {
+        Self::decode_bound(version, name, component, width, words, None)
+    }
+
+    pub fn decode_bound(
+        version: u32,
+        name: String,
+        component: String,
+        width: usize,
+        words: Vec<Word>,
+        entity: Option<EntityId>,
     ) -> Result<Self, &'static str> {
         if version != VERSION {
             return Err("unsupported kernel IR version");
@@ -104,12 +119,18 @@ impl Program {
                     Err("kernel jump must point forward within the code")
                 }
             };
-            if out == 0 && !matches!(op.as_str(), "store" | "branch" | "jump") {
+            if out == 0 && !matches!(op.as_str(), "store" | "branch" | "jump" | "rotate_y") {
                 return Err("kernel uniform is read-only");
             }
             registers = registers.max(out + 1);
             code.push(match op.as_str() {
                 "literal" if literal.is_finite() => Instruction::Literal(out, literal),
+                "time" if entity.is_some() => Instruction::Time(out),
+                "sin" if entity.is_some() => Instruction::Sin(out, reg(a)?),
+                "rotate_y" if entity.is_some() && a <= width && width - a >= 4 => {
+                    writes = true;
+                    Instruction::RotateY(a, reg(out)?)
+                }
                 "load" => Instruction::Load(out, field(a, b)?, b),
                 "store" => {
                     writes = true;
@@ -160,6 +181,7 @@ impl Program {
             writes,
             registers,
             branches,
+            entity,
         })
     }
 
@@ -180,12 +202,27 @@ impl Program {
         column: usize,
         dt: f32,
     ) -> Result<usize, &'static str> {
+        self.dispatch_at(world, column, dt, dt)
+    }
+
+    pub fn dispatch_at(
+        &self,
+        world: &mut World,
+        column: usize,
+        dt: f32,
+        time: f32,
+    ) -> Result<usize, &'static str> {
         self.validate_column(world, column)?;
         if !dt.is_finite() || dt < 0.0 {
             return Err("kernel dt must be finite and nonnegative");
         }
         let mut single = vec![[[0.0; 1]; 3]; self.registers];
         single[0][0][0] = dt;
+        if let Some(entity) = self.entity {
+            return world.visit_kernel_entity(column, entity, self.writes, |row| {
+                self.evaluate(row, &mut single, time);
+            });
+        }
         let mut block = vec![[[0.0; BLOCK]; 3]; self.registers];
         block[0][0].fill(dt);
         // A branch may diverge after earlier stores. Until a whole block
@@ -196,19 +233,19 @@ impl Program {
             for rows in &mut groups {
                 if let Some(staged) = &mut staged {
                     staged.copy_from_slice(rows);
-                    if self.evaluate(staged, &mut block) {
+                    if self.evaluate(staged, &mut block, time) {
                         rows.copy_from_slice(staged);
                     } else {
                         for row in rows.chunks_exact_mut(self.width) {
-                            self.evaluate(row, &mut single);
+                            self.evaluate(row, &mut single, time);
                         }
                     }
                 } else {
-                    self.evaluate(rows, &mut block);
+                    self.evaluate(rows, &mut block, time);
                 }
             }
             for row in groups.into_remainder().chunks_exact_mut(self.width) {
-                self.evaluate(row, &mut single);
+                self.evaluate(row, &mut single, time);
             }
         })
     }
@@ -218,11 +255,30 @@ impl Program {
     }
 
     /// Return false if the lanes take different paths at a branch.
-    fn evaluate<const N: usize>(&self, rows: &mut [f32], values: &mut [[[f32; N]; 3]]) -> bool {
+    fn evaluate<const N: usize>(
+        &self,
+        rows: &mut [f32],
+        values: &mut [[[f32; N]; 3]],
+        time: f32,
+    ) -> bool {
         let mut pc = 0;
         while pc < self.code.len() {
             match self.code[pc] {
                 Instruction::Literal(out, value) => values[out][0].fill(value),
+                Instruction::Time(out) => values[out][0].fill(time),
+                Instruction::Sin(out, src) => values[out][0] = values[src][0].map(f32::sin),
+                Instruction::RotateY(offset, src) => {
+                    for (lane, row) in rows.chunks_exact_mut(self.width).enumerate() {
+                        let (s, c) = (0.5 * values[src][0][lane]).sin_cos();
+                        let rotation = &mut row[offset..offset + 4];
+                        let [x, y, z, w] = [rotation[0], rotation[1], rotation[2], rotation[3]];
+                        let next = [x * c - z * s, y * c + w * s, z * c + x * s, w * c - y * s];
+                        let norm = next.iter().map(|value| value * value).sum::<f32>().sqrt();
+                        for (cell, value) in rotation.iter_mut().zip(next) {
+                            *cell = value / norm;
+                        }
+                    }
+                }
                 Instruction::Load(out, offset, n) => {
                     for (coordinate, plane) in values[out][..n].iter_mut().enumerate() {
                         *plane = std::array::from_fn(|lane| {
@@ -331,7 +387,12 @@ fn validate_registers(code: &[Instruction]) -> Result<(), &'static str> {
             }
         };
         match *op {
-            Instruction::Literal(out, _) => types[out] = F32,
+            Instruction::Literal(out, _) | Instruction::Time(out) => types[out] = F32,
+            Instruction::Sin(out, src) => {
+                operand(src, F32)?;
+                types[out] = F32;
+            }
+            Instruction::RotateY(_, src) => operand(src, F32)?,
             Instruction::Load(out, _, n) => types[out] = n as u8,
             Instruction::Store(_, n, src) => operand(src, n as u8)?,
             Instruction::Copy(out, src) => {

@@ -156,6 +156,37 @@ class _Keyboard:
         )
         self.xlib.XSync(self.display, 0)
 
+    def pixel(self, x, y):
+        xlib = self.xlib
+        xlib.XGetImage.argtypes = [c.c_void_p, c.c_ulong, c.c_int, c.c_int,
+                                  c.c_uint, c.c_uint, c.c_ulong, c.c_int]
+        xlib.XGetImage.restype = c.c_void_p
+        xlib.XGetPixel.argtypes = [c.c_void_p, c.c_int, c.c_int]
+        xlib.XGetPixel.restype = c.c_ulong
+        xlib.XDestroyImage.argtypes = [c.c_void_p]
+        image = xlib.XGetImage(self.display, self.window, x, y, 1, 1, c.c_ulong(-1).value, 2)
+        assert image, "X11 could not read the presented pixel"
+        try:
+            pixel = xlib.XGetPixel(image, 0, 0)
+        finally:
+            xlib.XDestroyImage(image)
+        return (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
+
+    def click(self, x, y):
+        self.xlib.XWarpPointer.argtypes = [
+            c.c_void_p, c.c_ulong, c.c_ulong, c.c_int, c.c_int,
+            c.c_uint, c.c_uint, c.c_int, c.c_int,
+        ]
+        self.xlib.XSetInputFocus(self.display, self.window, 2, 0)
+        self.xlib.XWarpPointer(self.display, 0, self.window, 0, 0, 0, 0, x, y)
+        self.xlib.XSync(self.display, 0)
+        xtest = c.CDLL("libXtst.so.6")
+        xtest.XTestFakeButtonEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
+        for pressed in (1, 0):
+            assert xtest.XTestFakeButtonEvent(self.display, 1, pressed, 0)
+            self.xlib.XSync(self.display, 0)
+            time.sleep(0.015)
+
     def close(self):
         self.xlib.XCloseDisplay(self.display)
 

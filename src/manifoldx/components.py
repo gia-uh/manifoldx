@@ -204,9 +204,11 @@ class Transform:
         rot: vec4
         scale: vec3
 
-    def __init__(self, pos=None, rot=None, scale=None):
+    def __init__(self, pos=None, rot=None, scale=None, *, position=None):
         """Create Transform with optional position/rotation/scale."""
-        self._pos = pos
+        if pos is not None and position is not None:
+            raise TypeError("use pos or position")
+        self._pos = pos if position is None else position
         self._rot = rot
         self._scale = scale
 
@@ -308,17 +310,25 @@ class Mesh:
 
     _layout = {"geometry_id": (0, 1)}
 
-    def __init__(self, geometry):
+    def __init__(self, geometry, *, material=None):
         """Create Mesh component with geometry."""
         # Store geometry object for later registration
         self._geometry = geometry
+        self._material = material
         self._geometry_id = None
 
     def get_data(self, n: int, registry) -> np.ndarray:
         """Get component data array for n entities."""
         # Register geometry if not already, or again after release() freed it
         if self._geometry_id is None or registry.get(self._geometry_id) is None:
-            self._geometry_id = registry.register(self._geometry)
+            geometry = self._geometry
+            from manifoldx.modeling.model import Model
+
+            if isinstance(geometry, Model):
+                geometry = geometry.to_geometry(getattr(self._material, "procedural", None))
+            elif hasattr(geometry, "to_geometry"):
+                geometry = geometry.to_geometry()
+            self._geometry_id = registry.register(geometry)
 
         # Create array with geometry_id repeated n times
         return np.full((n, 1), self._geometry_id, dtype=np.uint32)

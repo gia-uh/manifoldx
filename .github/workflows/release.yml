@@ -15,6 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Install a software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
 
@@ -58,6 +60,8 @@ jobs:
           ref: ${{ steps.last.outputs.tag }}
           path: base
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Install a software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
 
@@ -87,8 +91,11 @@ jobs:
     with:
       target: docs-check
 
+  artifacts:
+    uses: ./.github/workflows/release-artifacts.yml
+
   publish:
-    needs: [test, docs, bench]
+    needs: [test, docs, bench, artifacts]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -100,14 +107,10 @@ jobs:
         with:
           python-version: '3.14t'
 
-      - name: Build the sdist and the wheel
-        run: uv build
-
-      - name: Install the wheel in a clean environment and import it
-        run: |
-          uv venv /tmp/smoke
-          uv pip install --python /tmp/smoke dist/*.whl
-          /tmp/smoke/bin/python -c "import manifoldx, sys; print(manifoldx.Engine); sys.exit(0)"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist
 
       - name: Publish to PyPI
         # --check-url skips files PyPI already has, so a re-run does not fail on them.

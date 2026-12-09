@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 pub struct FrameClock {
     tick: u64,
     step: Duration,
+    simulation_dt: f64,
     elapsed: Option<Duration>,
     next_frame: Instant,
 }
@@ -14,8 +15,18 @@ impl FrameClock {
         Self {
             tick: 0,
             step,
+            simulation_dt: step.as_secs_f64(),
             elapsed: None,
             next_frame: Instant::now(),
+        }
+    }
+
+    /// Keep a fixed simulation interval at the caller's precision. Wall-clock
+    /// deadlines still use the nearest representable Duration.
+    pub fn fixed(seconds: f64) -> Self {
+        Self {
+            simulation_dt: seconds,
+            ..Self::new(Duration::from_secs_f64(seconds))
         }
     }
 
@@ -29,7 +40,7 @@ impl FrameClock {
     }
 
     pub fn dt(&self) -> f64 {
-        self.step.as_secs_f64()
+        self.simulation_dt
     }
 
     /// Adopt the measured step without resetting time already advanced.
@@ -38,6 +49,7 @@ impl FrameClock {
             self.elapsed = Some(Duration::from_secs_f64(self.time()));
         }
         self.step = step;
+        self.simulation_dt = step.as_secs_f64();
     }
 
     pub fn advance(&mut self) -> Instant {
@@ -86,4 +98,25 @@ pub fn conflicts(
         .iter()
         .any(|c| b_reads.contains(c) || b_writes.contains(c))
         || b_writes.iter().any(|c| a_reads.contains(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_rates_end_at_the_same_simulation_time() {
+        for hz in [30, 120] {
+            let dt = 1.0 / hz as f64;
+            let mut clock = FrameClock::fixed(dt);
+            assert_eq!(clock.dt(), dt);
+            for _ in 0..4 * hz {
+                clock.advance();
+            }
+            assert_eq!(clock.time(), 4.0);
+            clock.set_step(Duration::from_millis(10));
+            clock.advance();
+            assert_eq!(clock.time(), 4.01);
+        }
+    }
 }
