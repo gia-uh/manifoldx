@@ -326,5 +326,25 @@ the denoised image as it converges. Python and the page share the kernels, the
 BVH layout and the parameter buffer, so they agree by statistics rather than bit
 for bit.
 
+## The window's frame, as a drawing
+
+Print does not always want the tracer's answer. The same plaza, as one frame
+from the window, can become an ink-and-watercolour plate. `render_frame` answers
+more than the colour image: next to `"beauty"` and `"ids"` it takes `"normals"`
+(unit world normals, zero on the background), `"depth"` (view distance, infinite
+on the background) and `"light"` (every mesh drawn white under the scene's sun and
+shadows). The normals and depth passes put every mesh behind `NormalPassMaterial`
+and `DepthPassMaterial`, flat materials the engine swaps in for one frame and
+restores afterwards, so a pass costs one draw and leaves the beauty frame as it
+was.
+
+`manifoldx.stylize.ink_and_wash` reads those four buffers, a list of `Label`
+values (one per id label: the object it belongs to, the material that names its
+wash, and whether it gets ink at all), a style and a seed, and returns the drawn
+image. Lines follow object silhouettes, part lines and creases; each material is
+washed in three steps, with blotches, pooling where regions meet and paper
+grain. It is deterministic: the same buffers, style and seed give the same
+drawing.
+
 The next chapter puts the plaza in front of an agent, with the dev channel and
 the web page.

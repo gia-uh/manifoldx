@@ -35,7 +35,8 @@ offline = [
 viz = ["pillow>=10.0"]
 svg = ["thorvg-python>=1.1.3"]
 audio = ["sounddevice>=0.5"]
-all = ["manifold-gfx[desktop,offline,viz,svg,audio]"]
+ink = ["scipy>=1.13", "pillow>=10.0"]
+all = ["manifold-gfx[desktop,offline,viz,svg,audio,ink]"]
 
 [tool.maturin]
 # A maturin mixed project over the existing src/manifoldx package
@@ -70,7 +71,7 @@ dev = [
     "pytest-async>=0.1.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.15.9",
-    "manifold-gfx[offline]",
+    "manifold-gfx[offline,ink]",
     "pygltflib>=1.16.5",
 ]
 docs = [
