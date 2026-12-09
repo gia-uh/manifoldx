@@ -9,6 +9,7 @@ pub(crate) struct GuiPass {
     pipeline: wgpu::RenderPipeline,
     viewport: wgpu::Buffer,
     instances: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    rows: Vec<[[f32; 4]; 7]>,
     sampler: wgpu::Sampler,
     blank: wgpu::BindGroup,
     atlas: Option<(Arc<Atlas>, wgpu::BindGroup)>,
@@ -62,54 +63,27 @@ impl GuiPass {
             pipeline,
             viewport,
             instances: None,
+            rows: Vec::new(),
             sampler,
             blank,
             atlas: None,
         }
     }
 
-    pub(crate) fn draw(
-        &mut self,
-        gpu: &Gpu,
-        encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
-        size: [u32; 2],
-        frame: &Frame,
-        textures: &HashMap<u32, MeshTexture>,
-    ) -> Result<(), RenderError> {
-        let rows: Vec<_> = frame
-            .quads
-            .iter()
-            .map(|quad| {
-                [
-                    quad.rect,
-                    quad.clip,
-                    quad.fill,
-                    quad.border_color,
-                    quad.uv,
-                    [
-                        quad.radius,
-                        quad.border,
-                        f32::from(u8::from(quad.exact)),
-                        match quad.source {
-                            Source::Solid => 0.0,
-                            Source::Text => 1.0,
-                            Source::Image(_) => 2.0,
-                        },
-                    ],
-                ]
-            })
-            .collect();
-        let bytes = bytemuck::cast_slice(&rows);
+    pub(crate) fn reserve(&mut self, gpu: &Gpu, count: usize) {
+        if self.rows.capacity() < count {
+            self.rows.reserve(count - self.rows.len());
+        }
+        let bytes = (count * std::mem::size_of::<[[f32; 4]; 7]>()) as u64;
         if self
             .instances
             .as_ref()
-            .is_none_or(|(buffer, _)| buffer.size() < bytes.len() as u64)
+            .is_none_or(|(buffer, _)| buffer.size() < bytes)
         {
             let device = gpu.device();
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("native GUI quads"),
-                size: bytes.len().next_power_of_two() as u64,
+                size: bytes.next_power_of_two(),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -129,6 +103,43 @@ impl GuiPass {
             });
             self.instances = Some((buffer, group));
         }
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        size: [u32; 2],
+        drawing: (&Frame, &[f32]),
+        textures: &HashMap<u32, MeshTexture>,
+    ) -> Result<(), RenderError> {
+        let (frame, rotations) = drawing;
+        self.rows.clear();
+        self.rows
+            .extend(frame.quads.iter().enumerate().map(|(index, quad)| {
+                let (sin, cos) = rotations.get(index).copied().unwrap_or(0.0).sin_cos();
+                [
+                    quad.rect,
+                    quad.clip,
+                    quad.fill,
+                    quad.border_color,
+                    quad.uv,
+                    [sin, cos, 0.0, 0.0],
+                    [
+                        quad.radius,
+                        quad.border,
+                        f32::from(u8::from(quad.exact)),
+                        match quad.source {
+                            Source::Solid => 0.0,
+                            Source::Text => 1.0,
+                            Source::Image(_) => 2.0,
+                        },
+                    ],
+                ]
+            }));
+        self.reserve(gpu, frame.quads.len());
+        let bytes = bytemuck::cast_slice(&self.rows);
         let (buffer, group) = self.instances.as_ref().unwrap();
         gpu.queue().write_buffer(buffer, 0, bytes);
         let viewport = [size[0] as f32, size[1] as f32, 0.0, 0.0];
