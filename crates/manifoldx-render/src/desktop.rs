@@ -1,6 +1,8 @@
 //! Calling-thread desktop event loop. Window, surface and device stay together.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +46,7 @@ pub struct PresentedImage {
 pub struct PresentedCapture {
     requested: AtomicBool,
     supported: AtomicBool,
+    in_flight: AtomicBool,
     ready: Mutex<Option<Result<PresentedImage, String>>>,
 }
 
@@ -66,7 +69,7 @@ impl PresentedCapture {
     }
 
     fn take_request(&self) -> bool {
-        self.requested.swap(false, Ordering::AcqRel)
+        !self.in_flight.load(Ordering::Acquire) && self.requested.swap(false, Ordering::AcqRel)
     }
 
     fn deliver(&self, image: PresentedImage) {
@@ -77,6 +80,48 @@ impl PresentedCapture {
         *self.ready.lock().expect("presented capture lock") = Some(Err(error));
     }
 }
+
+/// Capture results hold a slot until an asynchronous consumer takes them.
+#[derive(Default)]
+pub struct FrameCaptures {
+    slots: AtomicUsize,
+    ready: Mutex<VecDeque<CaptureResult>>,
+}
+
+pub struct CaptureResult {
+    pub id: u64,
+    pub tick: u64,
+    pub sequence: u64,
+    pub image: Result<PresentedImage, String>,
+}
+
+impl FrameCaptures {
+    pub const CAPACITY: usize = 2;
+
+    pub fn take(&self) -> Option<CaptureResult> {
+        let result = self.ready.lock().expect("frame capture lock").pop_front()?;
+        self.slots.fetch_sub(1, Ordering::Release);
+        Some(result)
+    }
+
+    fn reserve(&self) -> bool {
+        // The desktop is the sole producer. The consumer can only free slots.
+        if self.slots.load(Ordering::Acquire) >= Self::CAPACITY {
+            return false;
+        }
+        self.slots.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn deliver(&self, result: CaptureResult) {
+        self.ready
+            .lock()
+            .expect("frame capture lock")
+            .push_back(result);
+    }
+}
+
+type ReadbackWork = Box<dyn FnOnce() + Send>;
 
 pub struct DesktopOptions {
     pub title: String,
@@ -90,6 +135,7 @@ pub struct DesktopOptions {
     pub suppress_present: bool,
     pub resize_after_three: Option<PhysicalSize<u32>>,
     pub presented: Option<Arc<PresentedCapture>>,
+    pub captures: Option<Arc<FrameCaptures>>,
 }
 
 /// Why the bounded desktop diagnostic did or did not write GPU timestamps.
@@ -160,6 +206,14 @@ pub trait DesktopApplication {
         Ok(())
     }
 
+    fn capture_supported(&mut self, _supported: bool) {}
+
+    fn capture_request(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    fn capture_admitted(&mut self, _id: u64) {}
+
     fn submitted(&mut self) -> Result<bool, RenderError> {
         Ok(true)
     }
@@ -174,6 +228,17 @@ pub fn run_desktop(
     app: &mut impl DesktopApplication,
 ) -> Result<(u64, Vec<u64>, GpuTimingState), RenderError> {
     let event_loop = EventLoop::new().map_err(window_error)?;
+    let (readbacks, tasks) = mpsc::channel::<ReadbackWork>();
+    if options.presented.is_some() || options.captures.is_some() {
+        std::thread::Builder::new()
+            .name("manifoldx-frame-readbacks".into())
+            .spawn(move || {
+                while let Ok(complete) = tasks.recv() {
+                    complete();
+                }
+            })
+            .map_err(window_error)?;
+    }
     let mut handler = Desktop {
         options,
         app,
@@ -184,7 +249,9 @@ pub fn run_desktop(
         last_present: None,
         gpu_ns: Vec::new(),
         gpu_state: GpuTimingState::NotBounded,
-        look: None,
+        readbacks,
+        pending_maps: Arc::new(AtomicUsize::new(0)),
+        capture_ack: 0,
     };
     event_loop.run_app(&mut handler).map_err(window_error)?;
     match handler.error {
@@ -332,9 +399,9 @@ impl GpuTimings {
     }
 }
 
-/// The copy of one presented surface texture, submitted with its frame and
-/// mapped at the start of the next redraw so no frame waits on the GPU.
-struct LookReadback {
+/// Owns the dimensions and channel layout of the texture that was copied,
+/// even if the surface subsequently changes size.
+struct FrameReadback {
     buffer: wgpu::Buffer,
     width: u32,
     height: u32,
@@ -342,38 +409,91 @@ struct LookReadback {
     bgra: bool,
 }
 
-impl LookReadback {
-    fn finish(self, device: &wgpu::Device) -> Result<PresentedImage, String> {
-        let slice = self.buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
+impl FrameReadback {
+    fn encode(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+    ) -> Result<Self, String> {
+        let bgra = match texture.format() {
+            wgpu::TextureFormat::Bgra8UnormSrgb => true,
+            wgpu::TextureFormat::Rgba8UnormSrgb => false,
+            format => return Err(format!("unsupported frame capture format: {format:?}")),
+        };
+        let width = texture.width();
+        let height = texture.height();
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let row = (width * 4).div_ceil(alignment) * alignment;
+        let bytes = u64::from(row) * u64::from(height);
+        if bytes > (64 << 20).min(device.limits().max_buffer_size) {
+            return Err("frame capture exceeds the 64 MiB staging limit".into());
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("manifoldx frame capture"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
         });
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(Duration::from_secs(5)),
-            })
-            .map_err(|error| error.to_string())?;
-        receiver
-            .recv()
-            .map_err(|_| "the frame readback channel closed".to_string())?
-            .map_err(|error| error.to_string())?;
-        let mapped = slice.get_mapped_range();
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        Ok(Self {
+            buffer,
+            width,
+            height,
+            row,
+            bgra,
+        })
+    }
+
+    fn map(
+        self,
+        work: mpsc::Sender<ReadbackWork>,
+        pending_maps: Arc<AtomicUsize>,
+        complete: CaptureCompletion,
+    ) {
+        pending_maps.fetch_add(1, Ordering::Relaxed);
+        let buffer = self.buffer.clone();
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            pending_maps.fetch_sub(1, Ordering::Release);
+            let _ = work.send(Box::new(move || {
+                complete(
+                    result
+                        .map_err(|error| error.to_string())
+                        .map(|()| self.unpack()),
+                );
+            }));
+        });
+    }
+
+    fn unpack(self) -> PresentedImage {
+        let mapped = self.buffer.slice(..).get_mapped_range();
         let mut pixels = Vec::with_capacity(self.width as usize * self.height as usize * 4);
         for line in mapped.chunks_exact(self.row as usize) {
             pixels.extend_from_slice(&line[..self.width as usize * 4]);
         }
         drop(mapped);
         self.buffer.unmap();
-        Ok(PresentedImage {
+        PresentedImage {
             width: self.width,
             height: self.height,
             bgra: self.bgra,
             pixels,
-        })
+        }
     }
 }
+
+type CaptureCompletion = Box<dyn FnOnce(Result<PresentedImage, String>) + Send>;
+type PendingCopy = (Result<FrameReadback, String>, CaptureCompletion);
 
 struct Desktop<'a, A> {
     options: DesktopOptions,
@@ -385,7 +505,9 @@ struct Desktop<'a, A> {
     last_present: Option<Instant>,
     gpu_ns: Vec<u64>,
     gpu_state: GpuTimingState,
-    look: Option<LookReadback>,
+    readbacks: mpsc::Sender<ReadbackWork>,
+    pending_maps: Arc<AtomicUsize>,
+    capture_ack: u64,
 }
 
 impl<A: DesktopApplication> Desktop<'_, A> {
@@ -521,16 +643,12 @@ impl<A: DesktopApplication> Desktop<'_, A> {
         if let Some(reason) = context.device_loss.lock().expect("device loss lock").take() {
             return Err(RenderError::Device(format!("active device lost: {reason}")));
         }
-        // The copy submitted with the last presented frame is ready: map it
-        // here, before this frame's barrier, so `manifoldx look` answers.
-        if let Some(look) = self.look.take() {
-            let result = look.finish(context.renderer.device());
-            if let Some(presented) = &self.options.presented {
-                match result {
-                    Ok(image) => presented.deliver(image),
-                    Err(error) => presented.fail(error),
-                }
-            }
+        if self.pending_maps.load(Ordering::Acquire) != 0 {
+            context
+                .renderer
+                .device()
+                .poll(wgpu::PollType::Poll)
+                .map_err(|error| RenderError::Poll(error.to_string()))?;
         }
         let Some(depth) = context.depth.as_ref() else {
             return Ok(true);
@@ -552,8 +670,12 @@ impl<A: DesktopApplication> Desktop<'_, A> {
                 if let Some(presented) = &self.options.presented {
                     presented.set_supported(context.copy_src);
                     if !context.copy_src {
-                        presented
-                            .fail("the replacement surface cannot copy the presented frame".into());
+                        let presented = Arc::clone(presented);
+                        let _ = self.readbacks.send(Box::new(move || {
+                            presented.fail(
+                                "the replacement surface cannot copy the presented frame".into(),
+                            );
+                        }));
                     }
                 }
                 return Ok(true);
@@ -587,65 +709,65 @@ impl<A: DesktopApplication> Desktop<'_, A> {
             .renderer
             .device()
             .create_command_encoder(&Default::default());
+        let capture_supported = context.copy_src
+            && matches!(
+                context.config.format,
+                wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+            );
+        self.app.capture_supported(capture_supported);
         let Some(render) =
             self.app
                 .draw(&context.window, &mut context.renderer, &mut encoder, target)?
         else {
             return Ok(false);
         };
-        // Only the frame a look asked for pays for the copy; every other frame
-        // goes straight to the surface.
-        if context.copy_src
-            && self
-                .options
-                .presented
-                .as_ref()
-                .is_some_and(|presented| presented.take_request())
+        let mut copies: [Option<PendingCopy>; 2] = [None, None];
+        if let Some(presented) = &self.options.presented {
+            if capture_supported && presented.take_request() {
+                presented.in_flight.store(true, Ordering::Release);
+                let presented = Arc::clone(presented);
+                let copy = FrameReadback::encode(
+                    context.renderer.device(),
+                    &mut encoder,
+                    &texture.texture,
+                );
+                copies[0] = Some((
+                    copy,
+                    Box::new(move |result| {
+                        match result {
+                            Ok(image) => presented.deliver(image),
+                            Err(error) => presented.fail(error),
+                        }
+                        presented.in_flight.store(false, Ordering::Release);
+                    }),
+                ));
+            }
+        }
+        if let (Some(captures), Some((id, tick))) =
+            (&self.options.captures, self.app.capture_request())
         {
-            let width = context.size.width;
-            let height = context.size.height;
-            let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-                * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-            let buffer = context
-                .renderer
-                .device()
-                .create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("manifoldx presented look"),
-                    size: u64::from(row) * u64::from(height),
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(row),
-                        rows_per_image: Some(height),
-                    },
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            self.look = Some(LookReadback {
-                buffer,
-                width,
-                height,
-                row,
-                bgra: matches!(
-                    context.config.format,
-                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-                ),
-            });
+            if id > self.capture_ack && captures.reserve() {
+                let copy = if capture_supported {
+                    FrameReadback::encode(context.renderer.device(), &mut encoder, &texture.texture)
+                } else {
+                    Err("the desktop surface does not support frame capture".into())
+                };
+                let captures = Arc::clone(captures);
+                let sequence = self.presents + 1;
+                copies[1] = Some((
+                    copy,
+                    Box::new(move |image| {
+                        captures.deliver(CaptureResult {
+                            id,
+                            tick,
+                            sequence,
+                            image,
+                        });
+                    }),
+                ));
+                self.capture_ack = id;
+                self.app.capture_admitted(id);
+            }
         }
         if let Some(timing) = timing {
             encoder.resolve_query_set(&timing.queries, 0..2, &timing.resolve, 0);
@@ -660,6 +782,20 @@ impl<A: DesktopApplication> Desktop<'_, A> {
         let submitted_at = Instant::now();
         context.renderer.queue().submit([encoder.finish()]);
         let submit = submitted_at.elapsed();
+        for (copy, complete) in copies.into_iter().flatten() {
+            match copy {
+                Ok(copy) => {
+                    copy.map(
+                        self.readbacks.clone(),
+                        Arc::clone(&self.pending_maps),
+                        complete,
+                    );
+                }
+                Err(error) => {
+                    let _ = self.readbacks.send(Box::new(move || complete(Err(error))));
+                }
+            }
+        }
         drop(color);
         if !self.app.submitted()? {
             return Ok(false);
@@ -708,6 +844,13 @@ impl<A: DesktopApplication> Desktop<'_, A> {
     fn close(&mut self, loop_: &ActiveEventLoop, error: Option<RenderError>) {
         self.error = error;
         if let Some(context) = self.context.take() {
+            if self.pending_maps.load(Ordering::Acquire) != 0 {
+                // Shutdown may drain the last submitted copy. Redraw only polls.
+                let _ = context.renderer.device().poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_secs(5)),
+                });
+            }
             if let (None, Some(timings)) = (&self.error, context.timings) {
                 match timings.finish(context.renderer.device(), self.presents) {
                     Ok(samples) => self.gpu_ns = samples,

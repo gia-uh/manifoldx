@@ -4,6 +4,7 @@ struct Quad {
     fill: vec4<f32>,
     outline: vec4<f32>,
     uv: vec4<f32>,
+    rotation: vec4<f32>, // sine and cosine
     style: vec4<f32>, // radius, border, exact colour, source kind
 };
 
@@ -25,7 +26,13 @@ fn vertex(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: 
         vec2<f32>(1, 0), vec2<f32>(0, 1), vec2<f32>(1, 1),
     );
     let uv = corners[index];
-    let pixel = quads[instance].rect.xy + uv * quads[instance].rect.zw;
+    let q = quads[instance];
+    let local = (uv - 0.5) * q.rect.zw;
+    let rotated = vec2<f32>(
+        q.rotation.y * local.x - q.rotation.x * local.y,
+        q.rotation.x * local.x + q.rotation.y * local.y,
+    );
+    let pixel = q.rect.xy + 0.5 * q.rect.zw + rotated;
     let ndc = pixel / viewport.xy * vec2<f32>(2, -2) + vec2<f32>(-1, 1);
     return Vertex(vec4<f32>(ndc, 0, 1), uv, instance);
 }
