@@ -1,5 +1,7 @@
 //! Immutable heightfield, road and roof contact for a streamed world.
 
+use crate::vehicles::terrain::Obstacle;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -70,6 +72,7 @@ pub struct ContactTile {
     pub ground: GroundWindow,
     pub roads: Vec<HeightTriangle>,
     pub roofs: Vec<HeightTriangle>,
+    pub obstacles: Vec<Obstacle>,
 }
 
 #[derive(Debug)]
@@ -161,10 +164,46 @@ impl ContactSnapshot {
         (first(x)..=a).all(|u| (first(z)..=b).all(|v| self.tiles.contains_key(&(u, v))))
     }
 
+    /// Read solid lateral contacts from the same resident tiles as wheel contact.
+    pub(crate) fn obstacles(&self, low: [f64; 2], high: [f64; 2]) -> Vec<Obstacle> {
+        let side = self.rules.tile_size;
+        let (a, b) = self.key(high[0], high[1]);
+        let first = |p: f64| (((p / side).ceil()) as i64).saturating_sub(1);
+        let mut contacts = Vec::new();
+        for u in first(low[0])..=a {
+            for v in first(low[1])..=b {
+                let Ok(tile) = self.tile((u, v)) else {
+                    continue;
+                };
+                for wall in &tile.obstacles {
+                    let [p, q] = wall.ends;
+                    if (0..2).all(|i| p[i].max(q[i]) >= low[i] && p[i].min(q[i]) <= high[i])
+                        && !contacts.contains(wall)
+                    {
+                        contacts.push(*wall);
+                    }
+                }
+            }
+        }
+        contacts
+    }
+
     /// Resolve wheel contact, preferring the deck nearest a finite height hint.
     pub fn height(&self, x: f64, z: f64, hint: Option<f64>) -> Result<f64, Uncovered> {
+        self.support(x, z, hint, f64::INFINITY)
+            .map(|height| height.expect("unbounded contact always falls back to terrain"))
+    }
+
+    /// Find a support surface reachable from below the given upper limit.
+    pub(crate) fn support(
+        &self,
+        x: f64,
+        z: f64,
+        hint: Option<f64>,
+        ceiling: f64,
+    ) -> Result<Option<f64>, Uncovered> {
         if !x.is_finite() || !z.is_finite() {
-            return Ok(f64::NAN);
+            return Ok(Some(f64::NAN));
         }
         let hint = hint.filter(|h| h.is_finite());
         let rank = |y: f64| hint.map_or(-y, |h| (y - h).abs());
@@ -176,6 +215,7 @@ impl ContactSnapshot {
                 .roads
                 .iter()
                 .filter_map(|t| t.height(x, z, self.rules.edge_epsilon))
+                .filter(|&y| y <= ceiling)
             {
                 if best.is_none_or(|old| rank(y) < rank(old)) {
                     best = Some(y);
@@ -197,14 +237,17 @@ impl ContactSnapshot {
             }
         }
         let ground = || tile.ground.height(&self.grid, x, z);
-        let Some(y) = road else { return Ok(ground()) };
+        let Some(y) = road else {
+            let bank = ground();
+            return Ok((ceiling == f64::INFINITY || bank <= ceiling).then_some(bank));
+        };
         if let Some(h) = hint.filter(|h| h - y > 0.5) {
             let bank = ground();
-            if bank - y > 1.0 && h >= bank - self.rules.bank_clearance {
-                return Ok(bank);
+            if bank <= ceiling && bank - y > 1.0 && h >= bank - self.rules.bank_clearance {
+                return Ok(Some(bank));
             }
         }
-        Ok(y)
+        Ok(Some(y))
     }
 
     /// Find the lowest roof within range above the given height.
@@ -278,6 +321,7 @@ mod tests {
             ground: GroundWindow::new([0, 0], [2, 2], vec![0.0; 4]).unwrap(),
             roads: vec![triangle(0.0), triangle(6.0)],
             roofs: vec![],
+            obstacles: vec![],
         });
         let contact = Arc::new(snapshot(HashMap::from([((0, 0), tile)])));
         let mut specification = test_car();
@@ -307,6 +351,89 @@ mod tests {
     }
 
     #[test]
+    fn a_vehicle_below_a_surface_does_not_snap_through_it() {
+        use crate::vehicles::{sim::test_car, Controls, Ground, Sim};
+
+        let tile = Arc::new(ContactTile {
+            ground: GroundWindow::new([0, 0], [2, 2], vec![8.0; 4]).unwrap(),
+            roads: vec![triangle(0.0)],
+            roofs: vec![],
+            obstacles: vec![],
+        });
+        let contact = Arc::new(snapshot(HashMap::from([((0, 0), tile)])));
+        let mut sim = Sim::new(test_car()).unwrap();
+        sim.set_ground(Ground::contact_snapshot(contact, 1.0).unwrap());
+        sim.place(4.5, 0.0, 3.0, 0.0).unwrap();
+        sim.set_controls(Controls {
+            throttle: 0.6,
+            ..Controls::default()
+        })
+        .unwrap();
+
+        for tick in 1..=180 {
+            sim.step();
+            let state = sim.snapshot();
+            assert!(
+                state.position[1] < 2.0 && state.velocity[1].abs() < 5.0,
+                "step {tick}: position {:?}, velocity {:?}, supports {:?}",
+                state.position,
+                state.velocity,
+                state.ground_y,
+            );
+        }
+        assert!(sim.pose().0[0] > 6.0);
+    }
+
+    #[test]
+    fn resident_facade_stops_a_car_at_a_seam() {
+        use crate::vehicles::{sim::test_car, Controls, Ground, Sim};
+
+        let wall = Obstacle {
+            ends: [[10., 1.], [10., 19.]],
+            y: [-0.1, 8.],
+            strength: 1.,
+        };
+        let make_contact = |obstacles: Vec<Obstacle>| {
+            let tile = Arc::new(ContactTile {
+                ground: GroundWindow::new([0, 0], [2, 2], vec![0.0; 4]).unwrap(),
+                roads: vec![],
+                roofs: vec![],
+                obstacles,
+            });
+            Arc::new(snapshot(HashMap::from([
+                ((0, 0), tile.clone()),
+                ((1, 0), tile.clone()),
+                ((0, 1), tile.clone()),
+                ((1, 1), tile),
+            ])))
+        };
+
+        let contact = make_contact(vec![wall]);
+        assert_eq!(contact.obstacles([9., 9.], [11., 11.]), vec![wall]);
+        let drive = |contact| {
+            let mut sim = Sim::new(test_car()).unwrap();
+            sim.set_ground(Ground::contact_snapshot(contact, 1.0).unwrap());
+            sim.place(4.0, 0.0, 7.5, -0.22).unwrap();
+            sim.set_controls(Controls {
+                throttle: 1.0,
+                ..Controls::default()
+            })
+            .unwrap();
+            let mut impact = 0.0_f64;
+            for _ in 0..270 {
+                sim.step();
+                impact = impact.max(sim.snapshot().impulse);
+            }
+            (sim.pose().0, impact)
+        };
+        let (stopped, impact) = drive(contact);
+        let (crossed, _) = drive(make_contact(vec![]));
+        assert!(stopped[0] < 9.5 && stopped[2] > 8.0, "{stopped:?}");
+        assert!(crossed[0] > 11.0, "{crossed:?}");
+        assert!(impact > 1.0, "{impact}");
+    }
+
+    #[test]
     fn wheel_and_roof_queries_survive_publication_and_eviction() {
         let ground = || GroundWindow::new([0, 0], [2, 2], vec![20., 22., 24., 26.]).unwrap();
         let tile = Arc::new(ContactTile {
@@ -320,11 +447,13 @@ mod tests {
                 },
             ],
             roofs: vec![triangle(17.1), triangle(16.0)],
+            obstacles: vec![],
         });
         let adjacent = Arc::new(ContactTile {
             ground: ground(),
             roads: vec![],
             roofs: vec![],
+            obstacles: vec![],
         });
         let mut producer = HashMap::from([
             ((0, 0), tile),

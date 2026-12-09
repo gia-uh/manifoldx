@@ -34,7 +34,7 @@ pub struct Triangle {
     pub level: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Obstacle {
     pub ends: [[f64; 2]; 2],
     pub y: [f64; 2],

@@ -700,8 +700,11 @@ impl Scene {
 
     fn step_stream_transitions(&mut self, world: &mut World) {
         self.stream_transitions.retain(|transition| {
-            let time =
-                ((self.time - transition.started) / transition.duration).clamp(0.0, 1.0) as f32;
+            let time = if transition.duration == 0.0 {
+                1.0
+            } else {
+                ((self.time - transition.started) / transition.duration).clamp(0.0, 1.0) as f32
+            };
             let result = self.stream_cells.transition(
                 world,
                 &transition.incoming,
@@ -1732,7 +1735,7 @@ impl NativeGraphics {
     }
 
     /// Animate hidden incoming cells and fully visible outgoing cells on the same frame clock.
-    /// Keep outgoing meshes resident until the completion receipt.
+    /// Keep outgoing meshes resident until the completion receipt. Zero duration publishes atomically.
     fn stream_transition(
         &self,
         receipt: u64,
@@ -1741,7 +1744,7 @@ impl NativeGraphics {
         duration: f64,
     ) -> PyResult<bool> {
         let count = incoming.len() + outgoing.len();
-        if count == 0 || !duration.is_finite() || duration <= 0.0 {
+        if count == 0 || !duration.is_finite() || duration < 0.0 {
             return Err(PyValueError::new_err(
                 "invalid streamed visibility transition",
             ));

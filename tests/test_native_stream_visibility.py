@@ -415,21 +415,28 @@ def test_native_transition_renders_complementary_pixels(monkeypatch):
         mesh = engine._mesh(cube(2, 2, 2))
         transform = Transform().get_data(1).ravel().tolist()
         old, new = (1, 0, 1, 0), (1, 0, 2, 0)
-        for key, version, color, fade in [(old, 1, "#ff0000", 1.0), (new, 2, "#00ff00", 0.0)]:
+        for key, version, color in [(old, 1, "#ff0000"), (new, 2, "#00ff00")]:
             material = engine._material(StandardMaterial(color, faded=True))
             assert graphics.stream_instances(key, version, mesh, material, (0, 0, 0),
-                                             transform, 0, [1.0, 1.0, 1.0], initial_fade=fade)
+                                             transform, 0, [1.0, 1.0, 1.0], initial_fade=0.0)
         engine.render_frame(dt=0)
         assert graphics.stream_result(1) and graphics.stream_result(2)
-        assert graphics.stream_transition(3, [(new, 2)], [(old, 1)], 0.25)
+        hidden = frame(0.25)
+        assert graphics.stream_transition(3, [(old, 1)], [], 0.0)
+        first = frame(0.5)
+        assert graphics.stream_result(3) is True
+        assert np.any(first != hidden, axis=2).sum() > 100
+        assert np.array_equal(first, frame(0.5))
 
+        assert graphics.stream_transition(4, [(new, 2)], [(old, 1)], 0.25)
         before, midpoint, after = (frame(t) for t in (1.0, 1.125, 1.25))
+        assert np.array_equal(first, before)
         changed = np.any(before != after, axis=2)
         assert changed.sum() > 100
         from_old = np.all(midpoint == before, axis=2)
         from_new = np.all(midpoint == after, axis=2)
         assert np.all(from_old | from_new)
         assert 0.45 < from_old[changed].mean() < 0.55
-        assert graphics.stream_result(3) is True
+        assert graphics.stream_result(4) is True
     finally:
         engine.close()

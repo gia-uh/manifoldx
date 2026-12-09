@@ -5,21 +5,26 @@ use manifoldx_core::contact::{
     ContactFeed, ContactRules, ContactSnapshot, ContactTile, GroundGrid, GroundWindow,
     HeightTriangle, TileKey, Uncovered,
 };
+use manifoldx_core::vehicles::terrain::Obstacle;
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 
 #[pyclass(name = "_ContactTile", module = "manifoldx._core_native", frozen)]
 pub struct PyContactTile(Arc<ContactTile>);
 
+type ObstacleInput = ([[f64; 2]; 2], [f64; 2], f64);
+
 #[pymethods]
 impl PyContactTile {
     #[new]
+    #[pyo3(signature = (offset, shape, samples, roads, roofs, obstacles=None))]
     fn new(
         offset: [usize; 2],
         shape: [usize; 2],
         samples: Vec<f32>,
         roads: Vec<[f64; 10]>,
         roofs: Vec<[f64; 10]>,
+        obstacles: Option<Vec<ObstacleInput>>,
     ) -> PyResult<Self> {
         let ground = GroundWindow::new(offset, shape, samples)
             .ok_or_else(|| PyValueError::new_err("invalid contact ground window"))?;
@@ -37,10 +42,30 @@ impl PyContactTile {
                 )
                 .collect()
         };
+        let obstacles = obstacles
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(ends, y, strength)| {
+                if ends
+                    .iter()
+                    .flatten()
+                    .chain(&y)
+                    .any(|value| !value.is_finite())
+                    || ends[0] == ends[1]
+                    || y[0] >= y[1]
+                    || !strength.is_finite()
+                    || !(0.0..=1.0).contains(&strength)
+                {
+                    return Err(PyValueError::new_err("invalid contact obstacle"));
+                }
+                Ok(Obstacle { ends, y, strength })
+            })
+            .collect::<PyResult<_>>()?;
         Ok(Self(Arc::new(ContactTile {
             ground,
             roads: triangles(roads),
             roofs: triangles(roofs),
+            obstacles,
         })))
     }
 }
