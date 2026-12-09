@@ -4,6 +4,10 @@ import numpy as np
 import wgpu
 
 from manifoldx.viz.materials import ColormapMaterial
+from manifoldx import counters
+
+
+_MAX_RUNS = 64  # more runs of changed rows than this: one full upload beats many small writes
 
 
 def render_sprite_batches(
@@ -28,34 +32,40 @@ def render_sprite_batches(
     if not instance_offset:
         return
 
-    # Collect per-instance arrays
+    # Per-instance arrays: uploaded again only when the sprites, their transforms, values or radii changed
+    # since the last upload, so a static cloud costs a few comparisons a frame.
     ent_arr = np.concatenate(all_local_indices)
-
-    # Transform matrices
-    all_matrices = model_matrices[ent_arr]  # (total_instances, 16)
-    all_matrices_t = all_matrices.reshape(-1, 4, 4).transpose(0, 2, 1).reshape(-1, 16)
-    rp._sprite_batch_buffers.upload_transforms(all_matrices_t.astype(np.float32))
-
-    # Scalar values (must be registered if we're rendering sprites)
+    entity_indices = np.flatnonzero(rp._store._alive)[ent_arr]
     if "ScalarValue" in rp._store._components:
-        # Get entity indices (not local indices) for component lookup
-        alive_indices = np.where(rp._store._alive)[0]
-        entity_indices = alive_indices[ent_arr]
-        scalar_data = rp._store.get_component_data("ScalarValue", entity_indices)
-        rp._sprite_batch_buffers.upload_scalar_values(scalar_data[:, 0].astype(np.float32))
+        scalar_data = rp._store.get_component_data("ScalarValue", entity_indices)[:, 0].astype(np.float32)
     else:
         scalar_data = np.zeros((len(ent_arr),), dtype=np.float32)
-        rp._sprite_batch_buffers.upload_scalar_values(scalar_data)
-
-    # Radii
     if "Radius" in rp._store._components:
-        alive_indices = np.where(rp._store._alive)[0]
-        entity_indices = alive_indices[ent_arr]
-        radius_data = rp._store.get_component_data("Radius", entity_indices)
-        rp._sprite_batch_buffers.upload_radii(radius_data[:, 0].astype(np.float32))
+        radius_data = rp._store.get_component_data("Radius", entity_indices)[:, 0].astype(np.float32)
     else:
         radius_data = np.ones((len(ent_arr),), dtype=np.float32)
+    cache, last = rp._transform_cache, getattr(rp, "_sprite_uploaded", None)
+    same = last is not None and np.array_equal(last["entities"], entity_indices)
+    moved = cache._row_version[entity_indices] > last["version"] if same else None
+    changed = (moved | (last["scalars"] != scalar_data) | (last["radii"] != radius_data)) if same else None
+    if same and not changed.any():
+        pass  # a still cloud: nothing to send
+    elif same and len(np.flatnonzero(np.diff(np.flatnonzero(changed)) != 1)) < _MAX_RUNS:
+        rows = np.flatnonzero(changed)  # few runs of rows moved or changed: send those alone
+        matrices = model_matrices[ent_arr[rows]].reshape(-1, 4, 4).transpose(0, 2, 1).reshape(-1, 16)
+        rp._sprite_batch_buffers.write_rows("transforms", rows, matrices)
+        rp._sprite_batch_buffers.write_rows("scalar_values", rows, scalar_data[rows])
+        rp._sprite_batch_buffers.write_rows("radii", rows, radius_data[rows])
+        rp._sprite_uploaded = {"entities": entity_indices, "version": cache.version,
+                               "scalars": scalar_data, "radii": radius_data}
+    else:
+        all_matrices = model_matrices[ent_arr]  # (total_instances, 16)
+        all_matrices_t = all_matrices.reshape(-1, 4, 4).transpose(0, 2, 1).reshape(-1, 16)
+        rp._sprite_batch_buffers.upload_transforms(all_matrices_t.astype(np.float32))
+        rp._sprite_batch_buffers.upload_scalar_values(scalar_data)
         rp._sprite_batch_buffers.upload_radii(radius_data)
+        rp._sprite_uploaded = {"entities": entity_indices, "version": cache.version,
+                               "scalars": scalar_data, "radii": radius_data}
 
     # Get sprite quad geometry and create buffers if needed
     sprite_geom_id = engine._geometry_registry.get_id("sprite_quad")
@@ -96,13 +106,15 @@ def render_sprite_batches(
 
         # Upload material uniforms
         mat_data = mat_obj.get_data(1, engine._material_registry)  # only row 0 is uploaded
+        counters.add("material_reads")
         material_type = type(mat_obj).__name__
         material_subtype = getattr(mat_obj, "pipeline_subtype", None)
         bkey = (sprite_geom_id, material_type, material_subtype, True)
         mat_buffer = rp._material_buffers.get(bkey)
         if mat_buffer is not None:
             first_row = mat_data[0] if mat_data.ndim > 1 else mat_data
-            rp._device.queue.write_buffer(
+            counters.add("material_uploads")
+            counters.write_buffer(rp._device.queue,
                 mat_buffer, 0, first_row.astype(np.float32).tobytes()
             )
 
@@ -113,6 +125,7 @@ def render_sprite_batches(
         render_pass.set_bind_group(0, bind_group, [], 0, 0)
         render_pass.set_vertex_buffer(0, gpu_buffers["vertex_buffer"])
         render_pass.set_index_buffer(gpu_buffers["index_buffer"], wgpu.IndexFormat.uint32)
+        counters.add("draws")
         render_pass.draw_indexed(
             gpu_buffers["index_count"],
             instance_count,

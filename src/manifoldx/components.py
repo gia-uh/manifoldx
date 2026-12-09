@@ -28,11 +28,12 @@ def _shape_from_annotation(tp) -> tuple:
     against compute-kernel arithmetic; the numpy forms predate Phase 2
     and stay supported.
     """
+    from manifoldx.compute.shader import f32 as _f32
     from manifoldx.compute.shader import vec3 as _vec3
     from manifoldx.compute.shader import vec4 as _vec4
     from manifoldx.types import Float, Vector3, Vector4
 
-    if tp is Float or tp is float:
+    if tp is Float or tp is float or tp is _f32:
         return (1,)
     if tp is Vector3 or tp is _vec3:
         return (3,)
@@ -139,7 +140,7 @@ class Component:
             size = int(np.prod(shape))
             value = self._field_values.get(name)
             if value is not None:
-                v = np.asarray(value, dtype=np.float32)
+                v = np.asarray(value, dtype=data.dtype)
                 if v.ndim == 0:
                     data[:, col : col + size] = v.item()
                 elif v.ndim == 1 and v.shape[0] == n and size == 1:
@@ -203,9 +204,11 @@ class Transform:
         rot: vec4
         scale: vec3
 
-    def __init__(self, pos=None, rot=None, scale=None):
+    def __init__(self, pos=None, rot=None, scale=None, *, position=None):
         """Create Transform with optional position/rotation/scale."""
-        self._pos = pos
+        if pos is not None and position is not None:
+            raise TypeError("use pos or position")
+        self._pos = pos if position is None else position
         self._rot = rot
         self._scale = scale
 
@@ -307,17 +310,25 @@ class Mesh:
 
     _layout = {"geometry_id": (0, 1)}
 
-    def __init__(self, geometry):
+    def __init__(self, geometry, *, material=None):
         """Create Mesh component with geometry."""
         # Store geometry object for later registration
         self._geometry = geometry
+        self._material = material
         self._geometry_id = None
 
     def get_data(self, n: int, registry) -> np.ndarray:
         """Get component data array for n entities."""
         # Register geometry if not already, or again after release() freed it
         if self._geometry_id is None or registry.get(self._geometry_id) is None:
-            self._geometry_id = registry.register(self._geometry)
+            geometry = self._geometry
+            from manifoldx.modeling.model import Model
+
+            if isinstance(geometry, Model):
+                geometry = geometry.to_geometry(getattr(self._material, "procedural", None))
+            elif hasattr(geometry, "to_geometry"):
+                geometry = geometry.to_geometry()
+            self._geometry_id = registry.register(geometry)
 
         # Create array with geometry_id repeated n times
         return np.full((n, 1), self._geometry_id, dtype=np.uint32)
@@ -417,3 +428,79 @@ class Layer(Component):
     """
 
     layer: Float = 0.0
+
+
+from manifoldx.types import Vector3  # noqa: E402
+
+
+class Tint(Component):
+    """A colour this entity's mesh is multiplied by, per instance; entities without one keep their colours.
+
+    Only a StandardMaterial made with tinted=True reads it, so a thousand trees of one geometry and one
+    material stay one instanced draw while each wears its own shade:
+
+        leaf = StandardMaterial("#ffffff", vertex_colors=True, tinted=True)
+        engine.spawn(Mesh(crown), Material(leaf), Transform(pos=spots), Tint(rgb=shades), n=len(spots))
+
+    The colour is linear, like the shader's, and multiplies the vertex colour.
+    """
+
+    rgb: Vector3 = (1.0, 1.0, 1.0)
+
+
+class Palette(Component):
+    """Eight sRGB colours this entity's mesh wears by part, per instance; entities without one wear white.
+
+    Only a StandardMaterial made with paletted=True reads it. Each vertex of surface PALETTE_SURFACE + k
+    takes colour k times its own colour, so one figure geometry shared by a crowd dresses each walker
+    differently in one instanced draw. A Figure's paletted_geometry() lays its slots out this way
+    (skin, top, bottom, stripe, shoes, hair, hat; see human_dress.SLOTS) and its palette() gives the
+    colours it was dressed in:
+
+        mat = StandardMaterial("#ffffff", vertex_colors=True, paletted=True)
+        engine.spawn(Mesh(fig.paletted_geometry()), Material(mat), Transform(pos=spots),
+                     Palette(c1=shirts, c2=trousers), n=len(spots))
+
+    The colours are sRGB, like a hex colour or a vertex colour.
+    """
+
+    c0: Vector3 = (1.0, 1.0, 1.0)
+    c1: Vector3 = (1.0, 1.0, 1.0)
+    c2: Vector3 = (1.0, 1.0, 1.0)
+    c3: Vector3 = (1.0, 1.0, 1.0)
+    c4: Vector3 = (1.0, 1.0, 1.0)
+    c5: Vector3 = (1.0, 1.0, 1.0)
+    c6: Vector3 = (1.0, 1.0, 1.0)
+    c7: Vector3 = (1.0, 1.0, 1.0)
+
+
+class Baked(Component):
+    """Which layer of its material's baked texture array this entity's SURFACE_BAKED vertices draw, per
+    instance; -1 (or no Baked) draws those vertices' own colours.
+
+    Only a StandardMaterial made with baked= reads it. QuadStreamer gives each node it draws with an image
+    a layer of its own, so every node of one material wears its own picture:
+
+        tex = texture_array(engine, layers=64, size=512)
+        mat = StandardMaterial("#ffffff", vertex_colors=True, baked=tex)
+        write_layer(engine, tex, 3, layer_mips(image))
+        engine.spawn(Mesh(node), Material(mat), Transform(pos=corner), Baked(layer=3))
+    """
+
+    layer: Float = -1.0
+
+
+class Fade(Component):
+    """How much of this entity's mesh draws, per instance: 1 all of it (as without a Fade), 0 none.
+
+    Only a StandardMaterial made with faded=True reads it. The mesh drops pixels against a 4x4 pattern
+    rather than blending, so nothing is sorted and the depth stays right; its shadow drops the same
+    share. A negative fade draws the complementary pixels: an entity at -(1 - t) and one at t cover
+    every pixel exactly once, so a coarse level of detail can give way to a fine one without a pop:
+
+        lod = StandardMaterial("#ffffff", vertex_colors=True, faded=True)
+        engine.spawn(Mesh(coarse), Material(lod), Transform(), Fade(value=-0.7))
+        engine.spawn(Mesh(fine), Material(lod), Transform(), Fade(value=0.3))
+    """
+
+    value: Float = 1.0

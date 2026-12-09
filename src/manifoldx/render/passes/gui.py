@@ -25,10 +25,13 @@ from dataclasses import replace
 import numpy as np
 import wgpu
 
-from manifoldx.gui.layout import LayoutBox, compute_layout
+from manifoldx.gui import style
+from manifoldx.gui.layout import LayoutBox, anchored_slot, compute_layout
 from manifoldx.gui.material import RectMaterial
 from manifoldx.gui.painter import Painter, paint
-from manifoldx.gui.widgets import Panel, _measure_text
+from manifoldx.gui.value_display import ValueDisplay
+from manifoldx.gui.widgets import Panel, Widget, _measure_text
+from manifoldx import counters
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +227,6 @@ _UNIT_QUAD_INDICES = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32)
 
 
 def _refresh_value_displays(widget) -> None:
-    from manifoldx.gui.value_display import ValueDisplay
     if isinstance(widget, ValueDisplay):
         widget.refresh()
     for child in getattr(widget, "children", []) or []:
@@ -295,19 +297,112 @@ def layout_gui(engine) -> Painter:
     of (w / scale, h / scale); the ops are then scaled to the screen. The
     scale is applied here rather than through the globals' viewport_size,
     which the sprite and label passes share within the frame.
+
+    A root panel whose widgets did not change since the last call (see
+    `_fingerprint`) is not laid out again: its ops from then are reused, and
+    when only its offset changed they are shifted to its new slot, so a
+    panel that moves every frame (a marker on a map) costs no layout.
     """
     scale = engine.gui.effective_scale(engine.h)
+    exact = getattr(engine.gui, "exact_colors", True)
     viewport = LayoutBox(0.0, 0.0, engine.w / scale, engine.h / scale)
+    last = engine.gui.__dict__.get("_layout_cache", {})
+    cache = {}
     painter = Painter()
     for panel in engine.gui:
-        spec = panel.build_layout_spec()
-        boxes = compute_layout(spec, viewport=_anchored(panel, viewport))
-        paint(panel, spec, boxes, painter)
-    if scale != 1.0:
-        _scale_ops(painter, scale)
-    if getattr(engine.gui, "exact_colors", True):
-        _decode_colors(painter)
+        key = (engine.w, engine.h, scale, exact, style.version, _placed(panel))
+        hit = last.get(id(panel))
+        if hit is not None and hit[0] is panel and hit[1] == key:
+            spec, slot, ops = hit[3], hit[4], hit[2]
+            if panel.offset != hit[5]:  # only moved: the same ops, shifted by how far its slot went
+                moved = anchored_slot(panel.anchor, panel.offset, spec, viewport)
+                ops = _shift_ops(ops, (moved.x - slot.x) * scale, (moved.y - slot.y) * scale)
+                slot = moved
+        else:
+            ops = Painter()
+            spec = panel.build_layout_spec()
+            slot = anchored_slot(panel.anchor, panel.offset, spec, viewport)
+            boxes = compute_layout(spec, viewport=slot)
+            paint(panel, spec, boxes, ops)
+            if scale != 1.0:
+                _scale_ops(ops, scale)
+            if exact:
+                _decode_colors(ops)
+        cache[id(panel)] = (panel, key, ops, spec, slot, panel.offset)
+        _merge(painter, ops)
+    engine.gui.__dict__["_layout_cache"] = cache
     return painter
+
+
+_DERIVED = frozenset({"_cached_intrinsic", "_gui_attached"})  # fields that follow from the others
+
+
+def _placed(panel) -> tuple:
+    """A root panel's fingerprint without its offset: what decides its ops up to where they stand."""
+    fields = tuple((k, v if isinstance(v, _PLAIN) else _frozen(v))
+                   for k, v in panel.__dict__.items() if k not in _DERIVED and k != "offset")
+    return (type(panel), fields)
+
+
+def _shift_ops(ops: Painter, dx: float, dy: float) -> Painter:
+    """A copy of a panel's ops moved by (dx, dy) screen pixels."""
+    def at(box):
+        return LayoutBox(box.x + dx, box.y + dy, box.w, box.h)
+
+    return Painter(rect_ops=[replace(op, box=at(op.box)) for op in ops.rect_ops],
+                   text_ops=[replace(op, box=at(op.box)) for op in ops.text_ops],
+                   image_ops=[replace(op, box=at(op.box)) for op in ops.image_ops],
+                   order=ops.order)
+
+
+class _Same:
+    """A value the fingerprint compares by identity (and keeps alive, so its id is not reused)."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return isinstance(other, _Same) and other.value is self.value
+
+    __hash__ = None
+
+
+_PLAIN = (str, int, float, bool, bytes, type(None))
+
+
+def _frozen(value):
+    """A comparable copy of a widget field: plain values as they are, containers and widgets
+    walked, anything else by identity."""
+    if isinstance(value, _PLAIN):
+        return value
+    if isinstance(value, Widget):
+        return _fingerprint(value)
+    if isinstance(value, (list, tuple)):
+        return tuple(v if isinstance(v, _PLAIN) else _frozen(v) for v in value)
+    if isinstance(value, dict):
+        return tuple((k, v if isinstance(v, _PLAIN) else _frozen(v)) for k, v in value.items())
+    return _Same(value)
+
+
+def _fingerprint(widget) -> tuple:
+    """Everything paint and layout read from a widget and its children: its fields, its style
+    class and overrides among them, with the theme's version. A field holding an object (a
+    texture, an array) is compared by identity, so a change inside it shows only once the field
+    is assigned again."""
+    fields = tuple((k, v if isinstance(v, _PLAIN) else _frozen(v))
+                   for k, v in widget.__dict__.items() if k not in _DERIVED)
+    return (type(widget), fields)
+
+
+def _merge(painter: Painter, ops: Painter) -> None:
+    """Append one panel's ops to the frame's painter, shifting its paint order's indexes."""
+    base = {"rect": len(painter.rect_ops), "text": len(painter.text_ops), "image": len(painter.image_ops)}
+    painter.rect_ops.extend(ops.rect_ops)
+    painter.text_ops.extend(ops.text_ops)
+    painter.image_ops.extend(ops.image_ops)
+    painter.order.extend((kind, base[kind] + i) for kind, i in ops.order)
 
 
 def _linear(c: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
@@ -392,25 +487,13 @@ def _ensure_globals_viewport(rp, engine) -> None:
     8 bytes unconditionally to keep the rect NDC conversion correct.
     """
     viewport_size = np.array([float(engine.w), float(engine.h)], dtype=np.float32)
-    rp._device.queue.write_buffer(rp._globals_buffer, 208, viewport_size.tobytes())
+    counters.write_buffer(rp._device.queue, rp._globals_buffer, 208, viewport_size.tobytes())
 
 
 def _anchored(panel: Panel, viewport: LayoutBox) -> LayoutBox:
-    """Resolve the panel's root slot from its anchor, offset, and explicit size.
-
-    The returned box is the *layout slot* that compute_layout assigns to the
-    panel root. For panels with explicit width/height the slot is bounded to
-    those dimensions; otherwise the full available viewport area is used so
-    flex children can fill it.
-
-    For now we anchor top-left only; the full anchor map lands here as the
-    GUI accumulates examples that need it (`top-right`, `bottom-right`, ...).
-    """
-    ox, oy = panel.offset
-    s = panel.effective_style()
-    w = float(s["width"]) if s.get("width") is not None else viewport.w
-    h = float(s["height"]) if s.get("height") is not None else viewport.h
-    return LayoutBox(viewport.x + ox, viewport.y + oy, w, h)
+    """The panel's root slot from its anchor, offset and size (gui.layout.anchored_slot).
+    The hit test places panels through the same function, so paint and hit agree."""
+    return anchored_slot(panel.anchor, panel.offset, panel.build_layout_spec(), viewport)
 
 
 def _ensure_gui_pipeline(rp, engine) -> None:
@@ -485,7 +568,7 @@ def _ensure_gui_pipeline(rp, engine) -> None:
         # Depth format must match the render pass attachment even when
         # depth-test is logically off. We declare always-pass + no write.
         depth_stencil={
-            "format": wgpu.TextureFormat.depth24plus,
+            "format": wgpu.TextureFormat.depth32float,
             "depth_write_enabled": False,
             "depth_compare": wgpu.CompareFunction.always,
         },
@@ -519,7 +602,7 @@ def _upload_rect_instances(rp, data: np.ndarray) -> None:
             usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
         )
         rp._gui_instance_capacity = max(needed, 4096)
-    rp._device.queue.write_buffer(rp._gui_instance_buf, 0, data.tobytes())
+    counters.write_buffer(rp._device.queue, rp._gui_instance_buf, 0, data.tobytes())
 
 
 def _bind_group(rp, key, make):
@@ -562,6 +645,7 @@ def _draw_rects(rp, engine, render_pass, first: int, instance_count: int) -> Non
     render_pass.set_bind_group(0, bind_group, [], 0, 0)
     render_pass.set_vertex_buffer(0, rp._gui_quad_vbuf)
     render_pass.set_index_buffer(rp._gui_quad_ibuf, wgpu.IndexFormat.uint32)
+    counters.add("draws")
     render_pass.draw_indexed(6, instance_count, 0, 0, first)
 
 
@@ -679,7 +763,7 @@ def _ensure_glyph_pipeline(rp, engine) -> None:
         # Depth format must match the render pass attachment even when
         # depth-test is logically off. Same state as the rect pipeline.
         depth_stencil={
-            "format": wgpu.TextureFormat.depth24plus,
+            "format": wgpu.TextureFormat.depth32float,
             "depth_write_enabled": False,
             "depth_compare": wgpu.CompareFunction.always,
         },
@@ -706,7 +790,7 @@ def _upload_glyph_instances(rp, data: np.ndarray) -> None:
             usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
         )
         rp._gui_glyph_instance_capacity = max(needed, 4096)
-    rp._device.queue.write_buffer(rp._gui_glyph_instance_buf, 0, data.tobytes())
+    counters.write_buffer(rp._device.queue, rp._gui_glyph_instance_buf, 0, data.tobytes())
 
 
 def _draw_glyphs(rp, engine, render_pass, first: int, instance_count: int) -> None:
@@ -747,6 +831,7 @@ def _draw_glyphs(rp, engine, render_pass, first: int, instance_count: int) -> No
     render_pass.set_bind_group(0, bind_group, [], 0, 0)
     render_pass.set_vertex_buffer(0, rp._gui_quad_vbuf)
     render_pass.set_index_buffer(rp._gui_quad_ibuf, wgpu.IndexFormat.uint32)
+    counters.add("draws")
     render_pass.draw_indexed(6, instance_count, 0, 0, first)
 
 
@@ -829,7 +914,7 @@ def _ensure_image_pipeline(rp, engine) -> None:
             "cull_mode": wgpu.CullMode.none,
         },
         depth_stencil={
-            "format": wgpu.TextureFormat.depth24plus,
+            "format": wgpu.TextureFormat.depth32float,
             "depth_write_enabled": False,
             "depth_compare": wgpu.CompareFunction.always,
         },
@@ -950,12 +1035,13 @@ def _prepare_images(rp, engine, image_ops) -> list:
             size=rp._gui_image_instance_capacity,
             usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
         )
-    rp._device.queue.write_buffer(rp._gui_image_instance_buf, 0, data.tobytes())
+    counters.write_buffer(rp._device.queue, rp._gui_image_instance_buf, 0, data.tobytes())
     return groups
 
 
 def _draw_images(rp, render_pass, groups: list, first: int, count: int) -> None:
-    bind_group0 = rp._device.create_bind_group(
+    key = ("images", rp._globals_buffer, rp._gui_image_instance_buf, rp._gui_image_instance_capacity)
+    bind_group0 = _bind_group(rp, key, lambda: rp._device.create_bind_group(
         layout=rp._gui_image_bgl0,
         entries=[
             {"binding": 0, "resource": {"buffer": rp._globals_buffer, "offset": 0, "size": 240}},
@@ -968,7 +1054,7 @@ def _draw_images(rp, render_pass, groups: list, first: int, count: int) -> None:
                 },
             },
         ],
-    )
+    ))
     render_pass.set_pipeline(rp._gui_image_pipeline)
     render_pass.set_bind_group(0, bind_group0, [], 0, 0)
     render_pass.set_vertex_buffer(0, rp._gui_quad_vbuf)
@@ -976,4 +1062,5 @@ def _draw_images(rp, render_pass, groups: list, first: int, count: int) -> None:
     for i in range(first, first + count):
         if groups[i] is not None:
             render_pass.set_bind_group(1, groups[i], [], 0, 0)
+            counters.add("draws")
             render_pass.draw_indexed(6, 1, 0, 0, i)

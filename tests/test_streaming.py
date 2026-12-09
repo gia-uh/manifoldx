@@ -1,5 +1,6 @@
 """manifoldx.streaming: the Streamer builds, draws and frees cells around a focus."""
 
+import os
 import time
 
 import numpy as np
@@ -260,5 +261,182 @@ def test_a_cell_brings_its_bounds_from_the_worker():
         assert np.allclose(centre, [4, 0, 4]) and np.isclose(radius, np.hypot(4, 4))
         gid = s._drawn[(0, 0)]._geometry_id
         assert engine._render_pipeline._bounds(engine, gid) is geo["bounds"]  # read, not recomputed
+    finally:
+        s.close()
+
+
+_WARMED = []
+
+
+def warm_up():
+    """Top-level, so a worker process can import it: what an app loads once per worker."""
+    _WARMED.append(time.perf_counter())
+
+
+def build_if_warmed(i, j):
+    """A cell only from a worker that ran warm_up first; None means it did not."""
+    return build_cell(i, j) if _WARMED else None
+
+
+@pytest.mark.parametrize("workers", ["thread", "process"])
+def test_workers_start_and_warm_up_when_the_streamer_is_made(workers):
+    engine = _offscreen_engine()
+    s = Streamer(engine, cell=8.0, build=build_if_warmed, radius=0, ready_radius=0, workers=workers, warm=warm_up)
+    try:
+        assert s._pool._processes if workers == "process" else s._pool._threads  # started before any focus
+        for _ in range(400):
+            s.focus(4.0, 4.0)
+            engine._draw_frame()
+            if (0, 0) in s.drawn() and not s._pending:
+                break
+            time.sleep(0.005)
+        assert s._drawn[(0, 0)] is not None  # built by a warmed worker, so not an empty cell
+    finally:
+        s.close()
+
+
+def _gone(pid, within=60.0):
+    """Whether process pid ends within `within` seconds. Read from /proc: the pool's own thread reaps its
+    workers, and Process.is_alive() then reports a reaped worker as alive. A worker still starting on a
+    loaded host reads its stop only once it is up."""
+    t = time.perf_counter()
+    while time.perf_counter() - t < within:
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+        except FileNotFoundError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+@pytest.mark.parametrize("workers", ["thread", "process"])
+def test_builders_started_before_the_engine_build_for_the_streamer_and_stop_with_it(workers):
+    from manifoldx.streaming import Builders
+
+    builders = Builders(1, workers, warm=warm_up)  # before any engine, as an app does first thing
+    procs = list(builders.pool._processes.values()) if workers == "process" else []
+    assert procs or builders.pool._threads  # started at once
+    engine = _offscreen_engine()
+    s = Streamer(engine, cell=8.0, build=build_if_warmed, radius=0, ready_radius=0, workers=builders)
+    try:
+        assert s._pool is builders.pool
+        for _ in range(400):
+            s.focus(4.0, 4.0)
+            engine._draw_frame()
+            if (0, 0) in s.drawn() and not s._pending:
+                break
+            time.sleep(0.005)
+        assert s._drawn[(0, 0)] is not None  # built by the warmed workers handed in
+    finally:
+        s.close()
+    assert all(_gone(p.pid) for p in procs)  # the streamer's close stopped the workers it was given
+    builders.close()  # again, from the app: does nothing
+
+
+def test_builders_no_streamer_took_stop_on_close():
+    from manifoldx.streaming import Builders
+
+    builders = Builders(2, "process")
+    procs = list(builders.pool._processes.values())
+    assert len(procs) == 2
+    builders.close()
+    assert all(_gone(p.pid) for p in procs)
+
+
+def test_a_new_engine_resolves_wgpu_types_in_the_background():
+    import subprocess
+    import sys
+
+    script = (
+        "import time, manifoldx as mx\n"
+        "from wgpu.backends.wgpu_native._ffi import ffi\n"
+        "before = len(ffi._parsed_types)\n"
+        "mx.Engine('t', width=8, height=8)\n"
+        "t = time.time()\n"
+        "while len(ffi._parsed_types) < before + 40 and time.time() - t < 30: time.sleep(0.05)\n"
+        "print(len(ffi._parsed_types) - before)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert int(out.stdout.strip().splitlines()[-1]) >= 40
+
+
+def test_settled_once_the_ring_is_drawn_and_again_after_a_move():
+    engine = _offscreen_engine()
+    s = Streamer(engine, cell=8.0, build=build_cell)
+    try:
+        assert not s.settled  # never focused
+        s.focus(4.0, 4.0)
+        assert not s.settled  # builds pending
+        _settle(engine, s, 4.0, 4.0)
+        s.focus(4.0, 4.0)
+        assert s.settled
+        s.focus(84.0, 84.0)  # ten cells away: a new ring
+        assert not s.settled
+    finally:
+        s.close()
+
+
+def test_cells_report_their_life():
+    from manifoldx import counters
+
+    engine = _offscreen_engine()
+    counters.start(None)
+    try:
+        s = Streamer(engine, cell=8.0, build=build_cell)
+        _settle(engine, s, 4.0, 4.0)
+        _settle(engine, s, 4.0 + 8 * 40, 4.0)
+        evs = [e for e in counters.events() if e["kind"] == "node"]
+        kinds = {e["ev"] for e in evs}
+        assert {"submitted", "built", "landed", "drawn", "undrawn", "dropped"} <= kinds
+        assert all(e["level"] == 0 and len(e["key"]) == 2 for e in evs)
+        s.close()
+    finally:
+        counters.stop()
+
+
+def test_live_lists_open_cell_streamers_only():
+    from manifoldx import streaming
+
+    engine = _offscreen_engine()
+    s = Streamer(engine, cell=8.0, build=build_cell)
+    assert s in streaming.live()
+    s.close()
+    assert s not in streaming.live()
+
+
+def test_a_build_reports_its_job_from_a_process(tmp_path):
+    from manifoldx import counters
+
+    engine = _offscreen_engine()
+    counters.start(tmp_path / "jobs")
+    try:
+        s = Streamer(engine, cell=8.0, build=build_cell, workers="process")
+        _settle(engine, s, 4.0, 4.0)
+        s.close()
+        jobs = [j for j in counters.jobs() if j["kind"] == "stream"]
+        assert len(jobs) >= 25 and len({j["pid"] for j in jobs}) == 1 and jobs[0]["pid"] != os.getpid()
+        assert sorted(tuple(j["key"]) for j in jobs)[0] == (-2, -2)
+    finally:
+        counters.stop()
+
+
+def build_two_dimensional(i, j):
+    """A square whose triangle list is (M, 3), the shape the registry also accepts."""
+    pos = np.array([[0, 0, 0], [8, 0, 0], [0, 0, 8], [8, 0, 8]], np.float32)
+    return MeshData(pos, np.tile([0, 1, 0], (4, 1)).astype(np.float32), np.full((4, 3), 0.5, np.float32),
+                    np.array([[0, 2, 1], [1, 2, 3]], np.uint32))
+
+
+def test_a_two_dimensional_triangle_list_draws_every_index():
+    """index_count is the number of indices, not the number of triangles."""
+    engine = _offscreen_engine()
+    s = Streamer(engine, cell=8.0, build=build_two_dimensional)
+    try:
+        _settle(engine, s, 4.0, 4.0)
+        cell = s._ready[(0, 0)]
+        buffers = engine._geometry_registry.get_gpu_buffers(s._gpu[(0, 0)]["id"])
+        assert buffers["index_count"] == cell.geo["indices"].size == 6
     finally:
         s.close()

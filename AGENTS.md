@@ -25,7 +25,8 @@ uv run python examples/<name>.py
 uv run manifoldx run examples/<name>.py
 
 # Benchmarks, before/after against main (know-how/benchmarking.md)
-uv run python -m benchmarks frame --case sprites --against main
+uv run python -m benchmarks frame --case sprites --against ../manifoldx-main   # a copy of main, made with git worktree
+uv run manifoldx bench check     # every scenario with checks at smoke size; they also run as benchmarks/scenarios.py::test_bench[name]
 
 # Smoke-render an example to MP4 (good for visual regression)
 uv run python examples/<name>.py --render --duration 2 --fps 30 --output /tmp/<name>.mp4
@@ -40,6 +41,7 @@ uv run python examples/<name>.py --render --duration 2 --fps 30 --output /tmp/<n
   - `examples/` — **focused**: one file, one feature, minimal code (documentation). Named by the feature (`shadows.py`, `fields.py`, `booleans.py`), not `*_demo.py`. New single-feature showcases go here, minimal.
   - `demos/` — **show-off**: game-like / sim-like experiences combining many systems, possibly multi-file + assets (`terrain_stream.py`, `labyrinth_fps.py`, `sun_earth_moon.py`, `smoke.py`). New multi-system experiences go here.
   - Each folder has a `README.md` stating the convention. Long-term demo roadmap: `.knowledge/analysis/2026-07-28-demo-roadmap-lague-inspired.md`.
+- **Audio**: `src/manifoldx/audio/` plays what an app gives it (anything with `block(n)`), in a sound process started with the spawn context; it never imports a synthesis library. Tests in `tests/audio/`.
 - **Plans**: `.knowledge/plans/` — TDD-structured implementation plans, each task split into "write failing test → confirm fail → implement → confirm pass → commit" steps
 - **Changelog**: `CHANGELOG.md` — Keep-a-Changelog format, `[Unreleased]` accumulates between version bumps
 
@@ -60,14 +62,22 @@ Procedure docs in `know-how/` encode how to do things in this repo. Match the cu
 
 - [authoring-an-ecs-component](know-how/authoring-an-ecs-component.md) — adding a new ECS component (PointCloud-style marker, ScalarValue-style scalar, Velocity-style vector, etc.) using the `Component` base class with annotation-driven dtype + shape.
 
-- [benchmarking](know-how/benchmarking.md) — making something faster or proving a performance change in a PR: `benchmarks/` suites, `--against main` before/after tables.
+- [benchmarking](know-how/benchmarking.md) — making something faster or proving a performance change in a PR: `manifoldx bench` scenarios and micro suites, `--against <a copy of main>` before/after tables.
 
 - [hot-reload](know-how/hot-reload.md) — running an app with `manifoldx run`, keeping state across reloads in `engine.state`, the gotchas of rerunning app code, and keeping reloads fast.
+
+- [making-an-asset](know-how/making-an-asset.md) — making a model with `manifoldx asset`: `Parts` and an open `Asset`, the draw, build, lint and inspect loop, how to read each lint code, the cache and the paid calls, and LOD.
+
+- [trace-web](know-how/trace-web.md) — the path tracer in a web page (`trace.js`): shipping it with `copy_to`, the 8-storage-buffer budget, why page and Python agree by statistics, and headless Chromium's WebGPU canvas.
+
+- [web-export](know-how/web-export.md) — `manifoldx export --web`: what reaches the browser, the transpiled subset and its errors, annotating, and replaying an export in Node against the Python app.
 
 (More docs will land here as patterns crystallize. Empty bullet groups belong here, not in `know-how/`.)
 
 ## Sub-projects in flight
 
+- **Rust core** — the engine. A Rust frame loop, store, scheduler, renderer and streaming; kernels and shaders in a lintable Python subset compiled to an IR (WGSL and Rust CPU); a versioned capsule SDK for a game's own native code. The installed wheel carries `manifoldx._core_native` and this is what `Engine` and `manifoldx run` use by default. Python keeps the application, its systems and the public API; `MANIFOLDX_CORE=python` selects the Python reference engine, which is the test oracle; the benchmark harness and the web and glTF exporters pin it. Spec: `.knowledge/specs/2026-11-22-rust-core-design.html`. Tracker: #348.
+- **Web target** — `manifoldx export --web` (#140): plan 1 (merged) transpiles the per-frame Python, snapshots its state and replays it in Node; plan 2 (merged) writes the browser page (three.js scene, HTML GUI, browser input); plan 3 (merged) adds `manifoldx run --web`, the dev loop in a tab; plan 5a (merged) puts the entity store in the page (queries, spawn and destroy, handles, numpy arrays, one instanced mesh per batch); plan 5b (merged) adds events, input events, the clock, `random.Random`, the widgets with a Joystick, and the host-page bridge; plan 5c on `feat/web-target-5c` adds skinned entities (`set_joints`, a skinned mesh per entity), `@` on matrix stacks, `np.eye`, nested `np.array`, `Camera.project` and a walking figure in web_crowd, then plans the second consumer's port. Know-how: `know-how/web-export.md`. Specs: `.knowledge/analysis/2026-11-06-web-target-design.html`, `.knowledge/analysis/2026-11-07-web-target-slice5-design.html`. Plans: `.knowledge/plans/2026-11-06-web-target-plan-1-transpiler-and-replay.html`, `.knowledge/plans/2026-11-06-web-target-plan-2-browser-page.html`, `.knowledge/plans/2026-11-07-web-target-plan-3-run-web.html`, `.knowledge/plans/2026-11-07-web-target-plan-5a-store-and-batches.html`, `.knowledge/plans/2026-11-07-web-target-plan-5b-events-and-widgets.html`, `.knowledge/plans/2026-11-07-web-target-plan-5c-skinning-and-second-consumer.html`.
 - **Humanoid v1** — landed. `manifoldx.humanoid` (proportions, poses, solver, mannequin), `Engine.render_frame` with an id pass, `Camera.project`, single gamma encoding, material colours decoded from sRGB. First client: mosaico's scene renderer. Spec: `.knowledge/analysis/2026-10-04-characters-and-previz-design.md`. Plan: `.knowledge/plans/2026-10-05-humanoid-v1.md`. Next: inverse kinematics (`reach`, `look_at`) and animation.
 - **Geometric modeling v1** — landed (batches 0-4). `manifoldx.modeling` subpackage: immutable numpy `Mesh` value type baking to the geometry dict via `to_geometry()` (single seam, no renderer/ECS changes). Primitives (`icosphere`/`box`/`plane`/`cylinder`/`torus`), seeded `noise` (perlin/fbm), deformers (`displace`/`twist`/`bend`/`taper`), sculpt brushes (`Falloff` + `draw`/`inflate`/`pinch`/`flatten`/`smooth`, cached one-ring `adjacency`), topology (`subdivide` midpoint+loop / `extrude` / `decimate` grid-clustering), and BSP-tree CSG (`union`/`difference`/`intersection`, pure-numpy, no vendored dep). Demos: `examples/deformers.py`, `topology.py`, `booleans.py`, `ffd.py`, `fields.py`, `color_by.py` + demo `demos/terrain_stream.py`. Deferred: QEM decimate, Manifold-style exact-predicate CSG, `ffd`/`bend_along_curve`. Design: `.knowledge/analysis/2026-07-28-geometric-modeling-v1-design.md` + `2026-07-28-modeling-booleans-v1-design.md`. Plans: `.knowledge/plans/2026-07-28-geometric-modeling-v1-plan-{1,2,3}-*.md`.
 - **Sci-viz primitives v1** — `manifoldx.viz` subpackage. Plans 1–4 landed: foundation (PointCloud + ColormapMaterial + sprite path), text rendering (TextLabel + LabelMaterial + atlas), axes/scale-bar/legend (AxisFrame + screen-anchored labels), and the Altair-style declarative shim (`mxv.points/mesh/axes/legend/scale_bar/lights` + `Channel` wrappers + `+`-composed `Chart`). Plan 5 (visual regression infrastructure) is not yet specced. Plans live at `.knowledge/plans/2026-05-*-sci-viz-primitives-v1-*.md`.

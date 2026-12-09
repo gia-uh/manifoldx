@@ -115,6 +115,8 @@ def test_texture_without_source_is_reported(tmp_path):
 
 
 def test_vertex_colors_only_with_a_vertex_color_material(tmp_path):
+    from manifoldx.resources import srgb_to_linear
+
     geo = tri() | {"colors": np.full((3, 3), 0.5, np.float32)}
     out = tmp_path / "a.glb"
     export_gltf(out, [Node(geo, StandardMaterial("#ffffff", vertex_colors=True)),
@@ -122,7 +124,8 @@ def test_vertex_colors_only_with_a_vertex_color_material(tmp_path):
     g = load(out)
     with_c = g.meshes[g.nodes[0].mesh].primitives[0].attributes
     without = g.meshes[g.nodes[1].mesh].primitives[0].attributes
-    np.testing.assert_allclose(accessor(g, with_c.COLOR_0), geo["colors"])
+    # manifoldx authors vertex colours in sRGB; glTF's COLOR_0 is linear.
+    np.testing.assert_allclose(accessor(g, with_c.COLOR_0), srgb_to_linear(geo["colors"]), atol=1e-6)
     assert without.COLOR_0 is None
 
 
@@ -211,3 +214,33 @@ def test_texture_is_not_tinted_by_the_colour(tmp_path):
     g = load(out)
     assert g.materials[0].pbrMetallicRoughness.baseColorFactor == [1, 1, 1, 1]
     assert g.meshes[0].primitives[0].attributes.COLOR_0 is None
+
+
+def test_extra_materials_are_written_and_mapped(tmp_path):
+    from manifoldx.gltf.writer import build_glb
+
+    used, unused = StandardMaterial("#ffffff"), StandardMaterial("#ff0000")
+    data, report = build_glb([Node(tri(), used)], extra_materials=[(1, used), (7, unused)])
+    out = tmp_path / "a.glb"
+    out.write_bytes(data)
+    g = load(out)
+    assert g.scenes[0].extras["manifoldx"]["mx_materials"] == {"1": 0, "7": 1}
+    assert len(g.materials) == 2 and len(report) == 0
+    assert b"mx_materials" not in build_glb([Node(tri(), used)])[0]  # only asked for
+
+
+def test_standard_opacity_writes_alpha_and_blend(tmp_path):
+    """The desktop blends a StandardMaterial with opacity < 1; glTF carries that as the base
+    colour's alpha (colour alpha times opacity) and BLEND, textured or not."""
+    png = tmp_path / "t.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n")  # the writer embeds the bytes; only the magic matters
+    tex = TextureHandle(id=3, texture=None, view=None, sampler=None, size=(4, 4), source=png)
+    out = tmp_path / "a.glb"
+    export_gltf(out, [Node(tri(), StandardMaterial("#ffffff", opacity=0.0)),
+                      Node(tri(), StandardMaterial((1, 1, 1, 0.5), opacity=0.5)),
+                      Node(tri(), StandardMaterial("#ffffff", opacity=0.25, albedo_map=tex)),
+                      Node(tri(), StandardMaterial("#ffffff"))])
+    g = load(out)
+    alphas = [m.pbrMetallicRoughness.baseColorFactor[3] for m in g.materials]
+    assert alphas == [0.0, 0.25, 0.25, 1.0]
+    assert [m.alphaMode for m in g.materials] == ["BLEND", "BLEND", "BLEND", "OPAQUE"]

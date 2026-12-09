@@ -1,0 +1,42 @@
+name: Docs gate
+
+# The guide renders with every block executed (on lavapipe, a software Vulkan
+# driver), docs/examples/ matches the chapters and each example runs. The test
+# workflow calls it on every PR; the release workflow calls it before publishing.
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "make target: docs-test, or docs-check to add the rift coverage rule"
+        type: string
+        default: docs-check
+  workflow_dispatch:
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        # maturin builds manifoldx._core_native during `uv sync`.
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install a software Vulkan driver
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: '3.14t'
+
+      - name: Install dependencies
+        run: uv sync --locked --extra offline --extra viz --extra svg --group docs
+
+      - name: Docs gate
+        # The guide pins the Python reference as its oracle: the shipped
+        # default is the Rust core, and a chapter is about the public API both
+        # engines must keep.
+        env:
+          MANIFOLDX_CORE: python
+        run: make ${{ inputs.target || 'docs-check' }}

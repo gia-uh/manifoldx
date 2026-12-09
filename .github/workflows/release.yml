@@ -1,24 +1,136 @@
 name: Release
 
+# A tag v<version> publishes manifold-gfx to PyPI and makes a GitHub release
+# with that version's CHANGELOG section. Nothing publishes unless the whole
+# test suite passes on lavapipe, the docs gate passes, every bench check
+# passes, and the tag matches pyproject.toml. Re-running it on the same tag is safe.
 on:
   push:
     tags:
       - 'v*'
 
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install a software Vulkan driver
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: '3.14t'
+
+      - name: Install dependencies from the lockfile
+        run: uv sync --locked --extra offline --extra viz --extra svg --dev
+
+      - name: Tag matches the version in pyproject.toml
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          declared=$(uv run python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          [ "$tag" = "$declared" ] || { echo "::error::tag $GITHUB_REF_NAME != pyproject version $declared"; exit 1; }
+
+      - name: Run the whole suite
+        run: uv run pytest tests/ benchmarks/scenarios.py -q --tb=short
+
+  bench:
+    # Every scenario with checks runs at smoke size and must pass. Then every
+    # scenario runs here and on the last release, and the comparison goes to
+    # the job's summary: timings on a software adapter never gate a release.
+    # A last release without `manifoldx bench` gives no table, only its errors.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find the last release
+        # The workflow finds and checks out the last release; manifoldx's own
+        # code never runs version control.
+        id: last
+        run: echo "tag=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.last.outputs.tag != ''
+        with:
+          ref: ${{ steps.last.outputs.tag }}
+          path: base
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install a software Vulkan driver
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: '3.14t'
+
+      - name: Install dependencies from the lockfile
+        run: uv sync --locked --extra offline --dev
+
+      - name: Bench checks gate the release
+        run: uv run manifoldx bench check
+
+      - name: Timings against the last release, in the job summary
+        if: steps.last.outputs.tag != ''
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          echo "## manifoldx bench: $GITHUB_REF_NAME against ${{ steps.last.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+          uv run manifoldx bench run --all --smoke --against base --label "$GITHUB_REF_NAME" | tee bench.md
+          cat bench.md >> "$GITHUB_STEP_SUMMARY"
+
+  docs:
+    uses: ./.github/workflows/docs.yml
+    with:
+      target: docs-check
+
+  artifacts:
+    uses: ./.github/workflows/release-artifacts.yml
+
+  publish:
+    needs: [test, docs, bench, artifacts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
         uses: astral-sh/setup-uv@v4
         with:
-          python-version: '3.13'
+          python-version: '3.14t'
 
-      - name: Build package
-        run: uv build
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist
 
       - name: Publish to PyPI
-        run: uv publish --token ${{ secrets.PYPI_TOKEN }}
+        # --check-url skips files PyPI already has, so a re-run does not fail on them.
+        run: uv publish --token "${{ secrets.PYPI_TOKEN }}" --check-url https://pypi.org/simple/
+
+      - name: GitHub release with the CHANGELOG section
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          text = pathlib.Path("CHANGELOG.md").read_text()
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          pathlib.Path("notes.md").write_text(m.group(1).strip() + "\n" if m else "")
+          PY
+          if [ -s notes.md ]; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" "${notes[@]}"
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${notes[@]}" dist/*
+          fi

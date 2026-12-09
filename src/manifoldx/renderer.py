@@ -1,5 +1,7 @@
 """Render pipeline that executes after command buffer."""
 
+from collections.abc import Mapping
+
 import numpy as np
 import wgpu
 
@@ -17,7 +19,10 @@ from manifoldx.skinning import (
     JointStore,
     skin_shader,
 )
+from manifoldx.resources import (BAKED_BINDING, PALETTE_BINDING, TINTS_BINDING, baked_shader, detail_shader, fade_shader,
+                                 palette_shader, tint_shader)
 from manifoldx.viz.materials import ColormapMaterial
+from manifoldx import counters
 
 
 def _glow_target(fmt):
@@ -51,41 +56,15 @@ def _scatter_target(fmt):
 
 
 MAX_BENDERS = 8  # the points swaying meshes part around (Engine.benders)
+CASCADES_BYTES = 320  # CASCADES_WGSL: 4 matrices, splits, texel sizes, box depths, count
+CASCADE_BLEND = 0.1  # the share of each cascade, at its far end, that blends into the next
 
-# Depth-only shadow-pass shader: transforms mesh geometry by the sun's
-# light_view_proj into the shadow map. No fragment stage (depth writes only).
-# Binds the shared Globals uniform (for light_view_proj) + a transforms storage.
+# Depth-only shadow-pass shader: transforms mesh geometry by one layer's light
+# view-projection into its layer of the shadow map. No fragment stage (depth writes
+# only). Binds that layer's matrix + a transforms storage.
 _SHADOW_SHADER = """
 struct Globals {
-    vp:              mat4x4<f32>,
-    view:            mat4x4<f32>,
-    proj:            mat4x4<f32>,
-    camera_pos:      vec3<f32>,
-    _pad0:           f32,
-    viewport_size:   vec2<f32>,
-    _pad1:           vec2<f32>,
-    ibl_intensity:   f32,
-    ibl_enabled:     u32,
-    _pad_ibl:        vec2<f32>,
-    light_view_proj: mat4x4<f32>,
-    sun_direction:   vec3<f32>,
-    _pad_sun0:       f32,
-    sun_color:       vec3<f32>,
-    sun_intensity:   f32,
-    shadow_enabled:  u32,
-    shadow_bias:     f32,
-    shadow_map_size: f32,
-    shadow_pcf_radius: u32,
-    spot_position:   vec3<f32>,
-    spot_range:      f32,
-    spot_direction:  vec3<f32>,
-    spot_cos_inner:  f32,
-    spot_color:      vec3<f32>,
-    spot_intensity:  f32,
-    spot_cos_outer:  f32,
-    shadow_caster:   u32,
-    _pad_spot0:      f32,
-    _pad_spot1:      f32,
+    light_view_proj: mat4x4<f32>,  // this layer's, from the shadow pass's own buffer
 };
 
 struct Transforms {
@@ -164,16 +143,68 @@ class _BatchBuffers:
         self.label_indices_capacity = 0
         self.joint_blocks_buf = None
         self.joint_blocks_capacity = 0
+        self.tints_buf = None
+        self.tints_capacity = 0
+        self.palettes_buf = None
+        self.palettes_capacity = 0
+        self._transforms_key = None  # (entities, cache version) of what transforms_buf holds, if known
+
+    def upload_transforms_for(self, entities: "np.ndarray", cache: "TransformCache", build) -> None:
+        """Upload build()'s column-major matrices for `entities`, unless the buffer already holds these
+        entities' matrices and none of them was recomputed since: a static scene skips the gather and copy."""
+        key = self._transforms_key
+        if key is not None and np.array_equal(key[0], entities) and not cache.changed_since(key[1], entities):
+            return
+        self.upload_transforms(build())
+        self._transforms_key = (np.array(entities, copy=True), cache.version)
+
+    def write_rows(self, name: str, rows: "np.ndarray", values: "np.ndarray") -> None:
+        """Write `values[k]` into row `rows[k]` (ascending) of the buffer `name` ("transforms",
+        "scalar_values" or "radii"), already sized for them, one write per contiguous run of rows."""
+        buf = getattr(self, f"{name}_buf")
+        values = np.ascontiguousarray(values, dtype=np.float32)
+        stride = values.nbytes // len(values)
+        breaks = np.flatnonzero(np.diff(rows) != 1) + 1
+        for run, vals in zip(np.split(rows, breaks), np.split(values, breaks)):
+            counters.write_buffer(self._device.queue, buf, int(run[0]) * stride, vals.tobytes())
 
     def upload_transforms(self, data: "np.ndarray"):
         n_bytes = data.nbytes
         if self.transforms_buf is None or self.transforms_capacity < n_bytes:
+            # Grown by half at least, in whole matrices: a new buffer re-records the mesh pass's bundles
+            size = max(n_bytes, -(-(self.transforms_capacity * 3 // 2) // 64) * 64)
             self.transforms_buf = self._device.create_buffer(
+                size=size,
+                usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+            )
+            self.transforms_capacity = size
+        counters.write_buffer(self._device.queue, self.transforms_buf, 0, data.tobytes())
+        self._transforms_key = None
+
+    def upload_tints(self, data: "np.ndarray"):
+        """Upload (N, 4) float32 tints, one per instance in the transforms' order."""
+        n_bytes = data.nbytes
+        if self.tints_buf is None or self.tints_capacity < n_bytes:
+            # Grown by half at least, like the transforms: a new buffer re-records the mesh pass's bundles
+            n_bytes = max(n_bytes, -(-(self.tints_capacity * 3 // 2) // 16) * 16)
+            self.tints_buf = self._device.create_buffer(
                 size=n_bytes,
                 usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
             )
-            self.transforms_capacity = n_bytes
-        self._device.queue.write_buffer(self.transforms_buf, 0, data.tobytes())
+            self.tints_capacity = n_bytes
+        counters.write_buffer(self._device.queue, self.tints_buf, 0, data.tobytes())
+
+    def upload_palettes(self, data: "np.ndarray"):
+        """Upload (N * PALETTE_SLOTS, 4) float32 palette rows, PALETTE_SLOTS per instance in the transforms' order."""
+        n_bytes = data.nbytes
+        if self.palettes_buf is None or self.palettes_capacity < n_bytes:
+            n_bytes = max(n_bytes, -(-(self.palettes_capacity * 3 // 2) // 16) * 16)
+            self.palettes_buf = self._device.create_buffer(
+                size=n_bytes,
+                usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+            )
+            self.palettes_capacity = n_bytes
+        counters.write_buffer(self._device.queue, self.palettes_buf, 0, data.tobytes())
 
     def upload_scalar_values(self, data: "np.ndarray"):
         n_bytes = data.nbytes
@@ -183,7 +214,7 @@ class _BatchBuffers:
                 usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
             )
             self.scalar_values_capacity = n_bytes
-        self._device.queue.write_buffer(self.scalar_values_buf, 0, data.tobytes())
+        counters.write_buffer(self._device.queue, self.scalar_values_buf, 0, data.tobytes())
 
     def upload_radii(self, data: "np.ndarray"):
         n_bytes = data.nbytes
@@ -193,7 +224,7 @@ class _BatchBuffers:
                 usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
             )
             self.radii_capacity = n_bytes
-        self._device.queue.write_buffer(self.radii_buf, 0, data.tobytes())
+        counters.write_buffer(self._device.queue, self.radii_buf, 0, data.tobytes())
 
     def upload_joint_blocks(self, data: "np.ndarray"):
         n_bytes = data.nbytes
@@ -203,7 +234,7 @@ class _BatchBuffers:
                 usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
             )
             self.joint_blocks_capacity = n_bytes
-        self._device.queue.write_buffer(self.joint_blocks_buf, 0, data.tobytes())
+        counters.write_buffer(self._device.queue, self.joint_blocks_buf, 0, data.tobytes())
 
     def upload_label_indices(self, data: "np.ndarray"):
         n_bytes = data.nbytes
@@ -213,7 +244,7 @@ class _BatchBuffers:
                 usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
             )
             self.label_indices_capacity = n_bytes
-        self._device.queue.write_buffer(self.label_indices_buf, 0, data.tobytes())
+        counters.write_buffer(self._device.queue, self.label_indices_buf, 0, data.tobytes())
 
 
 # =============================================================================
@@ -280,11 +311,34 @@ class TransformCache:
 
     Stores: _matrix_cache (N, 16) - mat4x4<f32> per entity
             _dirty (N,) bool - needs recompute
+            _seen (N, 10) - the Transform row each matrix was computed from
+
+    refresh() compares the store's Transform rows with `_seen` and recomputes the rows that differ, so a
+    write reaches the next frame whatever made it (a query, a handle, the array itself) and a static
+    entity costs a comparison, not a matrix.
     """
 
     def __init__(self, max_entities: int):
         self._matrix_cache = np.zeros((max_entities, 16), dtype=np.float32)
         self._dirty = np.ones(max_entities, dtype=bool)  # All dirty initially
+        self._seen = np.full((max_entities, 10), np.nan, dtype=np.float32)  # NaN: never computed
+        self.version = 0  # counts the recomputes; _row_version holds the one that last touched each row
+        self._row_version = np.zeros(max_entities, dtype=np.int64)
+
+    def changed_since(self, version: int, indices: np.ndarray) -> bool:
+        """Whether any of these rows was recomputed after `version`."""
+        return len(indices) > 0 and int(self._row_version[indices].max()) > version
+
+    def refresh(self, store):
+        """Recompute the matrices of the alive rows whose Transform changed since they were computed."""
+        hw = store._high_water
+        if hw == 0:
+            return
+        data = store._components["Transform"][:hw]
+        changed = (self._dirty[:hw] | (data != self._seen[:hw]).any(axis=1)) & store._alive[:hw]
+        idx = np.flatnonzero(changed)
+        if len(idx):
+            self._recompute_matrices(store, idx)
 
     def mark_dirty(self, indices: np.ndarray):
         """Mark entities as needing recompute."""
@@ -305,6 +359,7 @@ class TransformCache:
         """Compute mat4x4 from pos/rot/scale using vectorized numpy."""
         if len(indices) == 0:
             return
+        counters.add("matrices", len(indices))
 
         transform_data = store.get_component_data("Transform", indices)
 
@@ -360,6 +415,9 @@ class TransformCache:
 
         self._matrix_cache[indices] = matrices
         self._dirty[indices] = False
+        self._seen[indices] = transform_data
+        self.version += 1
+        self._row_version[indices] = self.version
 
 
 def _color_hex_to_vec4(color_hex: str) -> np.ndarray:
@@ -376,6 +434,73 @@ def _color_hex_to_vec4(color_hex: str) -> np.ndarray:
 # =============================================================================
 
 
+class _Rows:
+    """Rows `indices` of `base`, gathered only when indexed: `rows[local]` is `base[indices[local]]`.
+    The passes read a few matrices each, so the frame never copies every live entity's matrix."""
+
+    def __init__(self, base, indices):
+        self.base, self.indices = base, indices
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, local):
+        return self.base[self.indices[local]]
+
+
+class _Routing:
+    """RenderPipeline._routing's answer for one live set: batches per pass, and the mesh entities to cull."""
+
+    def __init__(self, flags, alive, mats, geoms, vols):
+        self.flags, self.alive, self.mats, self.geoms, self.vols = flags, alive, mats, geoms, vols
+        self.axis_batches: dict = {}
+        self.label_batches: dict = {}
+        self.volume_batches: list = []
+        self.sprite_batches: dict = {}
+        self.mesh_candidates = np.zeros(0, np.int64)
+        self.mesh_groups: list = []  # [((geom_id, mat_type, mat_subtype, mat_id), local indices)]
+
+
+class _MeshLayout:
+    """Every mesh batch of one routing in draw order, visible or not: `keys[b]` and its instances
+    `order[starts[b]:starts[b + 1]]` (local indices), `ranks[b]` its material's (translucent, mirrored)
+    flags, which order the batches (RenderPipeline._mesh_layout). Kept while the routing and the materials' pipeline
+    states stay, so a still scene and a moving camera reuse it."""
+
+    def __init__(self, keys, groups, ranks):
+        self.keys, self.ranks = keys, ranks
+        self.order = np.concatenate(groups) if groups else np.zeros(0, np.int64)
+        self.starts = np.cumsum([0] + [len(v) for v in groups[:-1]], dtype=np.int64)
+        self.index = {k: b for b, k in enumerate(keys)}
+        self.mat_ids = sorted({k[3] for k in keys})
+
+
+class _MeshBatches(Mapping):
+    """The mesh batches one frame draws: key -> visible local indices, in draw order, empty ones left
+    out. The mesh pass reads the vectorized form (`layout`, `counts`, `first`, `local`) and never
+    builds the per-batch arrays; iterating builds them."""
+
+    def __init__(self, layout, visible):
+        self.layout = layout
+        vis = visible[layout.order]
+        self.local = layout.order[vis]  # visible instances, batch after batch
+        self.counts = np.add.reduceat(vis.astype(np.int64), layout.starts) if len(vis) else np.zeros(0, np.int64)
+        self.first = np.cumsum(self.counts) - self.counts  # each batch's first row in `local`
+        self.drawn = len(self.local)
+
+    def __getitem__(self, key):
+        b = self.layout.index[key]
+        if not self.counts[b]:
+            raise KeyError(key)
+        return self.local[self.first[b]:self.first[b] + self.counts[b]]
+
+    def __iter__(self):
+        return (self.layout.keys[b] for b in np.flatnonzero(self.counts))
+
+    def __len__(self):
+        return int(np.count_nonzero(self.counts))
+
+
 class RenderPipeline:
     """
     Instanced render pipeline.
@@ -390,6 +515,9 @@ class RenderPipeline:
         self._store = store
         self._device = device
         self._transform_cache = TransformCache(store.max_entities)
+        self._routing_cache = None  # _Routing for the last live set, see _routing
+        self._mesh_layout_cache = None  # (routing, _MeshLayout, materials' pipeline states), see _mesh_layout
+        self._use_bundles = False  # set by _ensure_pipeline from the device's features
         # Between run() and end_frame() the store does not change: matrices and shadow bounds
         # are computed once there and reused by every pass.
         self._in_frame = False
@@ -410,6 +538,7 @@ class RenderPipeline:
         self._mesh_bind_groups = {}
         self._shadow_bind_group = None  # (view, bind group) for group(2)
         self._geom_bounds = {}  # geom_id -> (centre (3,), radius): a sphere around its rest vertices
+        self._spheres = None  # per entity: world centre, radius, the matrix version and geometry they are of
         self.drawn = 0  # mesh instances the last frame drew, after frustum culling
         self._globals_buffer = None  # VP matrix + view matrix + camera_pos
         self._batch_buffers = None  # _BatchBuffers instance for per-batch storage
@@ -429,6 +558,8 @@ class RenderPipeline:
             return
 
         self._device = device
+        # The mesh pass records its draws once into a render bundle of indirect draws (render/passes/mesh.py)
+        self._use_bundles = "indirect-first-instance" in device.features
 
         # Create globals uniform buffer:
         #   vp(64) + view(64) + proj(64) + camera_pos(12) + pad(4)
@@ -491,7 +622,11 @@ class RenderPipeline:
             format=wgpu.TextureFormat.depth24plus,
             usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.TEXTURE_BINDING,
         )
-        self._shadow_placeholder_view = _placeholder.create_view()
+        self._shadow_placeholder_view = _placeholder.create_view(dimension=wgpu.TextureViewDimension.d2_array)
+        # The sun's cascades for the Standard shader (CASCADES_WGSL): written by the shadow pass each frame.
+        self._cascades_buffer = device.create_buffer(
+            size=CASCADES_BYTES, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
+        )
         self._shadow_bind_group_layout = device.create_bind_group_layout(
             entries=[
                 {
@@ -499,13 +634,18 @@ class RenderPipeline:
                     "visibility": wgpu.ShaderStage.FRAGMENT,
                     "texture": {
                         "sample_type": wgpu.TextureSampleType.depth,
-                        "view_dimension": wgpu.TextureViewDimension.d2,
+                        "view_dimension": wgpu.TextureViewDimension.d2_array,
                     },
                 },
                 {
                     "binding": 1,
                     "visibility": wgpu.ShaderStage.FRAGMENT,
                     "sampler": {"type": wgpu.SamplerBindingType.comparison},
+                },
+                {
+                    "binding": 2,
+                    "visibility": wgpu.ShaderStage.FRAGMENT,
+                    "buffer": {"type": wgpu.BufferBindingType.uniform},
                 },
             ]
         )
@@ -705,11 +845,24 @@ class RenderPipeline:
             # of new meshes compiles nothing new.
             gb = geometry_buffers or {}
             layout = ("layout", gb.get("stride", 6 * 4), gb.get("has_uvs", False),
-                      gb.get("has_colors", False), gb.get("joints_offset"))
+                      gb.get("has_colors", False), gb.get("joints_offset"), gb.get("has_facade", False))
             key = (layout, material_type, material_subtype, getattr(material, "pipeline_state", None))
 
         if key in self._pipelines:
             return self._pipelines[key], self._bind_group_layouts.get(key)
+        # A faded StandardMaterial ("vcolor-fade", "fade", ...) builds the pipeline of its subtype without the
+        # suffix, then drops pixels by each instance's Fade.
+        faded = bool(getattr(material, "faded", False))
+        if faded:
+            material_subtype = material_subtype.removesuffix("fade").removesuffix("-") or None
+        # Likewise a StandardMaterial with detail ("vcolor-detail", ...) adds it to its subtype's shader.
+        detailed = bool(getattr(material, "detail", False))
+        if detailed:
+            material_subtype = material_subtype.removesuffix("-detail")
+        # And one with a baked image ("vcolor-baked", ...) samples it for its SURFACE_BAKED vertices.
+        baked = getattr(material, "baked", None) is not None
+        if baked:
+            material_subtype = material_subtype.removesuffix("-baked")
 
         if line:
             # 3 bindings: globals, transforms, material uniform.
@@ -767,9 +920,9 @@ class RenderPipeline:
                 },
                 # Standard depth: lines occlude correctly with the 3D scene.
                 depth_stencil={
-                    "format": wgpu.TextureFormat.depth24plus,
+                    "format": wgpu.TextureFormat.depth32float,
                     "depth_write_enabled": True,
-                    "depth_compare": wgpu.CompareFunction.less,
+                    "depth_compare": wgpu.CompareFunction.greater,
                 },
                 fragment={
                     "module": shader_module,
@@ -866,9 +1019,9 @@ class RenderPipeline:
                 # Depth-test on (labels behind opaque geometry are occluded)
                 # but depth-write off (overlapping labels alpha-blend cleanly).
                 depth_stencil={
-                    "format": wgpu.TextureFormat.depth24plus,
+                    "format": wgpu.TextureFormat.depth32float,
                     "depth_write_enabled": False,
-                    "depth_compare": wgpu.CompareFunction.less_equal,
+                    "depth_compare": wgpu.CompareFunction.greater_equal,
                 },
                 fragment={
                     "module": shader_module,
@@ -910,10 +1063,21 @@ class RenderPipeline:
         )
         if is_textured:
             shader_source = material._compile(textured=True)
-        elif material_subtype == "vcolor":
-            shader_source = material._compile(vertex_colors=True)
+        elif material_subtype in ("vcolor", "vcolor-tint", "vcolor-palette"):
+            shader_source = material._compile(vertex_colors=True,
+                                              facade=(geometry_buffers or {}).get("has_facade", False))
+            if material_subtype == "vcolor-tint":
+                shader_source = tint_shader(shader_source)
+            if material_subtype == "vcolor-palette":
+                shader_source = palette_shader(shader_source)
+            if baked:
+                shader_source = baked_shader(shader_source)
+            if detailed:
+                shader_source = detail_shader(shader_source)
         else:
             shader_source = material._compile()
+        if faded:
+            shader_source = fade_shader(shader_source)
         # Skinned geometry gets its own pipeline (the key holds geometry_id) whose
         # vertex shader poses position and normal by the entity's joint block.
         skinned = not sprite and (geometry_buffers or {}).get("has_joints", False)
@@ -998,9 +1162,9 @@ class RenderPipeline:
                     "cull_mode": wgpu.CullMode.back,
                 },
                 depth_stencil={
-                    "format": wgpu.TextureFormat.depth24plus,
+                    "format": wgpu.TextureFormat.depth32float,
                     "depth_write_enabled": True,
-                    "depth_compare": wgpu.CompareFunction.less,
+                    "depth_compare": wgpu.CompareFunction.greater,
                 },
                 fragment={
                     "module": shader_module,
@@ -1089,6 +1253,40 @@ class RenderPipeline:
                             },
                         ]
                     )
+            if baked:
+                bind_group_entries.extend(
+                    [
+                        {
+                            "binding": BAKED_BINDING,
+                            "visibility": wgpu.ShaderStage.FRAGMENT,
+                            "sampler": {"type": wgpu.SamplerBindingType.filtering},
+                        },
+                        {
+                            "binding": BAKED_BINDING + 1,
+                            "visibility": wgpu.ShaderStage.FRAGMENT,
+                            "texture": {
+                                "sample_type": wgpu.TextureSampleType.float,
+                                "view_dimension": wgpu.TextureViewDimension.d2_array,
+                            },
+                        },
+                    ]
+                )
+            if material_subtype == "vcolor-tint" or faded or baked:
+                bind_group_entries.append(
+                    {
+                        "binding": TINTS_BINDING,
+                        "visibility": wgpu.ShaderStage.VERTEX,
+                        "buffer": {"type": wgpu.BufferBindingType.read_only_storage},
+                    }
+                )
+            if material_subtype == "vcolor-palette":
+                bind_group_entries.append(
+                    {
+                        "binding": PALETTE_BINDING,
+                        "visibility": wgpu.ShaderStage.VERTEX,
+                        "buffer": {"type": wgpu.BufferBindingType.read_only_storage},
+                    }
+                )
             if skinned:
                 bind_group_entries.extend(
                     {
@@ -1143,7 +1341,7 @@ class RenderPipeline:
                         "shader_location": 2,
                     }
                 )
-            elif material_subtype == "vcolor":
+            elif material_subtype in ("vcolor", "vcolor-tint", "vcolor-palette"):
                 vertex_attributes.append(
                     {
                         "format": wgpu.VertexFormat.float32x4,  # colour + surface id
@@ -1151,6 +1349,10 @@ class RenderPipeline:
                         "shader_location": 2,
                     }
                 )
+                if (geometry_buffers or {}).get("has_facade"):
+                    vertex_attributes.append(
+                        {"format": wgpu.VertexFormat.float32x4, "offset": 10 * 4, "shader_location": 3}
+                    )
             if skinned:
                 vertex_attributes.append(
                     {
@@ -1180,9 +1382,9 @@ class RenderPipeline:
                                   else wgpu.CullMode.front if _mirrored else wgpu.CullMode.back),
                 },
                 depth_stencil={
-                    "format": wgpu.TextureFormat.depth24plus,
+                    "format": wgpu.TextureFormat.depth32float,
                     "depth_write_enabled": not _blended,
-                    "depth_compare": wgpu.CompareFunction.less,
+                    "depth_compare": wgpu.CompareFunction.greater,
                 },
                 fragment={
                     "module": shader_module,
@@ -1246,9 +1448,9 @@ class RenderPipeline:
                     continue
                 pos = np.asarray(geom["positions"], dtype=np.float32).reshape(-1, 3)
                 if "joints" in geom:
-                    joints = np.asarray(geom["joints"])
+                    joints = np.asarray(geom["joints"]).reshape(len(pos), -1)  # a blended vertex is in both boxes
                     js = np.unique(joints)
-                    boxes = (js, np.stack([_box_corners(pos[joints == j]) for j in js]))
+                    boxes = (js, np.stack([_box_corners(pos[(joints == j).any(1)]) for j in js]))
                 else:
                     boxes = (None, _box_corners(pos)[None])
                 cache[geom_id] = boxes
@@ -1268,7 +1470,7 @@ class RenderPipeline:
             full = mats.reshape(-1, 1, 4, 4)  # (N, 1, 4, 4) row-major model matrices
             if js is not None:
                 # The mirror holds joint matrices transposed (column-major).
-                joint_mats = self._joints.mirror[self._joints.block_of[entities]][:, js]
+                joint_mats = self._joints.current(entities)[:, js]
                 full = full @ joint_mats.transpose(0, 1, 3, 2)  # (N, K, 4, 4)
             world = corners @ full.transpose(0, 1, 3, 2)  # (N, K, 8, 4): point @ M.T per box
             w = (world[..., :3] / world[..., 3:4]).reshape(-1, 3)
@@ -1311,6 +1513,9 @@ class RenderPipeline:
         from manifoldx.shadow import compute_light_view_proj
 
         direction = np.asarray(sun.direction, dtype=np.float32)
+        fitted = self._sun_cascades(engine)
+        if fitted is not None:  # cascades: no whole-scene fit; the nearest cascade stands for the one map
+            return fitted[0][0][0]
 
         if cfg.get("auto_fit", True):
             bounds = self._scene_bounds(engine)
@@ -1335,6 +1540,33 @@ class RenderPipeline:
             far=cfg["far"],
         )
 
+    def _sun_cascades(self, engine):
+        """The sun's cascades this frame: a list of (light view-projection, texel size, box depth) and
+        the view-space far distance of each, or None when one map covers the box (cascades=1, a spot
+        casting, or no sun)."""
+        cfg = getattr(engine, "_shadow_config", None)
+        if (cfg is None or cfg.get("cascades", 1) <= 1 or getattr(engine, "_sun", None) is None
+                or getattr(engine, "_spot", None) is not None):
+            return None
+        from manifoldx.shadow import cascade_splits, fit_cascade
+
+        camera = engine._camera
+        count = cfg["cascades"]
+        reach = cfg["shadow_distance"] or min(float(camera.far), 300.0)
+        splits = cascade_splits(camera.near, reach, count)
+        inv_view = np.linalg.inv(np.asarray(camera.get_view_matrix(), dtype=np.float64))
+        tan_half = float(np.tan(np.radians(camera.fov) * 0.5))
+        aspect = engine.w / max(engine.h, 1)
+        direction = np.asarray(engine._sun.direction, dtype=np.float64)
+        out, near = [], float(camera.near)
+        for k in range(count):
+            # Each slice starts where the previous one's blend does, so the blend samples inside it.
+            start = near if k == 0 else splits[k - 1] - CASCADE_BLEND * (splits[k - 1] - near)
+            out.append(fit_cascade(inv_view, tan_half, aspect, start, splits[k], direction,
+                                   cfg["resolution"], reach))
+            near = splits[k]
+        return out, splits
+
     def _bounds(self, engine, geom_id):
         """A sphere around a geometry's vertices, padded for a skinned one whose joints move them."""
         b = self._geom_bounds.get(geom_id)
@@ -1350,28 +1582,62 @@ class RenderPipeline:
             self._geom_bounds[geom_id] = b
         return b
 
-    def _in_frustum(self, engine, geom_ids, models, mat_ids, clip):
-        """Bool per instance: its bounding sphere touches the frustum of `clip`, the matrix taking
-        world points to clip space (column vectors). A mirrored instance is tested where its
-        reflection shows. `models` are (N, 16) row-major model matrices."""
+    def _world_spheres(self, engine, geom_ids, models):
+        """World bounding spheres (centre (N, 3), radius (N,)) of instances of `geom_ids` placed by
+        `models`, (N, 16) row-major model matrices."""
         n = len(geom_ids)
-        if n == 0:
-            return np.zeros(0, dtype=bool)
-        c = np.empty((n, 3))
-        r = np.empty(n)
-        geom_ids = np.asarray(geom_ids).astype(np.int64)
-        for g in np.unique(geom_ids):  # one lookup per geometry, not per instance
-            sel = geom_ids == g
-            c[sel], r[sel] = self._bounds(engine, int(g))
+        uniq, inv = np.unique(np.asarray(geom_ids).astype(np.int64), return_inverse=True)
+        c = np.empty((len(uniq), 3))
+        r = np.empty(len(uniq))
+        for k, g in enumerate(uniq):  # one lookup per geometry, not per instance
+            c[k], r[k] = self._bounds(engine, int(g))
+        c, r = c[inv], r[inv]
         m = np.asarray(models, dtype=np.float64).reshape(n, 4, 4)
         centre = np.einsum("nij,nj->ni", m[:, :3, :3], c) + m[:, :3, 3]
         a = m[:, :3, :3]  # largest column norm: the scale; summing rows beats norm on (N,3,3)
-        radius = r * np.sqrt((a[:, 0] ** 2 + a[:, 1] ** 2 + a[:, 2] ** 2).max(axis=1))
-        mat_ids = np.asarray(mat_ids).astype(np.int64)
-        for mid in np.unique(mat_ids):
-            mirror = getattr(engine._material_registry.get(int(mid)), "mirror", None)
+        return centre, r * np.sqrt((a[:, 0] ** 2 + a[:, 1] ** 2 + a[:, 2] ** 2).max(axis=1))
+
+    def _entity_spheres(self, engine, entities, geom_ids, models):
+        """_world_spheres for these entities' rows of the transform cache, kept per entity and
+        recomputed only for rows whose matrix or geometry changed since: a still city costs a compare.
+        `models[k]` gathers the matrices of local rows k, only those."""
+        kept = self._spheres
+        if kept is None:
+            size = self._store.max_entities
+            kept = self._spheres = (np.zeros((size, 3)), np.zeros(size), np.full(size, -1, np.int64),
+                                    np.zeros(size, np.int64))
+        centre, radius, version, geom = kept
+        geom_ids = np.asarray(geom_ids).astype(np.int64)
+        row_version = self._transform_cache._row_version[entities]
+        stale = np.flatnonzero((version[entities] != row_version) | (geom[entities] != geom_ids))
+        if len(stale) == len(entities):  # everything moved: compute once, keep, return without a gather
+            c, r = self._world_spheres(engine, geom_ids, models[slice(None)])
+            centre[entities], radius[entities], version[entities], geom[entities] = c, r, row_version, geom_ids
+            return c, r
+        if len(stale):
+            rows = entities[stale]
+            centre[rows], radius[rows] = self._world_spheres(engine, geom_ids[stale], models[stale])
+            version[rows] = self._transform_cache._row_version[rows]
+            geom[rows] = geom_ids[stale]
+        return centre[entities], radius[entities]
+
+    def _in_frustum(self, engine, geom_ids, models, mat_ids, clip, entities=None):
+        """Bool per instance: its bounding sphere touches the frustum of `clip`, the matrix taking
+        world points to clip space (column vectors). A mirrored instance is tested where its
+        reflection shows. `models` are (N, 16) row-major model matrices; with `entities`, the rows of
+        the transform cache they are, whose spheres are kept between frames (_entity_spheres)."""
+        n = len(geom_ids)
+        if n == 0:
+            return np.zeros(0, dtype=bool)
+        if entities is None:
+            centre, radius = self._world_spheres(engine, geom_ids, models)
+        else:
+            centre, radius = self._entity_spheres(engine, entities, geom_ids, models)
+        # The registry holds a few materials and the frame many instances: ask each material, not each instance
+        for mid, mat in list(engine._material_registry._materials.items()):
+            mirror = getattr(mat, "mirror", None)
             if mirror is not None:
-                sel = mat_ids == mid
+                sel = np.asarray(mat_ids) == mid
                 centre[sel, 1] = 2.0 * mirror - centre[sel, 1]
         k = np.asarray(clip, dtype=np.float64)
         planes = np.stack([k[3] + k[0], k[3] - k[0], k[3] + k[1], k[3] - k[1], k[2], k[3] - k[2]])
@@ -1430,8 +1696,8 @@ class RenderPipeline:
 
         _shadow_pass.render_shadow_map(self, engine, command_encoder)
 
-    def render(self, engine, render_pass):
-        """Issue instanced draw calls into an active render pass."""
+    def render(self, engine, render_pass, gui: bool = True):
+        """Issue instanced draw calls into an active render pass; gui=False leaves the GUI for render_gui."""
         if not self._initialized or self._device is None:
             return
 
@@ -1439,13 +1705,67 @@ class RenderPipeline:
         # All other passes require alive entities and known components.
         self._render_scene_passes(engine, render_pass)
 
+        # Lines over the scene, a fixed width in screen pixels (engine.lines), under the GUI.
+        from manifoldx.render.passes import lines as _lines_pass
+
+        _lines_pass.render_lines_pass(self, engine, render_pass)
+
         # ---------------------------------------------------------------
         # Draw GUI pass — last in render order. Reads engine.gui directly;
         # no batches needed. No-op when engine.gui is empty.
         # ---------------------------------------------------------------
+        if gui:
+            self.render_gui(engine, render_pass)
+
+    def render_gui(self, engine, render_pass):
+        """The GUI, last in render order. Reads engine.gui directly; a no-op when it is empty."""
         from manifoldx.render.passes import gui as _gui_pass
 
         _gui_pass.render_gui_pass(self, engine, render_pass)
+
+    def _routing(self, engine, alive_indices, mats, geoms, vols, flags) -> "_Routing":
+        """Which pass draws each live entity, grouped into batches; kept until the live set, a material,
+        geometry or volume id, or the registered components change, so a still scene skips the sorting.
+
+        Priority: axis > label > volume > sprite > mesh. It depends only on the material, so each
+        distinct material is classified once and entities are grouped by sorting. An entity is a
+        sprite when PointCloud is registered and it has no Mesh geometry (geom_id == 0). Axis frames
+        carry both AxisFrame and an AXIS_LINE_* mesh, so they win over the mesh path."""
+        cached = self._routing_cache
+        if (cached is not None and cached.flags == flags and np.array_equal(cached.alive, alive_indices)
+                and np.array_equal(cached.mats, mats) and np.array_equal(cached.geoms, geoms)
+                and (vols is None) == (cached.vols is None) and (vols is None or np.array_equal(cached.vols, vols))):
+            return cached
+        from manifoldx.viz import AxisMaterial, LabelMaterial, VolumeMaterial
+
+        has_mesh, has_point_cloud, has_text_label, has_axis_frame, has_volume = flags
+        uniq, inv = np.unique(mats, return_inverse=True)
+        routes = [(has_axis_frame, AxisMaterial), (has_text_label, LabelMaterial), (has_volume, VolumeMaterial)]
+        kind = np.zeros(len(uniq), np.int8)  # 0 sprite or mesh, 1 axis, 2 label, 3 volume
+        for u, mid in enumerate(uniq):
+            mat_obj = engine._material_registry.get(int(mid)) if mid > 0 else None
+            kind[u] = next((r for r, (on, cls) in enumerate(routes, 1) if on and isinstance(mat_obj, cls)), 0)
+        kind = kind[inv]
+
+        r = _Routing(flags=flags, alive=alive_indices.copy(), mats=mats.copy(), geoms=geoms.copy(),
+                     vols=None if vols is None else vols.copy())
+        r.axis_batches = {k: v for k, v in _groups(np.flatnonzero(kind == 1), geoms, mats)}
+        r.label_batches = {k[0]: v for k, v in _groups(np.flatnonzero(kind == 2), mats)}
+        if vols is not None:
+            r.volume_batches = [(int(i), int(mats[i]), int(vols[i])) for i in np.flatnonzero((kind == 3) & (vols > 0))]
+        if has_point_cloud:
+            r.sprite_batches = {k[0]: v for k, v in _groups(np.flatnonzero((kind == 0) & (geoms == 0)), mats)}
+        if has_mesh:
+            r.mesh_candidates = np.flatnonzero((kind == 0) & (geoms > 0))
+            for (geom_id, mat_id), v in _groups(r.mesh_candidates, geoms, mats):
+                mat_obj = engine._material_registry.get(mat_id) if mat_id > 0 else None
+                mat_type = type(mat_obj).__name__ if mat_obj else "BasicMaterial"
+                mat_subtype = getattr(mat_obj, "pipeline_subtype", None) if mat_obj else None
+                # mat_id is part of the key so two material *instances* of the
+                # same class never share a uniform buffer.
+                r.mesh_groups.append(((geom_id, mat_type, mat_subtype, mat_id), v))
+        self._routing_cache = r
+        return r
 
     def _render_scene_passes(self, engine, render_pass):
         """Issue draw calls for scene entities (mesh / sprite / volume / label / axis)."""
@@ -1488,7 +1808,13 @@ class RenderPipeline:
         view_mat = camera.get_view_matrix().T.astype(np.float32)
 
         # Get transform data
-        model_matrices = self._model_matrices(alive_indices)
+        cache = self._transform_cache  # what _model_matrices does, without gathering every row
+        if not self._in_frame:
+            cache.refresh(self._store)
+        dirty = cache._dirty[alive_indices]
+        if dirty.any():
+            cache._recompute_matrices(self._store, alive_indices[dirty])
+        model_matrices = _Rows(cache._matrix_cache, alive_indices)
 
         # Get mesh and material IDs
         mesh_data = None
@@ -1501,48 +1827,25 @@ class RenderPipeline:
         if has_volume:
             volume_data = self._store.get_component_data("Volume", alive_indices)
 
-        # Per-entity routing. Priority: axis > label > volume > sprite > mesh. It depends
-        # only on the material, so each distinct material is classified once and entities
-        # are grouped by sorting: a Python loop over entities cost ~100 ms at 100k.
-        # An entity is a sprite when PointCloud is registered AND it has no Mesh
-        # geometry (geom_id == 0). Axis frames carry both AxisFrame *and* an
-        # AXIS_LINE_* mesh, so they need to win over the mesh path.
-        from manifoldx.viz import AxisMaterial, LabelMaterial, VolumeMaterial
-
         n = len(alive_indices)
         mats = material_data[:, 0].astype(np.int64) if material_data is not None else np.zeros(n, np.int64)
         geoms = mesh_data[:, 0].astype(np.int64) if mesh_data is not None else np.zeros(n, np.int64)
-        uniq, inv = np.unique(mats, return_inverse=True)
-        routes = [(has_axis_frame, AxisMaterial), (has_text_label, LabelMaterial), (has_volume, VolumeMaterial)]
-        kind = np.zeros(len(uniq), np.int8)  # 0 sprite or mesh, 1 axis, 2 label, 3 volume
-        for u, mid in enumerate(uniq):
-            mat_obj = engine._material_registry.get(int(mid)) if mid > 0 else None
-            kind[u] = next((r for r, (on, cls) in enumerate(routes, 1) if on and isinstance(mat_obj, cls)), 0)
-        kind = kind[inv]
-
-        axis_batches = {k: v for k, v in _groups(np.flatnonzero(kind == 1), geoms, mats)}
-        label_batches = {k[0]: v for k, v in _groups(np.flatnonzero(kind == 2), mats)}
-        volume_batches = []  # list of (entity_local_idx, mat_id, vol_id)
-        if volume_data is not None:
-            vols = volume_data[:, 0].astype(np.int64)
-            volume_batches = [(int(i), int(mats[i]), int(vols[i])) for i in np.flatnonzero((kind == 3) & (vols > 0))]
-        sprite_batches = {}
-        if has_point_cloud:
-            sprite_batches = {k[0]: v for k, v in _groups(np.flatnonzero((kind == 0) & (geoms == 0)), mats)}
+        vols = volume_data[:, 0].astype(np.int64) if volume_data is not None else None
+        flags = (has_mesh, has_point_cloud, has_text_label, has_axis_frame, has_volume)
+        routing = self._routing(engine, alive_indices, mats, geoms, vols, flags)
+        axis_batches, label_batches = routing.axis_batches, routing.label_batches
+        volume_batches, sprite_batches = routing.volume_batches, routing.sprite_batches
 
         # Frustum culling: a mesh whose bounding sphere is out of view is not drawn. Only
         # entities with geometry are tested: sprites and labels would never be culled.
-        mesh_batches = {}  # (geom_id, mat_type, mat_subtype, mat_id) -> local indices
-        if has_mesh:
-            idx = np.flatnonzero((kind == 0) & (geoms > 0))
-            idx = idx[self._in_frustum(engine, geoms[idx], model_matrices[idx], mats[idx], vp.T)]
-            for (geom_id, mat_id), v in _groups(idx, geoms, mats):
-                mat_obj = engine._material_registry.get(mat_id) if mat_id > 0 else None
-                mat_type = type(mat_obj).__name__ if mat_obj else "BasicMaterial"
-                mat_subtype = getattr(mat_obj, "pipeline_subtype", None) if mat_obj else None
-                # mat_id is part of the key so two material *instances* of the
-                # same class never share a uniform buffer.
-                mesh_batches[(geom_id, mat_type, mat_subtype, mat_id)] = v
+        mesh_batches = None  # _MeshBatches: (geom_id, mat_type, mat_subtype, mat_id) -> local indices
+        cand = routing.mesh_candidates
+        if has_mesh and len(cand):
+            visible = np.zeros(n, dtype=bool)
+            ents = alive_indices[cand]
+            visible[cand[self._in_frustum(engine, geoms[cand], _Rows(cache._matrix_cache, ents), mats[cand], vp.T,
+                                          ents)]] = True
+            mesh_batches = _MeshBatches(self._mesh_layout(engine, routing), visible)
 
         # Get camera position for globals
         camera_pos = np.array([0.0, 0.0, 5.0], dtype=np.float32)
@@ -1581,7 +1884,10 @@ class RenderPipeline:
                 np.float32(ibl_env.intensity).tobytes(), dtype=np.uint8
             )
             globals_data[228:232] = np.frombuffer(np.uint32(1).tobytes(), dtype=np.uint8)
-        # bytes 232-239: padding
+        # bytes 232-239: the floating origin's 256 m tile, floor(origin / 256), for world-placed detail
+        globals_data[232:240] = np.frombuffer(
+            np.array([ox // 256.0, oz // 256.0], dtype=np.float32).tobytes(), dtype=np.uint8
+        )
 
         # --- Shadow / lighting block (offset 240+) ---
         cfg = getattr(engine, "_shadow_config", None)
@@ -1663,7 +1969,7 @@ class RenderPipeline:
             benders[bi] = (bx - ox, bz - oz, radius, strength)
         globals_data[432:560] = np.frombuffer(benders.tobytes(), dtype=np.uint8)
 
-        self._device.queue.write_buffer(self._globals_buffer, 0, globals_data.tobytes())
+        counters.write_buffer(self._device.queue, self._globals_buffer, 0, globals_data.tobytes())
 
         # Upload lights once (shared across all PBR draws)
         lights = getattr(engine, "_lights", [])
@@ -1672,7 +1978,7 @@ class RenderPipeline:
             light_arr = light.get_data()
             offset = li * 8  # 8 floats per light
             lights_data[offset : offset + len(light_arr)] = light_arr
-        self._device.queue.write_buffer(self._lights_buffer, 0, lights_data.tobytes())
+        counters.write_buffer(self._device.queue, self._lights_buffer, 0, lights_data.tobytes())
 
         # ---------------------------------------------------------------
         # Skybox (renders at far plane — before mesh geometry)
@@ -1684,15 +1990,8 @@ class RenderPipeline:
         # ---------------------------------------------------------------
         # Draw mesh batches (if any)
         # ---------------------------------------------------------------
-        self.drawn = sum(len(v) for v in mesh_batches.values())
-        if mesh_batches:
-            # Opaque meshes first, then mirrored ones, which the depth test then rejects cheaply
-            # wherever the ground hides them, then translucent ones over everything.
-            def _order(key):
-                state = getattr(engine._material_registry.get(key[3]), "pipeline_state", None)
-                return (bool(state and state[0]), bool(state and state[1]))
-
-            mesh_batches = dict(sorted(mesh_batches.items(), key=lambda kv: _order(kv[0])))
+        self.drawn = mesh_batches.drawn if mesh_batches is not None else 0
+        if self.drawn:
             _mesh_pass.render_mesh_batches(
                 self, engine, render_pass, mesh_batches, model_matrices, material_data, alive_indices
             )
@@ -1727,25 +2026,40 @@ class RenderPipeline:
                 self, engine, render_pass, axis_batches, model_matrices, material_data
             )
 
+    def _mesh_layout(self, engine, routing) -> "_MeshLayout":
+        """The routing's mesh batches in draw order: opaque meshes first, then mirrored ones, which the
+        depth test then rejects cheaply wherever the ground hides them, then translucent ones over
+        everything; in order of each batch's first entity within each. Kept until the routing or a
+        material's pipeline state changes."""
+        registry = engine._material_registry
+        cached = self._mesh_layout_cache
+        if cached is not None and cached[0] is routing:
+            layout, states = cached[1], cached[2]
+            if states == [getattr(registry.get(m), "pipeline_state", None) for m in layout.mat_ids]:
+                return layout
+        rank = {}
+        for mid in {k[3] for k, _ in routing.mesh_groups}:
+            state = getattr(registry.get(mid), "pipeline_state", None)
+            rank[mid] = (bool(state and state[0]), bool(state and state[1]))
+        groups = sorted(routing.mesh_groups, key=lambda kv: rank[kv[0][3]])  # stable: first-entity order kept
+        layout = _MeshLayout([k for k, _ in groups], [v for _, v in groups], [rank[k[3]] for k, _ in groups])
+        self._mesh_layout_cache = (routing, layout,
+                                   [getattr(registry.get(m), "pipeline_state", None) for m in layout.mat_ids])
+        return layout
+
     def _model_matrices(self, indices):
-        """(N,16) row-major model matrices: computed once in a frame, afresh on every call outside one."""
+        """(N,16) row-major model matrices: as of the frame's start in one, as the store is now outside one."""
         if not self._in_frame:
-            self._transform_cache.mark_dirty(indices)
+            self._transform_cache.refresh(self._store)
         return self._transform_cache.get_transforms(self._store, indices)
 
     def run(self, engine, dt: float):
         """Execute full render pipeline (CPU-side prep). Starts a frame, which end_frame() closes."""
-        self._transform_cache.mark_dirty(slice(None))
         self._frame_bounds = None
         self._in_frame = True
         if "Transform" not in self._store._components:
             return
-
-        alive_indices = np.where(self._store._alive)[0]
-        if len(alive_indices) == 0:
-            return
-
-        self._transform_cache.get_transforms(self._store, alive_indices)
+        self._transform_cache.refresh(self._store)
 
     def end_frame(self):
         """Close the frame run() opened: later reads see the store as it is then."""

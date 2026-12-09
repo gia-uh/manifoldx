@@ -12,7 +12,313 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Engine.render_frame(pass_=...)` takes `"normals"` (unit world normals), `"depth"` (view distance, `inf` on background) and `"light"` (shading of every mesh drawn white under the scene's sun and shadows), next to `"beauty"` and `"ids"` (#138).
 - `manifoldx.stylize.ink_and_wash`: a deterministic ink-and-watercolour pass from those buffers, behind the new `ink` extra (scipy) (#138).
 
+## [0.11.0] - 2026-12-05
+
 ### Added
+
+- Native road and terrain contour shells with material provenance, affine-plane column unions and mixed-LOD seam handling.
+- Native desktop frame policies can bind vehicle rigs, consume streamed contact snapshots, relocate vehicles, and publish telemetry and actions to asynchronous producers.
+- Native streaming supports bounded terrain cut selection, versioned resource publication, and receipt-backed complementary LOD dither fades.
+
+- Simulate boxes, spheres and cylinders in the native desktop engine with `RigidBody` and `Collider`. The brick-wall example in `design.md` declares sleeping bricks that wake on contact with a moving sphere.
+
+- `manifoldx.modeling.Model`, `Path` and `SDF`: immutable authoring values over the existing triangle mesh. `Model.box(...).bevel(...)` rounds a closed box, `Model.profile(...).revolve(...)` turns any simple profile (axis vertices included, so a hollow lip and floor come out closed), `Model.rectangle(...).sweep(Path.arch(...))` reuses `sweep_profile`, and `Model.lsystem(...)` grows a deterministic three-dimensional turtle with stack, `+`, `-`, `/`, `F` and supplied leaf geometry. `SDF` composes capsules, spheres and ellipsoids with union, smooth union and reflection, and `surface(cell_size)` extracts a closed mesh with the existing surface nets.
+- `mx.Texture.marble` and `mx.Texture.grass`: seeded procedural textures accepted by `mx.PBR(color=...)`. Marble samples local 3-D coordinates in metres, so every mesh shares one physical vein scale and no UV seam; grass builds a tileable image with several octaves of spatial variation. The native typed-entity path bakes marble vertex colours, uploads the grass albedo and submits the resulting PBR material.
+- Model a closed 2-D profile along an open 3-D path with `manifoldx.modeling.primitives.sweep_profile`. Width and depth may vary independently at each station.
+- Native camera vertical scale: under `MANIFOLDX_CORE=rust`, `Camera.vertical_scale` now stretches world heights on screen as the Python reference does, by scaling the view matrix's world-y column, instead of raising `NotImplementedError`. A relief map's exaggeration works in the native renderer; `_camera_input` passes the scale through and rejects a non-positive one.
+- Exact-size native video export (private Rust slice): under `MANIFOLDX_CORE=rust`, the documented `app.py --render` entrypoint and `manifoldx run app.py -- --render` write the requested width and height instead of imageio-ffmpeg's padded multiple of 16, keep the requested fps and duration, and preserve frame order. Odd sizes use `yuv444p` so they stay exact. A missing `imageio-ffmpeg` reports the install hint, an encoder that exits with an error or writes no frames removes the partial file and raises, and a frame failure propagates without leaving a video behind. `scripts/gates/native-mp4-export.py` checks the installed wheel with ffprobe, the decoded red-then-green frame order, 0.1 s timestamps, the failure cleanup and a frozen negative control.
+- Native dev channel (private Rust slice): `manifoldx run --port N` under `MANIFOLDX_CORE=rust` serves the existing dev channel, and `state`, `set`, `emit`, `events`, `log` and `look` act on `engine.state`, the app's handlers and the presented window. Requests run at the frame barrier, before each frame's events and systems; the server and `.manifoldx/server.json` close with the window and release the port. `look` copies the next presented surface texture after post and GUI, so the PNG is the frame on screen; a surface that cannot copy its images answers 501 with that reason. `scripts/gates/native-dev-channel.py` proves the PNG bytes, dimensions and composition; `tests/test_native_dev_channel.py` covers the barrier, the CLI port and the release.
+- Native metrics and the `--debug` HUD (private Rust slice): under `MANIFOLDX_CORE=rust`, `manifoldx run --debug` measures the normal presented desktop loop, not a diagnostic path. Each second `/api/metrics` keeps the existing fps, frame, memory and garbage-collection fields and adds the native split (`update`, `render`, `acquire`, `submit`, `present`, `idle`) and every system's measured milliseconds; a synchronous Python callback over 1 ms is named in `over_budget_ms`, by `manifoldx metrics`, and on a HUD painted after post and GUI whose border is red while one is over budget. GPU timestamp queries stay absent because they remain reserved for bounded diagnostic runs. `scripts/gates/native-metrics-hud.py` replays the installed wheel on a private Xvfb display with controlled fast and slow phases, a red/green HUD border, and the missing-`--debug` control.
+- Native bounded GPU timestamps (private Rust slice): under `MANIFOLDX_CORE=rust`, a bounded diagnostic session (`MANIFOLDX_DESKTOP_FRAMES=N`) writes one timestamp pair around each presented frame's main render pass and reads the session back once after the last presented frame, so a normal run reads no timestamps. Each report sample carries `gpu_render_ns` in nanoseconds for its own frame, and `gpu_timings` names the measured `main` pass and records why: `measured`, `disabled` (`MANIFOLDX_GPU_TIMINGS=0`), `unavailable` (the adapter has no timestamp queries) or `not_bounded` (a normal run). `Engine.gpu_timings()` answers after `run()` with `main` and `total` in milliseconds, and None in the other states. `scripts/gates/native-gpu-timings.py` checks the installed wheel's positive, disabled and normal-series runs on a private Xvfb display.
+- Native builder reload (private Rust slice): `manifoldx.native_binary.NativeBuilder` loads a game cdylib's `manifoldx.builder.v1` capsule, stages each build under a content-addressed filename and validates the capsule before it becomes active. `Streamer(build=builder)` uses it on worker threads; `poll()` reloads at a frame boundary, keeps the previous builder and library on a rejected ABI or unreadable file, and stores the error in `last_error`. Builds already running finish on the library they started with. Reloading the same bytes reuses the open builder, a rejected capsule is not opened twice, and each distinct build keeps one mapping because unloading native code is unsafe; `close()` and interpreter exit remove the staged copies. `tests/test_native_binary_reload.py` compiles three bounded fixture builds and runs them through `manifoldx run` offscreen.
+- Native vehicle physics (private Rust slice): one upright car stepped in `f64` at a fixed 120 Hz with ray suspension, Pacejka slip and relaxation, engine/gearbox/brakes/Ackermann steering, gravity, drag, quaternion integration and body-box ground contact; native flat and profile/kerb/bridge ground selected by `near`. `_VehicleSim` is the setup seam and `NativeVehicleRuntime` attaches a clone of that solver to the existing `Runtime`: one fixed substep per frame with Python detached, bounded FIFO controls, and `f32` pose publication into the existing `World` with generation validation. Wall and vehicle-to-vehicle contacts, assists, fleets and the public Python vehicle API remain for the next slice; `bootstrap()` still reports the runtime as not implemented. `examples/native_vehicles.py` and `scripts/gates/native-verify.sh` are the runnable sample and the installed-wheel gate.
+- Phase 0 of the Rust migration (packaging only): a production Cargo workspace over `crates/manifoldx-core` (runtime core, no Python dependency), `crates/manifoldx-python` (PyO3 bindings) and `crates/manifoldx-sdk`, with the spike crates excluded so they keep their own locks; one distribution, `manifold-gfx`, built with maturin as a mixed project over the existing `src/manifoldx` package, carrying the extension `manifoldx._core_native` whose `bootstrap()` reports the runtime as not implemented, from the Rust side. `make native-build`, `native-check` and `native-verify` build the wheel, check the crates, and verify a fresh install with a negative control (extension removed, smoke must fail).
+- Native component World (private slice): `_NativeWorld` exposes explicit `f32`/`u32` component schemas, fixed rows including zero-width markers, membership, atomic bulk spawn/row/field/destroy transactions on the generation-bearing entity slots, and owned readback over the installed PyO3 extension. NumPy arrays are copied at the boundary into typed Rust storage; no writable native alias is exported. The World lock is never held across Python buffer acquisition or release, so exporters may reenter, and a pending batch is revalidated at commit. `scripts/gates/native-component-world.py` is the runnable 10k/100k example and installed-wheel gate. The Engine Rust path stays disabled and `bootstrap()` still reports `runtime: not implemented`.
+- Per-instance palettes: a `Palette` component (eight sRGB colours per entity) and `StandardMaterial(paletted=True)` colour each vertex of surface `PALETTE_SURFACE + k` with the entity's colour k times the vertex colour, so instances of one geometry wear different colours by part in one draw; it composes with skinning, baked clips and `faded=True`. A `Figure` records each vertex's slot (`human_dress.SLOTS`: skin, top, bottom, stripe, shoes, hair, hat) and shade; `Figure.paletted_geometry()` and `Figure.palette()` lay a figure out for it. Chapter 19 of the guide.
+- `Engine.bake_poses(frames, into=clip)` overwrites a baked clip of the same length in place, so a crowd that renews its bodies reuses the clips nobody plays instead of growing the joint table.
+- Humanoid section tables (`manifoldx.modeling.assets.human_sections`): `read_sections` reads a base body mesh (an A-pose figure from an image-to-mesh model) into rings of 16 radii along the torso, legs, feet and arms, a 12 by 16 head grid and 19 rest joints, keeping only the outer surface; `load_table("female" | "male")` loads the two packaged tables and `resample` gives them at 8 or 6 radii per ring for lower detail. `scripts/human_sections.py` makes a table from a GLB; `data/HUMAN.md` says how the base bodies were made.
+- Humanoid skin (`manifoldx.modeling.assets.human_skin.skin(table, level)`): the section table lofted into one closed, outward mesh at three levels (16, 8 or 6 radii per ring), stitched at the crotch (two loops around a shared midline), the shoulders (an opening in the torso rings whose boundary joins the arm) and the neck (a head grid of radii, so the chin can stand in front of the neck); feet are closed tubes of their own. The faces depend only on the level, so every body shares them.
+- People (`manifoldx.modeling.assets.human`): `HumanParams` (stature, build from the female to the male table, weight, muscle, shoulders, hips, leg_ratio, age, skin, detail) and `build_human(params, level=0)`, which returns a `Figure` with one closed mesh, its 19 rest joints and their parents. Weight, muscle and age blend six packaged variant tables (heavy, muscular and elder, read from the base bodies drawn again) into the base as blend shapes, so a belly grows forward and an old back bends where the drawings put them. `HumanParams.sample(seed)` draws a plausible person. `skin` takes any even K for `detail`, and `read_sections` takes a variant's base landmarks (`--landmarks-from` in the script). Chapter 19 of the guide.
+- Blended skinning: a skinned mesh may carry two joints and a weight per vertex (`Mesh(joints=(N, 2), weights=(N,))`), and moves each vertex by w * M[a] + (1 - w) * M[b]. `manifoldx.skinning.pack_joints` and `unpack_joints` keep both joints and the weight in the one 32-bit joint attribute (joint a in bits 0-7, b in 8-15, the weight in 16-31); rigid (N,) joints pack as a = b with weight 1 and render as before. The per-joint culling boxes take a blended vertex in both, and glTF export writes JOINTS_0 and WEIGHTS_0 with two used slots. `build_human` fills both from its skeleton, with a blend across every joint.
+- Clothes, hair and a face for people (`manifoldx.modeling.assets.human_dress`): `build_human(params, outfit)` takes an `Outfit` (top with sleeves, trousers, shorts or skirt, shoes, sandals or boots, hair, hat, colours, a stripe). Near, a garment is the body's vertices over its span pushed out by its looseness and painted, so the mesh stays closed with the same faces; skirts, buns and brims are closed shells weighted to their joints. Farther, garments are painted. `Figure.parts` lists each garment's vertices. Eyes, brows and a mouth are painted on the face.
+- Cascaded sun shadows: `enable_shadows(cascades=N, shadow_distance=D)` with N from 1 to 4. The camera's view from its near plane to `shadow_distance` (default the far plane, at most 300 m) splits into N slices (`manifoldx.shadow.cascade_splits`, practical scheme with lambda 0.75); each gets a light box fitted to the slice's bounding sphere and snapped to whole texels (`fit_cascade`), and a layer of the shadow map, now a depth texture array. The Standard shader picks the cascade by view depth, offsets and biases by that cascade's texel size, and blends the far 10% of each into the next. The shadow pass culls and draws once per cascade: one draw per batch becomes one per batch and cascade. `cascades=1`, the default, draws as before.
+- `Engine.set_post(...)` and `manifoldx.post`: screen-space effects after the main pass, off by default. `SSAO` (ambient occlusion from the depth buffer at half size, with a depth-aware blur), `Bloom` (what is brighter than a threshold, blurred over four halvings and added back), `LightShafts` (rays from the sun, blurred from its place on screen at quarter size, fading as it leaves the frame or sets), `Grade` (saturation, contrast, vignette) and FXAA. With any on, the scene draws into an offscreen target, the effects write the swapchain and the GUI is drawn after them; the id pass turns them off. The depth buffer gains `TEXTURE_BINDING`, and `gpu_timings()` a `post` entry.
+- `Engine.gpu_timings()`: the GPU time of the views, shadow and main passes and their total, in milliseconds, from timestamp queries (`manifoldx.gputime`). One frame in eight is measured and read two frames later. None on adapters without `timestamp-query` or with `MANIFOLDX_GPU_TIMINGS=0`.
+- `manifoldx.audio` (extra `audio`): an app's sound played, mixed and placed in its own process. Controls in shared memory, one-shot voices fired by events, streams of chunks rendered ahead, five buses with gains and ducking, a master low-pass, a lookahead limiter at -1 dBFS, and 3D placement with distance gain, equal-power pan, air absorption and clamped Doppler from velocities. Backends: device (PortAudio through sounddevice, falling back to silence when it cannot open), file (WAV, with a stem per bus) and null. `examples/audio.py` circles a tone round the listener; `benchmarks/suites/audio.py` measures a mixed block.
+- `streaming.Builders(count, workers, warm=)`: a streamer's worker threads or processes, started on their own, before what the streamer needs exists (the app's data loading, its window opening), and handed to `Streamer` or `QuadStreamer` as `workers=`; the streamer stops them on close, and `Builders.close()` stops those no streamer took.
+- Bench scenario `quad_arrive`: the quad streaming plain at street height with a node build of `build_ms`; `near_s` is how long after the camera arrives every node it draws within two cells of it is drawn.
+- `Engine.watch(*paths)`: under `manifoldx run` (and `run --web`), a change to one of these files or globs, relative to the app's folder, reloads the app as a source save does, so data files such as level or rule tables reload too. Without `manifoldx run` it does nothing. Chapter 13 of the book.
+- `manifoldx bench`: `list`, `run`, `show` and `micro`. An app declares scenarios (`@bench.scenario`, or a JSON file) that build it and walk steps; the engine's steps are `camera`, `fly`, `zoom`, `hold`, `each_frame`, `set`, `emit`, `mark` and `shot`, and an app adds its own with `@bench.step`. A run draws offscreen, serial, pipelined or under `MANIFOLDX_PIPELINE=check`, at the wall clock or a fixed `--step`, and records every frame's wall and CPU time, the engine's frame split, each system's time and the host (CPUs, load, adapter, software or not, versions, a free `--label`), per phase. It writes a run folder (`run.json`, `frames.npz`, `events.jsonl`, `shots/`) and a line of `bench/history.jsonl`, with `--json` for agents; a failed or interrupted run still writes its folder. `[tool.manifoldx.bench]` in `pyproject.toml` names the scenarios and micro modules. manifoldx's own scenarios `quad_zoom` and `meshes_spin` are in `benchmarks/scenarios.py`. Chapter 18 of the book.
+- `manifoldx bench` records more in every run: engine counters per frame (`draws`, `bundles_recorded`, `material_reads`, `material_uploads`, `matrices`, `bytes_uploaded`, `spawned`, `destroyed`) through the new `manifoldx.counters`, whose calls do nothing outside a run; each streamer node submitted, built, landed, drawn, undrawn, cancelled and dropped, with the time to the first node drawn and to settle per phase; worker job times measured inside the worker, from threads or processes; resident and GPU memory, garbage collections and the sizes of the app's `folders`; the farthest anything is drawn from the origin; the Python build. An app adds `bench.span(name)` inside a system, `bench.metric(name, value)` and `bench.worker_span(kind, key)` for its own pools. `manifoldx bench show RUN --probe P --phase NAME` prints one probe. New scenario `stream_walk`, with a worker process.
+- `manifoldx bench` compares: `--param k=a,b` sweeps a param, `run --against DIR` runs the same scenario on another copy of the app and `run --manifoldx SPEC` on another manifoldx (both through `uv run`, with the project environments kept in one cache folder under a 2 GB cap, emptied by `manifoldx bench clean`). Every side of such a run runs `--repeat` times in fresh processes, alternating the order each round, into one set folder. `manifoldx bench compare` turns run folders, sides or a set into a Markdown table per phase and probe with each side's spread, its ratio to the baseline and a note on timing rows within 1.3x or taken under load, plus a contact sheet of the shots every side took. Chapter 18 of the book.
+- `manifoldx bench` checks: a scenario declares budgets on the numbers of its phases (`far_walk.check(origin_max_m=250, phase="far")`, `counters_draws=1`, `frames_p95_ms=40, on="gpu"`) or a function of the run, and a project adds more in a `budgets` file. They are evaluated after the run has closed and saved in `run.json` (`schema: 4`); a failed one names the check, the phase and the frame and makes `bench run` exit 1. `manifoldx bench check` runs every scenario with checks at smoke size, and `bench run --all` runs every scenario. An opt-in pytest plugin (`-p manifoldx.bench.plugin`) makes each scenario a test, `benchmarks/scenarios.py::test_bench[name]`; manifoldx turns it on, with a new scenario `far_walk` that walks the terrain 900 km out and checks that the floating origin keeps it near. Every run folder holds `report.html`, one self-contained page with charts, tables and the shots (`manifoldx bench report RUN`). The release workflow gates on `bench check` and puts the timings against the last release in its summary. Ctrl-C during a set keeps and compares the runs that finished. Chapter 18 of the book.
+- Baked images for streamed nodes: `MeshData(albedo=)` carries a node's picture seen from above, and a `QuadStreamer` whose `StandardMaterial(vertex_colors=True, baked=texture_array(engine, layers, size))` draws it on the node's `SURFACE_BAKED` (12) vertices at their place in the node's square, through a layer of the array per drawn node (`Baked(layer=...)`, given back when the node goes; -1 draws the vertices' own colours). The worker packs the uvs and the mip chain (`textures.layer_mips`, numpy); `write_layer` fills a layer. Composes with `detail=True` and `faded=True`; a material without `baked=` builds the same shader as before. Chapter 11 of the book.
+- `Streamer.settled` and `QuadStreamer.settled`: nothing building or uploading, and every cell or node the camera needs is drawn.
+- `Fade`, a per-instance screen-door fade: a `StandardMaterial(faded=True)` drops each entity's pixels against a 4x4 Bayer pattern by its `Fade(value=...)` (1 whole, 0 gone, negative the complementary pixels), in the main pass and in the shadow map, with no blending or sorting. Materials without `faded=True` build the same pipelines as before. `QuadStreamer(crossfade=0.3)` keeps a node that gives way drawn for that long, fading it out while the nodes that replace it fade in.
+- Procedural detail: a `StandardMaterial(vertex_colors=True, detail=True)` paints the vertices of surface `DETAIL_ASPHALT` (10) or `DETAIL_GROUND` (11) with world-space value noise in the fragment shader (asphalt: wear and patch blotches, stains, grain, stones; ground: mottled greens, dry yellows, soil, tufts). Each octave fades out by its size on screen and all of it between 250 and 600 m, and the floating origin's 256 m tile in the globals keeps the noise fixed to the world. Without `detail=True` the shader is unchanged. Benchmark case `frame ground_detail`: about 1 to 1.6 ms more at 1536² of near ground filling the screen.
+- `Tint`, a per-instance colour: a `StandardMaterial(vertex_colors=True, tinted=True)` multiplies each entity's vertex colours by its `Tint(rgb=...)`, so many instances of one geometry stay one instanced draw while each wears its own colour; an entity without a Tint keeps its colours. `Engine.spawn(..., n=)` returns a handle whose `indices` holds every entity it made. Benchmark case `frame meshes_tinted`.
+- `Camera.vertical_scale` stretches heights on screen around y = 0, for relief maps; `project` and frustum culling follow it, `get_right` and `get_up` stay unscaled.
+- `Engine.read_texture(handle)` reads a `render_to_texture` texture back as an (h, w, 3) uint8 RGB array through a `concurrent.futures.Future`, done after one or two more frames (window or `render_frame`); a `live=False` texture not rendered yet is read after its first render (#309).
+
+### Changed
+
+- The Rust core is the default engine. An installed `manifold-gfx` wheel carries `manifoldx._core_native`, and `Engine(...)` and `manifoldx run` use it without setting `MANIFOLDX_CORE`; the desktop play path, the installed dev channel and the frame loop are native, and Python keeps the application, its systems and the public API. `MANIFOLDX_CORE=python` selects the Python reference engine, which is now the suite's oracle; an unset value uses it only in a checkout with no native build. `manifoldx bench`, `manifoldx export --web` and the glTF export pin the Python reference until the native harness exposes the same private frame API.
+- `QuadStreamer` builds near and in view first: the nodes within `focus_radius` metres of the camera (two cells by default), then those in its view from above, then the rest, each node with its siblings by its parent's square, and by error on screen within each; it was by error on screen alone, across the whole tree. Which nodes are drawn does not change.
+- `manifoldx bench`: job times from workers use the run's clock (`perf_counter`), not the wall clock; the runner's own work between frames is timed as `bench_ms` and left out of the next frame's wall time; a streamer made by a step is measured too; a phase entered twice times each stretch from its own start (`entries`). `run.json` carries `schema: 3`. `micro --against` takes turns over `--repeat` rounds and reports each side's spread and notes, honours `--profile` (last round only) and exits 1 when a case fails on either side.
+- `manifoldx bench`: a frame's `cpu_ms` is now the process's CPU time over the frame, every thread included, and the engine's frame on the main thread is `draw_ms` (`draw_p50_ms` in the summary); `run.json` carries `schema: 2`, and `bench show` reads a run without it as the old layout. `hold(seconds=)` and `zoom(seconds=)` count game time, so under `--step` they take the same frames on any machine; `fly` refuses a speed of 0 or less and two equal points, and `zoom` a height of 0 or less. The error event of a failed run is written once, a Ctrl-C at any point leaves the per-frame arrays aligned, and a run closes every streamer it made, wherever the app kept it.
+- The micro benchmark harness moved into the package as `manifoldx.bench.micro` (`@bench.case`); `benchmarks/harness.py` is that module under its old name, so suites keep working. `--against` takes a directory holding another manifoldx project instead of a git ref: manifoldx no longer runs git.
+- `QuadStreamer` sharpens a level at a time: a drawn node gives way to its children as soon as all of them are built and uploaded, those children are built before the finer nodes under them, and built nodes stay in a least-recently-used cache (`cache=`, 256 nodes out of use) instead of being freed. Builds go most error on screen first, with at most twice `builders` jobs submitted, each finished job submitting the next. A zoom shows its first finer node in under 0.2 s instead of when the whole view is built; it settles about 25 % later, because the intermediate levels add a third more builds.
+- The main mesh pass records its batches into render bundles of indirect draws and replays them: a frame writes each batch's instance count and first row into one buffer, so a still city, a moving camera or a few moving instances encode no draw. Opaque batches sit in bundles of 32, so a streamed cell that comes or goes records one bundle again, not all of them; translucent and mirrored batches keep their order in a bundle each. Frustum culling keeps each entity's world bounding sphere and recomputes it only when its matrix or geometry changed, and the shared transform buffer grows by half its size at least. The engine asks for the `indirect-first-instance` feature when the adapter has it; without it the pass encodes the same kept draws directly. `benchmarks` `frame static_city` (n static instances over n/10 batches plus 32 moving ones): 2.2x at 1k, 4.2x at 20k; `frame streaming_city` (the same with one cell replaced every frame): 1.6x at 1k, 3.0x at 20k.
+- The GUI pass lays out again only the root panels whose widgets changed since the last frame (`layout_gui` compares each panel's fields, children and the theme's `style.version`), and its image runs reuse one bind group instead of making one per draw: a still HUD of 40 panels costs a quarter of what it did, one with a changing number about a third (`benchmarks` `frame` `gui_still`, `gui_one_text`). A field holding an object, such as an array, is compared by identity: assign it again for a change inside it to show.
+- A streamer's workers start when it is made, and `Streamer(..., warm=)` and `QuadStreamer(..., warm=)` take a callable each worker runs first: what an app loads once per worker (its data) loads while the app starts, not when the first cell is asked for (#306).
+- An `Engine` resolves the C type strings wgpu's native backend asks cffi for on a background thread from its constructor, until its first canvas starts: cffi spends about 28 ms parsing each the first time, two seconds of a first frame. `python -m benchmarks startup` times the first frame and the first streamed cell after an app's loading time (#306).
+
+### Fixed
+
+- Native `Engine.render_frame()` gives application systems the same live scene access as the desktop loop. `Engine.spawn(..., n=)` returns the batch handle during an offscreen frame, with every entity in `indices` and its own `Tint`.
+- `QuadStreamer` only uses the whole root as fallback for cameras inside its square. `root_fallback=False` prefers local detail when a sparse world has a distant root anchor.
+- A streamed mesh whose geometry was retired draws nothing instead of failing the frame: a cell that leaves the streamer's cache frees its native geometry while the world's `Mesh` row for it can still be in the frame's snapshot, and the instance packer raised `UnknownGeometry`. The row now packs no instance, as the Python renderer draws nothing for it; a relief-map app that flies from the whole island down to street level no longer dies at the scene change.
+- Streaming uploads count every index and ask for a node once: `QuadStreamer` adopts an `index_count` of `indices.size` instead of `len(indices)`, so a two-dimensional triangle list draws all its triangles as the registry already did, and `_plan` removes a node reached by two paths from `wanted` before it is built and uploaded, so the second upload no longer finds the cell's bytes freed.
+- The point-cloud examples run on the native engine: component classes imported before an `Engine` is made are registered while the schema is still open, so `PointCloud` no longer arrives after the first entity is published; a system write larger than one command's row limit is split into disjoint batches, so the 10k-particle gravity step applies; and the HUD labels are updated through an ECS query instead of the Python-only store. Both clips keep the original 10k points, speed LUT and frame-to-frame motion, and `point_cloud_compute` matches the CPU example's displacement and speed.
+- Native desktop transform handles expose `rot` (read and write) as the Python engine's `_TransformProxy` already did, so an app that poses rotation through `handle.transform.rot` no longer sets an ignored attribute; `demos/sun_earth_moon.py` drives its three bodies through `pos`/`rot` instead of reaching into the internal store. A queued joint pose or clip frame for an entity destroyed by `clear_scene` is skipped, as the Python engine does, while a live entity whose mesh is not skinned still raises; the foreground control on `examples/skinning.py` renders its blank rail again.
+- `manifoldx.vehicles`: a light pedal no longer keeps the automatic in first. The shift-up point rises with the pedal squared, from 0.4 of the power peak's rpm to 0.9 with the pedal down (`powertrain.up_rpm`), and the engine brakes only with the pedal under 0.1. Before, a mid-size car at 40 % pedal topped out at 45 km/h in first and at 10 % did not move off; now it reaches 69 km/h in fourth and 21 km/h in second.
+- Per-vertex colours are sRGB, the same convention as a material's `color=`, and the renderer, glTF writer and path tracer decode them to linear light on the way in: a `#c62828` box drawn with `Mesh.with_colors(..., vertex_colors=True)` now matches the same hex as `color=` instead of rendering pale (#292).
+- Interactive `dt` is smoothed (#299): systems in `run()` get a running mean of the recent frame intervals, kept in step with the wall clock (`manifoldx.frame_clock`), instead of the raw start-to-start interval, which under vsync disagrees with the time each image stays on screen and made motion judder. An interval over four times the mean passes through as it is. `Engine(smooth_dt=False)` restores the raw interval; `engine.elapsed` stays on the wall clock.
+- A derived `grille` (`grille=None`) is fitted to the nose's end cap instead of using 94% of the body's half-width: a full-width unit on a narrow nose no longer runs off the face, where the decal was dropped or `_decals` raised "grille misses the front face" (#294).
+- `build_car` no longer raises `IndexError` when `fender_crown > 0` and the solved hood leaves some faces with their outside paint and others with interior trim: each subset now gets its own vertex numbering instead of reusing the full triangle list's (#293).
+- `manifoldx run` no longer drops `__main__` on a save when the launcher is a console script in the project's `.venv` (`uv run manifoldx run -m pkg.mod`). Files under `sys.prefix` are never the app's, so `multiprocessing` with spawn keeps working after a reload (#268).
+
+### Changed
+
+- `QuadStreamer.focus` costs a quarter of what it did while the camera moves (#270): a new refinement pass and a new order only after the camera moves `move` metres (cell / 8 by default) or its view changes; a frame where the selection, the builds and the uploads did not change only carries on the uploads in flight; and a node that falls back walks up a shared, memoised path and is checked only against the levels of the coarser nodes kept for it. In a 1,100-node city, 10 ms a frame became 2.5 ms.
+- ManifoldX now requires CPython 3.14, and the free-threaded build (3.14t) is the supported interpreter: `requires-python` is `>=3.14`, `.python-version` is `3.14t`, and CI runs the suite and both the GIL and the free-threaded tests on it. The 3.14 fixes include compute kernels reading class annotations lazily (`inspect.get_annotations`) and the transpiler skipping the generated dunder members.
+- `Engine.close()` releases the GPU device an engine requested, after doing what a hot reload's detach does. A device passed in with `gpu=` belongs to its owner and stays up. On free-threaded Python an engine left to the collector keeps its device long enough to exhaust GPU memory, so a script that builds many engines should close each one.
+- Reversed-Z depth: the scene's depth buffer is `depth32float`, cleared to 0 and tested with `greater`; `Camera.get_projection_matrix` maps the near plane to depth 1 and the far plane to 0. Two surfaces half a metre apart at 8 km keep their order (with `depth24plus` they merged within about 40 m). Shadow maps keep their own convention.
+- The mesh and shadow passes upload their instances' transforms only when the instance list changed or one of its transforms did: 13.6 ms a pass saved at 100k static instances.
+- The renderer recomputes a model matrix only when its entity's `Transform` changed, whatever wrote it, and the sprite pass uploads its per-instance buffers only when a sprite, its transform, value or radius changed: 100k static sprites cost 18 ms a frame instead of 72 (#243).
+
+### Added
+
+- `manifoldx.vehicles`: vehicles as rigid bodies on ray wheels, with springs, dampers and anti-roll bars, magic-formula tyres with relaxation, an engine, an automatic gearbox, an open differential, brakes and Ackermann steering, impulse contacts against wall segments and the ground, and four driving assists (steering, traction, anti-lock, stability) each with a strength from 0 to 1. Numpy only, vectorised over N vehicles, stepped at a fixed 120 Hz. `car_spec` builds a four-wheeled vehicle from a body's measurements; `examples/vehicle.py` drives one; chapter 17 of the guide explains it.
+- `Car.pose(travel=...)` lifts each wheel by its suspension travel, and `place_car(rotation=...)` takes a quaternion instead of yaw, pitch and roll.
+
+- `@engine.system(parallel=True)`: consecutive systems marked parallel form a group and run at the same time on a frame pool with one thread per core, each with its own command buffer, and the buffers are appended to the frame's in registration order. A system without the flag is a barrier. On a build with the GIL, with `MANIFOLDX_PARALLEL=serial`, or for a group of one system, the group runs one system after another on the calling thread. A parallel system may read and write through its query, `engine.emit` and `engine.destroy`, and the engine calls it makes — `engine.spawn` included — defer into its own command buffer and apply in registration order after the group, as its query writes already do: a deferred spawn returns a valid handle at once and its entity reaches a query on the next frame.
+- `engine.system_split` (seconds per system name, reset each frame) and `engine.group_split` (each group's wall seconds, in run order); the dev channel's `--debug` line adds the five slowest systems and reports the names as `systems name ms ...`. Book chapter 16 and the `parallel_systems` frame benchmark cover the new phase.
+- Pipelined frames are the default in `run()` on the free-threaded build: `Engine(pipelined=None)` pipelines there and runs serially, without a warning, with the GIL; `pipelined=False` opts out.
+- `Engine(..., pipelined=True)`: on the free-threaded build, `run()` draws frame N while one worker thread runs frame N+1's systems, applying their deferred calls on the main thread after the render. The first frame is serial, headless frames (`render_frame`, `_draw_still`, the dev channel's look) are always serial, and a build with the GIL warns once and runs serially. `engine.frame_split` gains `overlap` (the seconds the render and systems ran together). `MANIFOLDX_PIPELINE=check` versions the store's arrays, the registries, the camera and the lights and raises when one changes while the render reads it. Book chapter 16 and the `pipelined` frame benchmark cover it.
+- `streaming.QuadStreamer`: streams a quadtree of cells by screen error, near nodes fine and far nodes coarse, with merge hysteresis; a node not built yet leaves what covers its spot drawn, and nodes beyond the camera's far plane are skipped. Example `examples/quad_streaming.py`, benchmark `frame quadstream`.
+- `place_car(..., pitch=, roll=)`: tilt a placed car about its own axes after the yaw, so it can sit on a slope.
+- `manifoldx asset FILE COMMAND`: run one asset file's stages from the shell (`draw`, `build`, `lint`, `inspect`,
+  `paint`, `render`), with `--json`, `--budget`, `--model`, `--again`, `--max-tris`, `--lod low` and `--out`; exit
+  0 on success, 1 on a finding and 2 on a usage error. `Parts.paint` asks the image model for one albedo per view
+  from a whole-view template, re-asks an answer that keeps under 0.85 of the outline (at most three times), strips
+  the code colours, bleeds the atlas and computes a normal map, recording A-CODE and A-OUTLINE. `save(result,
+  out_dir)` writes `model.glb` (textured when an albedo exists), `albedo.png`, `normal.png` and `report.json`, and
+  `inspect(asset, c, scene, out_dir)` writes `overlay-<view>.png`, `groups.png` and `summary.txt`. `render` runs a
+  toon or photo still through Blender when a `blender` executable is on PATH, from scripts shipped as package
+  data.
+
+- `manifoldx.modeling.bake.bake_projection(car, views, size=2048, materials=None, fallback=None)`: texture a
+  car's atlas by projecting orthographic `left`, `right`, `front`, `rear`, `top` and `bottom` drawings. Every
+  UV-mapped texel is rasterised to its 3D point, normal and material (barycentric fill per triangle, vectorised
+  over texels); each view is registered by fitting the asset's projected silhouette box to the drawing's
+  non-background box, sampled bilinearly, and blended by how squarely the normal faces the view. Only the named
+  materials (by default paint, black, trim, chrome, plate and underbody) are baked, others keep their palette
+  colour, texels no view faces keep a fallback, and the whole atlas is filled from each texel's nearest covered
+  neighbour so mip levels never sample the background. numpy only, no new dependency; a missing `right`
+  mirrors `left`.
+
+- `bake_projection(..., keypoints=None)` registers a view by named parts instead of by its silhouette box:
+  `{view: {landmark: (px, py)}}`, with `px` from the image's left and `py` from its top. `Car.landmarks`
+  names the four wheel centres, the nose and the tail, the middle of the windscreen's and rear window's
+  edges, the roof's highest point and where each door mirror meets the door, as 3D points. Three to five
+  keypoints fit an affine transform by least squares; six or more a regularised thin-plate spline, so a
+  drawing whose parts sit in the wrong place lands each one on the part of the asset it shows. A view
+  without keypoints keeps the box registration. numpy only.
+
+- `manifoldx.modeling.bake.Decal` and `apply_decals(atlas, car, decals)`: lay crisp RGBA details over a flat
+  base paint. A decal names a view, a 3D centre or a `Car.landmarks` name plus an offset, a size in metres in
+  that view's image plane, and optionally the materials it may paint (paint only by default) and a minimum
+  facing (0.3) so it does not wrap round an edge. Its alpha is composited straight and sampled bilinearly onto
+  the texels of those materials that face the view; alpha 0 leaves the atlas untouched, and landmarks are looked
+  up per call so a decal follows a car whose measurements change. numpy only.
+
+- `bake_projection(..., views={})` with a per-material `fallback` now lays a flat base paint, the surface the
+  decals go over; no drawing is projected and every baked material keeps its fallback colour or palette.
+
+- `manifoldx.modeling.assets`, procedural assets from named parameters. First asset: `build_car(CarParams(...))`, a low-poly car lofted from spec-sheet measurements and profile curves, with glass, pillars and doors as face tags, lamps and plates as projected outlines, and doors, hood, hatch and wheels as hinged parts (`Car.pose`, `spawn_car`, `place_car`). Its texture atlas (`ATLAS`) has one island per view of the car (left, right, top, front, rear, wheel, dashboard, seats), so an island is a picture a paint program or an image model reads at a glance; `spawn_car(..., texture=path)` wraps an albedo image laid out that way. A lamp is a shape (layers of flat outlines: housing, lit guides, painted parts, lens), placed by an anchor and turned to face its corner of the car. The grille is a shape (the opening and the lights at its ends; its middle stretches to the grille's length and its ends keep their proportions). A wheel's face is a shape (hub, spokes and ring as solid pieces standing on the dish of the rim, bolts and cap on them), and a door mirror a shape (front view, glass and plan, built as a row of rounded sections and swept back by `mirror_yaw`); The dashboard is a shape (front view and side section: the section is swept across the cabin and cut to the front view's height, leather, trim and vent are laid on it and each screen stands off it as a slab), and the steering wheel a shape, solid, with a picture of its own in the dash island. The defaults are a neutral compact hatchback with the plain parts (`grille_style="bar"`, `wheel="spokes"`, `mirror="box"`, `dash="box"`, `steering="ring"`). A shape is a dict of traced outlines passed in its field; manifoldx ships none. One traced shape of each kind is in `examples/models/car_shapes.py`, which also says how each kind is drawn. A door's inner panel is a shape, fitted to each door and laid on its skin from inside, and the console between the front seats a shape, made solid with its layers on top; each has an island of its own in the atlas (`door`, `console`), and by default they are left out. The steering wheel now leans with its top away from the driver. numpy only. A grille shape may carry `chrome` layers (bars, a frame) besides its dark opening and lit ends. `bed_u` makes a pickup: behind the cab the body is an open bed, a liner tub between rails at `bed_floor`, and the rear end is a tailgate hinged at the floor that folds down (`hatch`).
+
+## [0.10.0] - 2026-11-08
+
+### Added
+
+- **The guide.** `docs/` is a literate book in scriptorium that follows one project, a town
+  plaza, over fourteen chapters. Every block runs against the package when the guide renders,
+  each chapter tangles its program into `docs/examples/`, and rift checks that every public
+  class outside `manifoldx.web` is named in it. `make docs` renders it and `make docs-check`
+  is the gate CI runs on every PR. The README points to it instead of keeping a second guide.
+- **Release pipeline.** A tag publishes only after the whole suite passes on lavapipe from the
+  lockfile, the docs gate passes and the tag matches `pyproject.toml`; the wheel is imported in
+  a clean environment before upload, and the GitHub release carries this changelog's section.
+  CI runs the whole suite on a software Vulkan adapter instead of skipping every render test,
+  and lints the tests.
+
+- **The path tracer in a web page.** `src/manifoldx/trace/web/trace.js` runs `manifoldx.trace`'s
+  WGSL kernels on the page's WebGPU device: `loadGlb(url, {overrides, hide})` reads a .glb as
+  `Scene.from_glb` does, the BVH is built in a worker, `createTracer(scene, {canvas, environment})`
+  refines on a canvas with `start()` and restarts when `setCamera` moves the camera; `image()`,
+  `radiance()` and `denoised()` read the result back. `manifoldx.trace.web.copy_to(dest)` writes
+  the files a site serves. The kernels now bind at most 8 storage buffers per stage (WebGPU's
+  default): the read-only tables share one buffer, and the denoiser's preparation runs in WGSL
+  (`prep.wgsl`) in Python too (#178).
+
+- **A path tracer, `manifoldx.trace`.** `Scene.from_glb(path, overrides)` reads any .glb
+  (node trees, PBR factors, emission, transmission and volume, alpha blend as thin glass,
+  base-colour textures, vertex colours, cameras, `KHR_lights_punctual`, the environment map
+  manifoldx writes). `Tracer(scene, w, h)` builds a binned-SAH BVH in numpy and traces it in
+  WGSL compute: Lambert + GGX, thin and solid dielectrics, emissive triangles, a Preetham sky
+  with a sun disk (`Environment.sky`) or an HDR map, next-event estimation with MIS, Russian
+  roulette. `tracer.step(n)` accumulates samples; `tracer.image()` denoises with an
+  edge-aware à-trous filter and tonemaps to sRGB. `manifoldx trace scene.glb -o out.png`
+  renders from the command line; `python -m benchmarks trace` measures it (#175).
+
+- **export --web: skinned entities and matrices in frame code.** Transpiled code may call
+  `set_joints` on the engine and on entity handles, use `@` on matrices and stacks of them
+  (numpy's broadcasting; float32 summed in numpy's order, so the page matches bit for bit),
+  `np.eye`, nested `np.array`, `np.stack` of any rank and `Camera.project`; the page draws
+  each skinned entity posed, a three.js SkinnedMesh of its own, one draw call each.
+  `examples/web_crowd.py` gains a walking figure (#140).
+
+- **A Joystick widget.** `manifoldx.gui.Joystick(name=...)`: a drag gives a value in the unit
+  disc, y up, emitting `gui:joystick:<name>:change`; release returns it to (0, 0) (#140).
+
+- **export --web: the entity store in the page.** The export writes the store's arrays as
+  `ecs.bin` and their layouts in `state.json`; the page keeps them in a `Store` with the
+  desktop's slot rules and its flush after the systems. Transpiled systems use their
+  component queries (`q[Velocity].v += GRAVITY * dt`, `len(q)`, `for i in q`), with the
+  desktop's field-view semantics; `engine.spawn(..., n=)` from geometries and materials the
+  export saw and `engine.destroy(...)`; entity handles (`h.transform.pos`, `.rot`, `.scale`,
+  `h.set_material`, `h.destroy`) and `Transform.rotation(x, y, z)`. The array subset covers
+  rank-1 and rank-2 float32, float64, int32 and bool arrays with numpy's dtype, broadcasting
+  and rounding rules: `+ - * /`, comparisons, `& |`, `**` by 2, 0.5 and -1, masks and index
+  arrays, `np.sin cos exp sqrt floor clip minimum maximum where sum mean min max argmin
+  argmax stack column_stack linalg.norm`. The trace carries the store, and the Python replay
+  flushes after the systems (#140). Know-how: `know-how/web-export.md`, "Entities in the
+  page".
+- **export --web: one instanced mesh per batch.** Under `--web`, `scene.glb` is a library of
+  geometries and materials by id with no entity nodes (`export_engine(..., library=True)`);
+  the page draws one `InstancedMesh` per (geometry, material) from the store and rebuilds the
+  batches when the store's membership moves, so a frame draws one call per non-empty batch.
+- **`_FieldView[:, j]`**, a one-column view of a query field on the desktop:
+  `engine.destroy(q[Transform].pos[:, 1] < -10.0)` destroys the entities below -10.
+- **export --web: events in the page.** `engine.emit` and `@engine.on` handlers run in the page
+  and in both replays in the desktop's order: the `frame` event first, then what was emitted
+  since the last delivery, then the frame's own events; an emit waits for the next frame. The
+  seven input events (`key_down`, `key_up`, `pointer_down`, `pointer_up`, `pointer_move`,
+  `wheel`, `resize`) reach handlers with the desktop's payload fields, `pointer_id` included.
+  `engine.elapsed` and the `frame` event's `{"dt", "elapsed", "frame"}`. A handler of an app's
+  own event annotates its payload (`def on_ping(p: dict)`). Replay frames gain `events` and
+  `clock`, and the trace the names delivered each frame (#140).
+- **export --web: `time.time()` in frame code** reads the frame's clock, which the page takes
+  once per frame and never lets run backwards (#140).
+- **export --web: `random.Random` in frame code**, made and seeded at setup: `random`,
+  `uniform`, `randrange`, `randint`, `choice` and `getrandbits` (up to 53 bits) draw bit for bit
+  as CPython's MT19937, and the module functions of the same names use the module's generator
+  (#140).
+- **export --web: `Button`, `Slider`, `Toggle`, `Joystick` and `Image` in the page.** HTML
+  elements drawn from the widgets' styles, with ARIA roles and `touch-action: none`; the page
+  records which widget each pointer event went to, and the desktop's widget code runs in the
+  Python replay and its port in the page, so values, latches and events agree. A Slider and a
+  Joystick keep their pointer, one per finger. A pointer down on the GUI is also a click, and
+  `engine.gui.pointer_over_gui` comes from the widgets an event hit, as on the desktop (#140).
+- **export --web: a host page talks to the export.** A page that frames it posts
+  `{mx: "emit", name, payload}` into the app's next frame, and gets every event the app or its
+  widgets emit back as the same message and as the `mx:emit` DOM event. An agent's
+  `manifoldx emit` under `run --web` is recorded in the tab's frames too (#140).
+- **`examples/web_crowd.py`**: boxes spawned by Space, drifting by a query system, destroyed
+  when they fall, picked and painted gold; a controls panel with a Button that throws a wave,
+  a gravity Slider, a spin Toggle, a wind Joystick and a compass Image, a handler per event,
+  `random.Random` and the clock. It replays with no mismatch in Node and in Chromium, under the
+  mouse and under two fingers.
+- **`benchmarks` suite `web`**, case `web-crowd`: the exported page's work per frame in
+  headless Chromium for 1,000 and 10,000 boxes, and its draw calls.
+
+- **`manifoldx run --web [-m module | app.py] [--port N]`: the dev loop in a browser tab.**
+  It serves the app's page on 127.0.0.1 (the app at `/`, the dev page at `/dev`), and on
+  every save reruns setup in Python, exports again and pushes the new version over
+  Server-Sent Events; the tab loads the new modules and snapshot in place, without a page
+  reload. `engine.state` survives as plain data sent back from the tab (keys holding app
+  objects, handles or functions keep Python's value), the three.js scene is kept when its
+  hash is unchanged, and the pointer lock and held keys survive. The tab freezes while the
+  reload builds, and a tab opened later gets a rebuild with the last state any tab sent.
+  Versions live under `.manifoldx/web/` beside static files written once; the glb is written
+  only when its hash is new. Each reload logs its time by phase. `--debug` is refused.
+  `manifoldx.web.export.build_export` builds an export in memory, which `export --web` and
+  `run --web` both write (#140).
+
+- **The dev overlay of `run --web`.** A status line at the bottom right says `v3 · live`,
+  `v4 · reloading`, `v3 · reload failed, running v3`, `v3 · paused until the next edit` or
+  `v3 · dev server gone, retrying`; an edit that fails to load or transpile keeps the
+  running version and shows its Python file and line, and an exception in a frame pauses
+  the tab until the next save, as on the desktop (#140).
+
+- **`manifoldx look`, `state`, `set`, `emit`, `events` and `log` against the tab.** Under
+  `run --web` the dev server forwards them to the tab that connected last: `look` is the
+  WebGL frame with the HTML GUI painted over it, `emit` fires the app's handlers at the
+  start of the tab's next frame, and the log takes the tab's console warnings and errors as
+  `tab: ` lines. With no tab open they answer 503; `events` answers from Python and
+  `metrics` does not exist under `--web` (#140).
+
+- **`engine.log(text)` in the web subset.** Frame code may log: under `run --web` the line
+  reaches the dev server's log, an exported page drops it, and a replay in Node collects it
+  in `engine.lines`. The runtime's record of engine calls is now `engine.calls`; the trace's
+  JSON key stays `log` (#140).
+
+- **`manifoldx export --web` writes a browser page.** Serve the folder over HTTP and open
+  `index.html`: the app's systems run every animation frame on the browser's input, built
+  into the replay's frame form (releases, pointer position, wheel and modifiers included),
+  three.js draws `scene.glb` with the desktop's calibration (the sky environment at 1.45,
+  BasicMaterial and PhongMaterial under the desktop's fixed light), and `engine.gui` is
+  HTML (`Panel`, `Text`, `ValueDisplay`, nine anchors; `Button`, `Slider`, `Toggle` and
+  `Image` fail the export). `capture_pointer` is pointer lock, requested at a user gesture,
+  refused after a touch; losing the lock gives the app an Escape. A JS error stops the page
+  and names the Python file and line from the source maps; a progress bar follows the
+  scene's download. Transpiled code may read `engine.gui.pointer_over_gui` and
+  `engine.camera.fov`. Tests in headless Chromium replay `examples/web_walk.py` against
+  Python and compare the page's frame with the desktop's by mean colour; they need the new
+  `browser` dependency group (Playwright) and run in their own CI job (#140).
+
+- **three.js 0.186.1, vendored in `manifoldx/web/vendor/three/`.** The published ES
+  modules and the GLTFLoader with its two utils, unchanged, under the npm integrity hash
+  that `SOURCE` records with the upgrade steps (#140).
+
+- **`manifoldx export --web [-m module | app.py] OUTDIR`: the app's per-frame Python,
+  transpiled to JavaScript, with the state its setup left.** The app runs its setup in
+  Python (startup handlers included); its systems, event handlers and ValueDisplay getters,
+  and what they reach through types, become ES modules with source maps to the `.py` lines.
+  The folder also holds the runtime, `state.json` (the reached objects and `engine.state`),
+  `scene.glb` and `report.json` (roots, transpiled and setup functions, state left out).
+  Code outside the subset fails with its file, line and root, and nothing is written. The
+  folder also runs in Node. `know-how/web-export.md` says how (#140).
+
+- **`manifoldx.web`: transpiler, snapshot, headless runtime and replay.** `transpile_app`
+  and its typing from annotations, live objects and call sites; `snapshot` of reached
+  state; `js/pyrt.js` and `js/manifoldx.js` (input, camera, `set_material` and
+  `capture_pointer` without a renderer); and `manifoldx.web.replay`, which runs one script
+  of input frames through the app in Python and through its export in Node and reports the
+  first frame where they differ (`replay_python`, `replay_node`, `compare`) (#140).
+
+- **`examples/web_walk.py`: walk, pick boxes and name them in a GUI panel.** The app the
+  replay test exports and replays for 600 scripted frames (#140).
+
+- **`engine.set_material(entity, material)`: switch an entity's material by handle or
+  index.** Raises ValueError for a dead entity. With `engine.input.capture_pointer`, it is
+  the engine API the web runtime implements for picking and mouse look (#140).
+
+- **glTF export: entity and material ids, and unused materials.** Each node's extras carry
+  `"mx": {"entity", "material"}` next to the app's own extras; the scene's extras map every
+  registered material id to its glTF material under `"mx_materials"`, and materials no
+  entity uses yet (a selection highlight) are written too (#140).
 
 - **`engine.set_joints(indices, matrices)`: pose a crowd of skinned entities in one
   call.** `matrices` is (N, J, 4, 4), one pose per index, with the same rule and checks as
@@ -142,169 +448,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`examples/stream_walk.py`** walks a camera across 50 km of streamed noise terrain and
   fails if any frame takes more than twice the median (#85).
 
-### Changed
-
-- **Key names no longer depend on Shift, and Space is `"Space"`.** A letter pressed with
-  Shift held arrived as `"W"`, so `is_pressed("w")` was false while sprinting. Letters are
-  now lowercase on `KeyEvent.key` and in the polling state, and the space bar, which
-  rendercanvas reports as `" "`, is `"Space"`; `is_pressed(" ")` still works. Code that
-  compared `KeyEvent.key` with an uppercase letter or with `" "` needs the new name (#18, #73).
-
-- **`render_to_texture` views skip the world's fog unless `fog=True`, and `background`
-  is sRGB** (a hex string or an RGB/RGBA tuple, like GUI colours; an RGB tuple used to
-  fail inside wgpu). Fog grows with distance from the camera, so a minimap camera high
-  over the ground came out pale.
-
-- **GUI colours are sRGB, so a hex shows as itself.** `bg`, `border_color`, `fg` and
-  `tint` are decoded from sRGB like material colours and SVG fills; before, a hex was
-  drawn as linear light and showed lighter (`#808080` came out as about `#bcbcbc`).
-  Every GUI looks darker and truer. `engine.gui.exact_colors = False` keeps the old look.
-
-- **The GUI draws in the widget tree's order.** Rects, images and text interleave by
-  root panel and child order, so a later panel covers an earlier one's text and images.
-  Text used to be drawn above every panel.
-- **A textured `StandardMaterial` honours the albedo map's alpha.** Texels under 0.5
-  alpha are cut out, and with `opacity < 1` the rest blends by its alpha. A texture with
-  an alpha channel that rendered opaque before now shows its holes; opaque textures are
-  unchanged. Shadows are still cast by the whole mesh.
-
-- **Shadows fade out over the outer 15% of the shadow map** instead of stopping at its edge,
-  so the edge of what the map covers never shows on screen as a line.
-
-### Performance
-
-- **`load_obj` and the HDR decoder no longer run Python per line or per byte** (#117):
-  a file whose faces are all triangles of one form is parsed with numpy in one pass over
-  its bytes and deduplicated on one int64 key; quads, n-gons, mixed forms and indented
-  lines still go to the line parser, with the same output and error messages. The RGBE
-  decoder appends runs to one bytearray per scanline and scales by a lookup table, with
-  the same floats. A 300k-triangle v/vt/vn OBJ loads in 0.99 s instead of 4.05 s, and a
-  2048x1024 HDR decodes in 136 ms instead of 829 ms.
-
-- **The mesh pass reuses its bind groups and uploads a material's uniform only when it
-  changed** (#113): bind groups are cached per material and rebuilt when a bound buffer
-  grows or a texture is swapped, the shadow-map one when its view changes, and each
-  material's uniform row is built once per frame (`get_data(1)`, not one row per
-  instance) and written only when its bytes differ. The sprite, label and axis passes
-  also build one row. A frame of 5000 entities with a geometry each drops from 2040 ms
-  to 421 ms; 100k vertex-coloured instances from 212 ms to 153 ms.
-
-- **Compute dispatches move only the slots ever used, not `max_entities` rows** (#114):
-  `EntityStore` tracks a high-water mark, one past the highest slot ever spawned into, and
-  `ComputeRunner` uploads and reads back only the rows below it. Kernel results are
-  unchanged. With 1000 live entities and one kernel reading and writing `Transform` and a
-  3-float component, a dispatch at `max_entities=1_000_000` drops from 189 ms to 3.2 ms.
-
-- **`modeling` operators on large meshes avoid `np.unique(axis=0)` and `np.add.at`**
-  (#116): `Mesh.adjacency()`, `subdivide` and `decimate` dedup edge and cell rows through
-  one int64 key and a 1-D `np.unique`; `smooth`, Loop subdivision and `decimate` sum with
-  one `np.bincount` per axis. Outputs are unchanged. On a 327 680-face icosphere,
-  `adjacency()` drops from about 4.0 s to 1.2 s, `subdivide(1)` from 2.2 s to 0.26 s,
-  `decimate(64)` from 0.30 s to 0.06 s and one `smooth` iteration from 189 ms to 97 ms.
-
-- **System field access no longer copies the component or indexes with `np.ix_`**
-  (#118): `q[Comp].field` skips a fancy-indexed copy of the whole component that was
-  never used, and field reads, writes and the deferred write in `CommandBuffer` index
-  with `arr[indices, a:b]`. A system doing `q[Transform].position += c` plus the command
-  flush drops from about 13-16 ms to 8.5 ms at 100k entities.
-
-- **Model matrices are computed once per frame, and the sun's auto-fit shadow bounds
-  once per frame from the matrix columns** (#112). Every pass marked all transforms dirty
-  before reading them, so each frame recomputed every matrix 2 times, 4 with sun shadows;
-  now `RenderPipeline.run` recomputes them and the passes until `end_frame` reuse them.
-  The bounds take a mesh's box under its affine model matrix as `centre ± |R|·half`
-  instead of multiplying 8 corners per instance (skinned geometry keeps its per-joint
-  boxes). Reads outside a frame still recompute. On a 4-CPU machine without a GPU, a
-  frame of 100k static meshes with shadows drops from about 450 ms to 190-230 ms.
-
-- **`EntityStore.spawn` assigns slots in one vectorised step** (#107): free list first,
-  then the lowest dead slots via `np.flatnonzero`, instead of scanning the alive mask
-  once per entity. `spawn(200_000)` drops from about 60 s to 0.03 s. Running out of
-  slots now raises before any slot is taken, and the error names
-  `Engine(max_entities=...)`.
-
-- **The scene pass routes entities without a per-entity Python loop** (#111). Axis,
-  label, volume, sprite or mesh depends only on the material, so each distinct material is
-  classified once and entities are grouped by sorting; the passes take index arrays.
-  Frustum culling now runs only on entities with geometry (it tested every point sprite
-  and kept them all), and the id pass of `render_frame` builds its mesh mask per material.
-  On a 4-CPU machine without a GPU, a frame of 100k point sprites drops from about 450 ms
-  to 110 ms, of 100k static meshes from about 550-730 ms to 170-240 ms, and an id pass
-  over 100k meshes from about 1.1 s to 0.65 s.
-
-- **`Camera.get_view_matrix` uses plain float arithmetic** instead of `np.cross` on
-  3-vectors, which cost more than the math; the renderer asks for it several times a
-  frame.
-
-- **Frustum culling looks up bounds once per geometry and material, not per instance,
-  and the scene pass skips culled meshes before its per-entity loop** (when no axis,
-  label or volume entities exist). A camera that sees a corner of a large scene, such
-  as a render_to_texture view, no longer walks every entity in Python.
-
-- **The Streamer uploads the ready ring hidden, a few MB a frame.** Its worker also packs
-  each cell's vertices (`resources.pack_vertices`, shared with `create_buffers`), and the
-  frame copies at most `upload_bytes_per_frame` (2 MB by default) of them to the GPU,
-  nearest cell first, so a cell that comes into view is already on the GPU and drawing it
-  builds nothing on the frame. Cells keep their buffers until they leave `ready_radius`
-  (`EntityHandle.destroy(free_geometry=False)`). Cells drawn before the engine has a device
-  still get their buffers from the render pass. A 24 MB cell no longer stalls the frame
-  where it first draws.
-- **Mesh pipelines are keyed by vertex layout, not by geometry.** Every new geometry
-  compiled its own pipeline, about 50 ms and 2.9 MB each on a software renderer. Meshes
-  with the same layout and material now share one, so 1,000 new meshes went from about
-  50 s to 0.7 s, with flat memory (#85).
-
-### Fixed
-
-- **`engine.input.viewport_size` is right from the first frame.** It read (0, 0) until a
-  resize event, which a window that is never resized does not send (#17).
-
-## [0.10.0] - 2026-10-15
-
-### Performance
-
-- **Interactive windows are no longer held to 30 fps.** rendercanvas caps a canvas at
-  `max_fps=30` unless told otherwise, and the desktop canvas never told it. `Engine` and
-  `backends.get_desktop_canvas` take `max_fps` (default 240), so vsync sets the pace: a
-  light scene went from 29 fps to the display's 60 (#75).
-- **GUI text is measured once per string and size.** The painter and the gui pass measure
-  every `Text` widget every frame, and `LabelTextureAtlas.measure_string` opened the font
-  file each time. The measurement and the font are now cached. A scene with ~70 labels
-  spent ~19 ms a frame there and went from ~25 fps to ~56 fps (#75).
-- **`Mesh.recompute_normals` is 2-5x faster.** It scatters face normals with one
-  `np.bincount` per axis instead of `np.add.at`, gathers each corner once and takes the
-  cross product by columns. The normals match the old ones to 1e-6. A mesh posed on the
-  CPU every frame pays this cost once per frame.
-- **IBL precompute: about 3.5x faster, and cached on disk.** The prefiltered chain's mip 0
-  is roughness 0, a mirror, so it is now the radiance cube itself instead of 50 M GGX
-  samples (about 70% of the work). The result is also cached in
-  `$MANIFOLDX_CACHE_DIR/ibl/` (default `~/.cache/manifoldx/ibl/`), keyed by a hash of the
-  radiance data and the precompute parameters, so a second run with the same environment
-  skips it. A gradient sky: about 23 s to 6.5 s cold; uh-twin's first frame 26.6 s to
-  11.7 s cold, 4.1 s warm. Tests point the cache at a temporary directory (#25).
-
-### Changed
-
-- **`startup` fires on `run()`'s first frame, inside the running loop**, instead of before
-  the loop starts. Sync handlers still run before anything is drawn; async handlers now
-  run on the loop that `run()` drives, between frames. Before, they were scheduled on the
-  engine's private loop, which nothing pumps while the window is open, so they never ran
-  (#28).
-- **The environment's precompute no longer blocks the window.** It runs on the background
-  worker, started by the first frame that needs it; until it is done the scene draws
-  without the environment's light and a centred spinner reads "loading lighting...", so
-  the window keeps answering instead of showing "not responding". `render_frame` and
-  `render` wait for it, so offline frames always carry the full lighting. Measured with a
-  gradient sky: 5,589 frames drawn during a 26.5 s precompute, median 4 ms (#25).
-
-### Known limitations
-
-- **glTF export writes a skinned entity in its rest pose.** `Engine.export_gltf` writes the
-  geometry's rest positions and no joints or skin, and its report does not mention it (#79).
-- **IBL skybox: first-frame device lockup on NVIDIA Quadro M2000M / Vulkan** — enabling `env.show_skybox = True` on the *very first* presented frame deadlocks the device (the frame's submit never completes) on this GPU/driver (580.159.03). It is a driver first-frame-init lockup, not a code defect: depth format (`depth24plus` everywhere), depth config, bind group, and pipeline layout are all correct, and the pass renders perfectly once *any* prior frame has been presented — a constant-colour skybox renders, and the mesh IBL path samples the same cube fine. The skybox therefore stays **default-OFF**; `examples/ibl_demo.py` is unaffected because it only toggles the skybox via the `S` key after startup (post-first-frame). The only broken usage is scripting `show_skybox = True` before the first present. No warm-up-frame workaround was added (would mask an old-GPU driver quirk in the shared render loop). Investigation + evidence table: `.knowledge/analysis/2026-07-05-ibl-v1-design.md` (§ "Known limitation: first-frame device lockup").
-
-### Features
-
 - **Rigid GPU skinning in the mesh pass.** `modeling.Mesh(joints=)` gives each vertex a
   joint index (`(N,)` non-negative ints below `manifoldx.MAX_JOINTS = 32`), and
   `to_geometry()["joints"]` carries it as uint32. On an entity spawned from such a
@@ -398,12 +541,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `demos/planet_dive.py` now uses all three plus a swept sun (day→dusk→night), and a `starfield` backdrop.
 - **`AtmosphereMaterial` + planet-dive demo.** A new unlit **fresnel rim-glow** material (`pipeline_subtype == "glow"`) renders an atmosphere-halo shell; the renderer gained a small "glow" pipeline branch (alpha blend, depth-write off, no cull) following the label/volume/gui blended-pass precedent. `demos/planet_dive.py`: fly from orbit to the surface of a procedural planet — signed terrain displaces an icosphere into continents + ocean basins (biome-colored), a glossy ocean sphere fills the basins, the atmosphere shell gives the limb halo from space, and a frame-paced descent drives fog + background from space-black to sky-blue. The planet mesh is generated once in a worker process (`submit_process`). First Tier-1 slice of the planet arc (design: `.knowledge/analysis/2026-07-28-planet-dive-slice-design.md`); next is GPU field evaluation for near-surface detail.
 
-### Changed
-
-- **Examples reorganized into `examples/` (focused) + `demos/` (show-off).** `examples/` files each demonstrate one feature with minimal code (documentation), named by the feature (`pbr.py`, `shadows.py`, `fields.py`, `booleans.py`, `ffd.py`, `color_by.py`, `topology.py`, `deformers.py`, `textures.py`, `gui.py`, `volume.py`, `point_cloud.py`, `axes.py`, `spotlight.py`, `ibl.py` — dropping the `*_demo` suffix). Multi-system, game-like/sim-like showcases moved to a new `demos/` folder (`terrain_stream.py`, `labyrinth_fps.py`, `sun_earth_moon.py`, `smoke.py`). Each folder has a `README.md`; the long-term demo roadmap (Sebastian Lague-inspired) is at `.knowledge/analysis/2026-07-28-demo-roadmap-lague-inspired.md`. Removed the superseded naive `modeling_ridge_flyby.py` (replaced by `demos/terrain_stream.py`).
-
-### Features
-
 - **Geometric modeling v1 (foundation + deformers)** — new `manifoldx.modeling` subpackage: a host-side, numpy-first procedural geometry layer that builds and transforms meshes in code and bakes to the existing geometry dict — no renderer or ECS changes. Core is the immutable `modeling.Mesh` value type (`positions (N,3)` / `faces (M,3)` triangles / lazy `normals` / optional `uvs`) with area-weighted `recompute_normals()`, `with_positions()`, and the single integration seam `to_geometry()` ↔ `from_geometry()` (`modeling.Mesh` is namespaced and never re-exported at top level, so the ECS `Mesh` component keeps that name). Primitives `icosphere` (subdivided icosahedron) / `box` / `plane` / `cylinder` / `torus` generate a `Mesh`. Seeded, deterministic noise fields `noise.perlin` and `noise.fbm` (permutation-table gradient noise; `_resolve_rng`-compatible seeding, same seed ⇒ identical output) drive displacement. Four deformers compose fluently as `Mesh -> Mesh` methods: `displace(field, amount, along="normal"|vector)`, `twist(angle, axis)`, `bend(angle, axis, along)`, `taper(factor, axis)`, each recomputing normals. **Batch 2 — programmatic sculpt brushes:** a radial `Falloff` region model (`smooth`/`linear`/`constant` profiles), cached one-ring vertex `adjacency` (CSR), and the brushes `draw` (along region normal), `inflate` (per-vertex normal), `pinch` (toward center), `flatten` (project region to its best-fit plane), and `smooth` (Laplacian relaxation, global or local via a falloff gate) — all `Mesh -> Mesh`, no viewport. Demo `examples/modeling_asteroid.py` builds a procedural asteroid — `icosphere(4).displace(fbm).twist(...).taper(...).smooth(...)` — PBR-lit and rotating (renders to MP4 via `--render`). **Batch 3 — topology:** `subdivide(iterations, scheme="midpoint"|"loop")` (midpoint linear + Loop smooth subdivision with shared edge vertices), `extrude(face_mask, distance)` (raise a face region along vertex normals with stitched side walls), and `decimate(grid)` (grid vertex-clustering; QEM deferred). `recompute_normals` now gives degenerate/fold vertices a fallback direction so every normal is unit-length. Second demo `examples/modeling_topology.py`: a shadow-casting sun over a gallery of three orbiting, spinning procedural forms — a Loop-subdivided noise blob, an icosphere with an extruded crystal facet, and a decimated low-poly asteroid. **Batch 4 — booleans (CSG):** `union`/`difference`/`intersection` on `Mesh` values via a pure-numpy BSP-tree algorithm (faithful port of the classic Naylor-Amanatides-Thibault / csg.js approach — reimplemented, no vendored `manifold3d`), plus a `translate` convenience. Latent inward winding in the `box` and `torus` primitives was fixed (now CCW-from-outside / outward normals), required for correct CSG orientation. Third demo `examples/modeling_boolean.py`: a shadow-casting sun over three orbiting, spinning CSG solids — a rounded die (box ∩ sphere), a square-drilled ball (sphere − bar), and a fused two-sphere bond (∪). The Manifold-style exact-predicate kernel remains the deferred robustness tier. Design: `.knowledge/analysis/2026-07-28-modeling-booleans-v1-design.md`. This completes geometric-modeling v1 (batches 0-4).
 - **Free-form deformation (FFD).** New `manifoldx.modeling.FFD` (and `Mesh.ffd(resolution)`): a Bezier control lattice embedding a mesh over its bounding box. Move the `(I, J, K, 3)` `points` array, call `apply()` to get the warped `Mesh`; an unmoved lattice reproduces the original exactly. Demo `examples/modeling_ffd.py` oscillates the lattice per frame and writes the deformed vertices straight into the live GPU vertex buffer (FFD preserves vertex count), producing a real-time breathing mesh whose cast shadow warps with it — the first example of animated *geometry* (not just transforms) in the repo.
 - **Composable field algebra (`manifoldx.modeling.fields` + `Field`).** A scalar field is a callable `(points (K,3)) -> (K,)`; the new `Field` type wraps it with operator overloading (`+ - * /`, unary `-`, scalar coercion) and combinators (`mix`, `minimum`/`maximum`, `clamp`, `remap`, `abs`, `power`, `scale`/`bias`, and domain-warp `warp(amount, fx, fy, fz)`) so developers compose their own terrain/deformation fields from primitives — no opinionated terrain generator. Sources: `perlin`/`fbm` (moved here from `noise`, now returning `Field`; `noise` is a back-compat shim), `ridged` (mountain ridges), `billow` (dunes), `worley` (cellular/Voronoi, `f1` or `f2f1` for cracks), `constant`, `coord` (axis ramps/masks), `distance` (radial/island masks). Because a `Field` is callable, `Mesh.displace(field)` consumes it unchanged. Demo `examples/modeling_fields.py`: a developer-composed terrain (ridged + fbm, domain-warped, island-masked) displacing a plane, lit + shadowed. First of four composable-primitive sub-projects for PCG (fields → colour → curves/sweep → scatter). Design: `.knowledge/analysis/2026-07-28-modeling-fields-v1-design.md`.
@@ -430,7 +567,268 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **GUI v1** — in-engine retained-mode GUI for sim controls + HUD readouts. New `manifoldx.gui` package: `Panel`, `Text`, `ValueDisplay`, `Button`, `Slider`, `Toggle`; stack + flex layout; theme + named-class styling with per-widget overrides. Rendering via a new `gui` render pass at the end of the order, using `RectMaterial` (WGSL signed-distance rounded rect) for backgrounds and the existing `LabelTextureAtlas` for glyphs (no new font dependency). Interaction via `_GuiBridge` — subscribes to pointer events on the bus, hit-tests the widget tree top-down, dispatches per-widget state mutations, and exposes `engine.gui.pointer_over_gui` for cooperative consume by user systems. Slider supports drag capture and emits `:change` continuously plus `:commit` on pointer-up. Example at `examples/gui_demo.py`.
 
-### Fixes
+### Changed
+
+- **glTF export writes a skinned entity posed.** `Engine.export_gltf` writes a skinned entity
+  with its joints and its current pose: `JOINTS_0` and `WEIGHTS_0` on its mesh, a skin with
+  identity inverse binds, and one joint node per joint under a node carrying the entity's
+  `Transform`. Viewers that ignored the joints now pose the figure, and the file holds one
+  more node per joint and per skinned entity. Lifts the 0.10.0 known limitation (#82).
+
+- **A pointer capture per pointer.** `PointerEvent.pointer_id` is new, always 0 on the desktop;
+  the GUI keeps one pointer capture per pointer, so a pointer going down no longer ends another
+  pointer's drag on a Slider or a Joystick (#140).
+- **The arrow keys step a clicked Slider.** After a pointer goes down on a Slider, the arrow keys
+  step it by a twentieth of its range (Left and Down lower it, Right and Up raise it), emitting
+  change and commit, until a pointer goes down outside every widget. An app that steers with the
+  arrow keys and has a Slider sees the Slider move too once the user has clicked it (#140).
+
+- **A query returns only the entities that have its components.** A system's query returns
+  only the alive entities that have every component it names, as its docstring said; before,
+  it returned every alive entity. An app whose query names a component some entities lack no
+  longer writes their rows, and `len(query)` counts only the matching entities (#140).
+  `examples/point_cloud.py` kept its velocities per store slot, star included; they are now
+  per query row.
+
+- **Key names no longer depend on Shift, and Space is `"Space"`.** A letter pressed with
+  Shift held arrived as `"W"`, so `is_pressed("w")` was false while sprinting. Letters are
+  now lowercase on `KeyEvent.key` and in the polling state, and the space bar, which
+  rendercanvas reports as `" "`, is `"Space"`; `is_pressed(" ")` still works. Code that
+  compared `KeyEvent.key` with an uppercase letter or with `" "` needs the new name (#18, #73).
+
+- **`render_to_texture` views skip the world's fog unless `fog=True`, and `background`
+  is sRGB** (a hex string or an RGB/RGBA tuple, like GUI colours; an RGB tuple used to
+  fail inside wgpu). Fog grows with distance from the camera, so a minimap camera high
+  over the ground came out pale.
+
+- **GUI colours are sRGB, so a hex shows as itself.** `bg`, `border_color`, `fg` and
+  `tint` are decoded from sRGB like material colours and SVG fills; before, a hex was
+  drawn as linear light and showed lighter (`#808080` came out as about `#bcbcbc`).
+  Every GUI looks darker and truer. `engine.gui.exact_colors = False` keeps the old look.
+
+- **The GUI draws in the widget tree's order.** Rects, images and text interleave by
+  root panel and child order, so a later panel covers an earlier one's text and images.
+  Text used to be drawn above every panel.
+- **A textured `StandardMaterial` honours the albedo map's alpha.** Texels under 0.5
+  alpha are cut out, and with `opacity < 1` the rest blends by its alpha. A texture with
+  an alpha channel that rendered opaque before now shows its holes; opaque textures are
+  unchanged. Shadows are still cast by the whole mesh.
+
+- **Shadows fade out over the outer 15% of the shadow map** instead of stopping at its edge,
+  so the edge of what the map covers never shows on screen as a line.
+
+- **`startup` fires on `run()`'s first frame, inside the running loop**, instead of before
+  the loop starts. Sync handlers still run before anything is drawn; async handlers now
+  run on the loop that `run()` drives, between frames. Before, they were scheduled on the
+  engine's private loop, which nothing pumps while the window is open, so they never ran
+  (#28).
+- **The environment's precompute no longer blocks the window.** It runs on the background
+  worker, started by the first frame that needs it; until it is done the scene draws
+  without the environment's light and a centred spinner reads "loading lighting...", so
+  the window keeps answering instead of showing "not responding". `render_frame` and
+  `render` wait for it, so offline frames always carry the full lighting. Measured with a
+  gradient sky: 5,589 frames drawn during a 26.5 s precompute, median 4 ms (#25).
+
+- **Examples reorganized into `examples/` (focused) + `demos/` (show-off).** `examples/` files each demonstrate one feature with minimal code (documentation), named by the feature (`pbr.py`, `shadows.py`, `fields.py`, `booleans.py`, `ffd.py`, `color_by.py`, `topology.py`, `deformers.py`, `textures.py`, `gui.py`, `volume.py`, `point_cloud.py`, `axes.py`, `spotlight.py`, `ibl.py` — dropping the `*_demo` suffix). Multi-system, game-like/sim-like showcases moved to a new `demos/` folder (`terrain_stream.py`, `labyrinth_fps.py`, `sun_earth_moon.py`, `smoke.py`). Each folder has a `README.md`; the long-term demo roadmap (Sebastian Lague-inspired) is at `.knowledge/analysis/2026-07-28-demo-roadmap-lague-inspired.md`. Removed the superseded naive `modeling_ridge_flyby.py` (replaced by `demos/terrain_stream.py`).
+
+### Performance
+
+- **`load_obj` and the HDR decoder no longer run Python per line or per byte** (#117):
+  a file whose faces are all triangles of one form is parsed with numpy in one pass over
+  its bytes and deduplicated on one int64 key; quads, n-gons, mixed forms and indented
+  lines still go to the line parser, with the same output and error messages. The RGBE
+  decoder appends runs to one bytearray per scanline and scales by a lookup table, with
+  the same floats. A 300k-triangle v/vt/vn OBJ loads in 0.99 s instead of 4.05 s, and a
+  2048x1024 HDR decodes in 136 ms instead of 829 ms.
+
+- **The mesh pass reuses its bind groups and uploads a material's uniform only when it
+  changed** (#113): bind groups are cached per material and rebuilt when a bound buffer
+  grows or a texture is swapped, the shadow-map one when its view changes, and each
+  material's uniform row is built once per frame (`get_data(1)`, not one row per
+  instance) and written only when its bytes differ. The sprite, label and axis passes
+  also build one row. A frame of 5000 entities with a geometry each drops from 2040 ms
+  to 421 ms; 100k vertex-coloured instances from 212 ms to 153 ms.
+
+- **Compute dispatches move only the slots ever used, not `max_entities` rows** (#114):
+  `EntityStore` tracks a high-water mark, one past the highest slot ever spawned into, and
+  `ComputeRunner` uploads and reads back only the rows below it. Kernel results are
+  unchanged. With 1000 live entities and one kernel reading and writing `Transform` and a
+  3-float component, a dispatch at `max_entities=1_000_000` drops from 189 ms to 3.2 ms.
+
+- **`modeling` operators on large meshes avoid `np.unique(axis=0)` and `np.add.at`**
+  (#116): `Mesh.adjacency()`, `subdivide` and `decimate` dedup edge and cell rows through
+  one int64 key and a 1-D `np.unique`; `smooth`, Loop subdivision and `decimate` sum with
+  one `np.bincount` per axis. Outputs are unchanged. On a 327 680-face icosphere,
+  `adjacency()` drops from about 4.0 s to 1.2 s, `subdivide(1)` from 2.2 s to 0.26 s,
+  `decimate(64)` from 0.30 s to 0.06 s and one `smooth` iteration from 189 ms to 97 ms.
+
+- **System field access no longer copies the component or indexes with `np.ix_`**
+  (#118): `q[Comp].field` skips a fancy-indexed copy of the whole component that was
+  never used, and field reads, writes and the deferred write in `CommandBuffer` index
+  with `arr[indices, a:b]`. A system doing `q[Transform].position += c` plus the command
+  flush drops from about 13-16 ms to 8.5 ms at 100k entities.
+
+- **Model matrices are computed once per frame, and the sun's auto-fit shadow bounds
+  once per frame from the matrix columns** (#112). Every pass marked all transforms dirty
+  before reading them, so each frame recomputed every matrix 2 times, 4 with sun shadows;
+  now `RenderPipeline.run` recomputes them and the passes until `end_frame` reuse them.
+  The bounds take a mesh's box under its affine model matrix as `centre ± |R|·half`
+  instead of multiplying 8 corners per instance (skinned geometry keeps its per-joint
+  boxes). Reads outside a frame still recompute. On a 4-CPU machine without a GPU, a
+  frame of 100k static meshes with shadows drops from about 450 ms to 190-230 ms.
+
+- **`EntityStore.spawn` assigns slots in one vectorised step** (#107): free list first,
+  then the lowest dead slots via `np.flatnonzero`, instead of scanning the alive mask
+  once per entity. `spawn(200_000)` drops from about 60 s to 0.03 s. Running out of
+  slots now raises before any slot is taken, and the error names
+  `Engine(max_entities=...)`.
+
+- **The scene pass routes entities without a per-entity Python loop** (#111). Axis,
+  label, volume, sprite or mesh depends only on the material, so each distinct material is
+  classified once and entities are grouped by sorting; the passes take index arrays.
+  Frustum culling now runs only on entities with geometry (it tested every point sprite
+  and kept them all), and the id pass of `render_frame` builds its mesh mask per material.
+  On a 4-CPU machine without a GPU, a frame of 100k point sprites drops from about 450 ms
+  to 110 ms, of 100k static meshes from about 550-730 ms to 170-240 ms, and an id pass
+  over 100k meshes from about 1.1 s to 0.65 s.
+
+- **`Camera.get_view_matrix` uses plain float arithmetic** instead of `np.cross` on
+  3-vectors, which cost more than the math; the renderer asks for it several times a
+  frame.
+
+- **Frustum culling looks up bounds once per geometry and material, not per instance,
+  and the scene pass skips culled meshes before its per-entity loop** (when no axis,
+  label or volume entities exist). A camera that sees a corner of a large scene, such
+  as a render_to_texture view, no longer walks every entity in Python.
+
+- **The Streamer uploads the ready ring hidden, a few MB a frame.** Its worker also packs
+  each cell's vertices (`resources.pack_vertices`, shared with `create_buffers`), and the
+  frame copies at most `upload_bytes_per_frame` (2 MB by default) of them to the GPU,
+  nearest cell first, so a cell that comes into view is already on the GPU and drawing it
+  builds nothing on the frame. Cells keep their buffers until they leave `ready_radius`
+  (`EntityHandle.destroy(free_geometry=False)`). Cells drawn before the engine has a device
+  still get their buffers from the render pass. A 24 MB cell no longer stalls the frame
+  where it first draws.
+- **Mesh pipelines are keyed by vertex layout, not by geometry.** Every new geometry
+  compiled its own pipeline, about 50 ms and 2.9 MB each on a software renderer. Meshes
+  with the same layout and material now share one, so 1,000 new meshes went from about
+  50 s to 0.7 s, with flat memory (#85).
+
+- **Interactive windows are no longer held to 30 fps.** rendercanvas caps a canvas at
+  `max_fps=30` unless told otherwise, and the desktop canvas never told it. `Engine` and
+  `backends.get_desktop_canvas` take `max_fps` (default 240), so vsync sets the pace: a
+  light scene went from 29 fps to the display's 60 (#75).
+- **GUI text is measured once per string and size.** The painter and the gui pass measure
+  every `Text` widget every frame, and `LabelTextureAtlas.measure_string` opened the font
+  file each time. The measurement and the font are now cached. A scene with ~70 labels
+  spent ~19 ms a frame there and went from ~25 fps to ~56 fps (#75).
+- **`Mesh.recompute_normals` is 2-5x faster.** It scatters face normals with one
+  `np.bincount` per axis instead of `np.add.at`, gathers each corner once and takes the
+  cross product by columns. The normals match the old ones to 1e-6. A mesh posed on the
+  CPU every frame pays this cost once per frame.
+- **IBL precompute: about 3.5x faster, and cached on disk.** The prefiltered chain's mip 0
+  is roughness 0, a mirror, so it is now the radiance cube itself instead of 50 M GGX
+  samples (about 70% of the work). The result is also cached in
+  `$MANIFOLDX_CACHE_DIR/ibl/` (default `~/.cache/manifoldx/ibl/`), keyed by a hash of the
+  radiance data and the precompute parameters, so a second run with the same environment
+  skips it. A gradient sky: about 23 s to 6.5 s cold; uh-twin's first frame 26.6 s to
+  11.7 s cold, 4.1 s warm. Tests point the cache at a temporary directory (#25).
+
+### Fixed
+
+- **`demos/labyrinth_fps.py` exports to the web.** The flashlight is a `SpotLight` whose
+  position and aim read the camera rather than frame-code writes the page cannot apply, and
+  the controller keeps the wall grid as a flat list, so the whole demo is inside the subset.
+  Lights stay setup-only in the page, as `know-how/web-export.md` now says (#155).
+- **The test job runs the suite on a software GPU, and lint covers the tests.** CI's `test`
+  job installs lavapipe (`mesa-vulkan-drivers`), so the render tests run instead of
+  skipping: it runs `tests/ --ignore=tests/web`, prints skip reasons with `-rs` and fails
+  on a skip that says no GPU adapter. `ruff check` now covers `tests/` too, and the old
+  test files' lint errors are fixed.
+
+- **export --web: a member of an engine object outside the page's runtime surface fails the
+  export.** Frame code that called an `Engine` method `RUNTIME_SURFACE` lacks — a bare
+  `engine.enable_shadows()`, or the same call inside an expression — transpiled to a call the
+  page has no member for and threw only there; the export now stops at its file and line, as
+  it does for other constructs outside the subset (#171).
+- **`set_geometry` moves the shadow auto-fit bounds.** The renderer cached each geometry's
+  local bounding box; after `EntityHandle.set_geometry` wrote vertices outside it, a
+  `enable_shadows(auto_fit=True)` frustum was still fit to the old box and clipped the new
+  shape's shadow. `set_geometry` now mirrors the new positions into the registry and drops
+  the cached box (#83).
+- **`engine.elapsed` advances under a fixed timestep.** `_compute_dt` returns the fixed
+  step without touching the clock, so `engine.elapsed` stayed at its start value and
+  `engine.delay()` and `elapsed_at()` never resolved. Each frame now adds its fixed dt
+  once its systems have run, keeping the page's rule: 0 before the first step, then one
+  dt per simulated step (#168).
+- **export --web: instanced meshes are lit with their instance rotation.** The page's fixed
+  light for `BasicMaterial` and `PhongMaterial` built the normal from `modelMatrix` alone, so
+  every instance of a batch was shaded as if unrotated; it now takes `instanceMatrix` too,
+  under `USE_INSTANCING`, as three.js's own chunks do, and rotated boxes match the desktop
+  (#172).
+- **GUI panels honour all nine anchors on the desktop.** A root panel anchored anywhere but
+  top-left painted and hit-tested at the top-left. Paint and hit-test now place it through
+  one function, `gui.layout.anchored_slot`, by the page's rule: the offset measured inward
+  from the anchored edges and, on a centred axis, rightward or downward; a panel without a
+  width or height fits its content, except a top-left one, which still fills the window.
+  The loading overlay is a `center` panel instead of an offset recomputed every frame (#13).
+- **A query reads the fields of a `Component` subclass.** `q[Velocity].v` raised
+  `AttributeError` for a component declared with the `Component` base, the form AGENTS.md
+  recommends; the accessor now reads the class's layout.
+- **export --web: frame code reads and writes `engine.camera.up`** (#153), which the page
+  copies to the three.js camera each frame.
+- **export --web: writing a material's field points at `set_material`** (#154) instead of
+  asking for an annotation no annotation could satisfy.
+
+- **export --web: handlers and systems registered with decorators export.**
+  `@engine.on("name")` and `@engine.system` on a module function, `engine` a module global
+  holding the Engine, export as the call forms `engine.on("name")(fn)` and
+  `engine.system(fn)` do, where they failed with "the decorator ... is outside the subset".
+  Any other decorator still fails the export (#157).
+
+- **export --web: a widget field that reached code writes reaches the page.** A Panel's
+  `offset`, a Text's `text` and any widget's `style_overrides` written every frame move,
+  rewrite or restyle the HTML GUI as they do the desktop's; the page writes only the CSS
+  that changed. A write of any other field of a widget or of `engine.gui` (`visible`,
+  `anchor`, `style`, `scale`) fails the export with its file and line instead of differing
+  in silence (#147).
+
+- **export --web: every attribute write the page cannot apply fails the export.** A write
+  through a value of unknown type (`x.attr = v`, `x.attr += v`) names what to annotate,
+  and a write to a field of the engine, `engine.input`, `engine.camera` or any other
+  manifoldx object fails as outside the subset unless the page applies it each frame: the
+  camera's `position`, `target`, `fov`, `near` and `far`, and the widget fields above.
+  `position` and `target` take a float32 vector, `fov`, `near` and `far` a number (#151).
+
+- **`replay_python` takes `app_args`**, the app's `sys.argv[1:]` as `export_web` takes
+  them, so an app that branches on its arguments replays the branch its export took (#148).
+
+- **Sets in transpiled code have `add`, `discard`, `remove`, `clear` and `update`.** Each
+  returns None, `remove` of a missing item throws KeyError, and an item a JS Set compares
+  by identity (a tuple, a list, an object) fails the export (#149).
+
+- **`export --web` types what it used to leave unknown.** An attribute read on a value of
+  unknown type fails the export, naming what to annotate, instead of leaving the field out
+  of the snapshot; an annotation the transpiler cannot read (a bare `tuple`) gives way to
+  the live type (#142). Unpacking a call result takes the callee's return type, and a
+  return annotation is read (#143). `tuple[X, ...]` types every item as X (#144). A starred
+  item in a list, set or tuple display keeps its items' types (#145).
+
+- **`export --web` treats a global's initializer as setup.** Reach stops at a reached
+  global, so a function only its initializer calls is not transpiled, and the globals that
+  initializer read stay out of the snapshot (#140).
+
+- **Startup at export, `render_frame`, the glTF export and the replay need a wgpu device,
+  not the `[offline]` extra.** The headless canvas no longer goes through the video
+  renderer's imageio-ffmpeg check, so an app with a startup handler exports on plain
+  `manifold-gfx` (#140).
+
+- **glTF export: `StandardMaterial` opacity.** The base colour's alpha is the colour's
+  alpha times `opacity`, and `opacity` below 1 writes alphaMode BLEND, so a transparent
+  material is transparent in the browser too (#140).
+
+- **`engine.input.viewport_size` is right from the first frame.** It read (0, 0) until a
+  resize event, which a window that is never resized does not send (#17).
 
 - **`Engine.w` / `Engine.h` follow window resizes.** They were fixed at construction, so
   a resized or fullscreen window drew the construction size stretched: the camera aspect,
@@ -471,6 +869,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Offline render was paced by the wall clock, not the video clock.** `render()` computed `dt = 1.0 / fps` under a "use fixed timestep for video rendering" comment but never called `set_fixed_timestep`, so `_compute_dt()` kept taking the wall-clock branch and overwrote `self.elapsed` with real elapsed seconds on every frame — clobbering the `self.elapsed = (frame_idx + 1) * dt` the render loop assigned. Systems reading `engine.elapsed` therefore saw *how long the render had been running*, so a scripted camera path advanced at whatever rate the host GPU happened to achieve. Concretely, a `--render --duration 26 --fps 12` pass on an Intel iGPU produced 312 correct frames containing only ~12 s of animation (the flythrough never left its first phase), and the same script on faster hardware would produce different motion. Every `demos/` flythrough was affected. Fixed by routing the computed `dt` through `set_fixed_timestep(dt)`; regression test in `tests/test_render_clock.py` asserts frame `i` observes `elapsed == i / fps` and that systems receive `dt == 1 / fps`.
 - **Mesh-pass per-material uniform buffers** — `mesh_batches` previously keyed only on `(geom_id, mat_type, mat_subtype)`, so two material instances of the same class on the same geometry collapsed into one batch and the first instance's uniform data won. The bug had been silently affecting `pbr_demo.py` for a while (every cube rendered with the first cube's color; every sphere with the first sphere's). Made visible by the new textured-PBR work: Earth and Moon — both textured `StandardMaterial` on `sphere()` — initially rendered with the same texture. Fixed by extending the batching key to include `mat_id` and allocating one material-uniform buffer per `mat_id` in the mesh pass.
+
+- **Fixes found while writing the guide.** Indices given as `(M, 3)` triangles draw every
+  triangle (they drew only the first M indices); a camera looking straight down its up axis has
+  a view matrix (it divided by zero); `mxv.points` after `mxv.mesh` syncs its own rows (it
+  overwrote the mesh's transform) and `AtlasOverflowError` is exported from `manifoldx.viz`; an
+  OBJ without normals gets vertex normals and renders (its first frame failed); a pointer event
+  after `clear_scene` reaches the GUI (it raised `AttributeError`); `engine.delay` resolves on
+  its own frame when a step sum lands one ulp short; a `Color` object works as a material colour.
+
+### Known limitations
+
+- **glTF export writes a skinned entity in its rest pose.** `Engine.export_gltf` writes the
+  geometry's rest positions and no joints or skin, and its report does not mention it (#79).
+- **IBL skybox: first-frame device lockup on NVIDIA Quadro M2000M / Vulkan** — enabling `env.show_skybox = True` on the *very first* presented frame deadlocks the device (the frame's submit never completes) on this GPU/driver (580.159.03). It is a driver first-frame-init lockup, not a code defect: depth format (`depth24plus` everywhere), depth config, bind group, and pipeline layout are all correct, and the pass renders perfectly once *any* prior frame has been presented — a constant-colour skybox renders, and the mesh IBL path samples the same cube fine. The skybox therefore stays **default-OFF**; `examples/ibl_demo.py` is unaffected because it only toggles the skybox via the `S` key after startup (post-first-frame). The only broken usage is scripting `show_skybox = True` before the first present. No warm-up-frame workaround was added (would mask an old-GPU driver quirk in the shared render loop). Investigation + evidence table: `.knowledge/analysis/2026-07-05-ibl-v1-design.md` (§ "Known limitation: first-frame device lockup").
 
 ## [0.9.0] - 2026-05-10
 

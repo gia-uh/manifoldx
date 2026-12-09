@@ -21,17 +21,38 @@ class Node:
     scale: tuple = (1.0, 1.0, 1.0)
     name: str | None = None
     extras: dict | None = None
+    joints: np.ndarray | None = None  # (J, 4, 4) row-major pose of a skinned geometry's joints
 
 
-def build_glb(nodes, *, camera=None, lights=(), environment=None, scene_extras=None):
+def build_glb(nodes, *, camera=None, lights=(), environment=None, scene_extras=None, extra_materials=None,
+              geometries=None, drawn_materials=()):
+    """extra_materials: (id, material) pairs written even when no node uses them; the
+    scene's extras map each id to its glTF material index under "mx_materials"
+    (a material glTF cannot express is left out). geometries: (id, geometry) pairs, each
+    written once as a mesh with no material and no node, mapped under "mx_geometries".
+    drawn_materials: the material of each entity drawn from the library, reported as a node's is."""
     w = _Writer()
     for i, node in enumerate(nodes):
         w.node(node, i)
+    for mat in drawn_materials:
+        _index, note = w.material(mat)
+        if note is not None:
+            w.report.add("material", *note)
+    mx_geometries = {str(gid): w.library(geometry) for gid, geometry in geometries or ()}
+    mx_materials = {}
+    for mid, mat in extra_materials or ():
+        index, _note = w.material(mat)  # a note only matters for drawn materials, reported by node()
+        if index is not None:
+            mx_materials[str(mid)] = index
     if camera is not None:
         w.camera(camera)
     for light in lights:
         w.light(light)
     extras = dict(scene_extras or {})
+    if extra_materials is not None:
+        extras["mx_materials"] = mx_materials
+    if geometries is not None:
+        extras["mx_geometries"] = mx_geometries
     if environment is not None:
         extras["environment"] = w.environment(environment)
     return w.finish(extras), w.report
@@ -87,6 +108,11 @@ def _rgba(color):
     return [*map(float, material_rgb(color)), alpha]
 
 
+def _uses_colors(mat):
+    """The textured pipeline ignores vertex colours, so glTF must not multiply them in."""
+    return bool(getattr(mat, "vertex_colors", False)) and getattr(mat, "albedo_map", None) is None
+
+
 def _image(path):
     data = Path(path).read_bytes()
     if data[:3] == b"\xff\xd8\xff":
@@ -125,9 +151,7 @@ class _Writer:
             self.report.add("material", *note)
             if note[1] == "dropped" and note[0] != "StandardMaterial.ao":
                 return
-        # The textured pipeline ignores vertex colours, so glTF must not multiply them in.
-        colors = bool(getattr(node.material, "vertex_colors", False)) and getattr(node.material, "albedo_map",
-                                                                                 None) is None
+        colors = _uses_colors(node.material)
         key = (id(node.geometry), mat, colors)
         if key not in self._meshes:
             attrs, indices = self.geometry(node.geometry, colors)
@@ -138,14 +162,40 @@ class _Writer:
                 prim["material"] = mat
             self._meshes[key] = self.b.add("meshes", {"primitives": [prim]})
         entry = {"name": name, "mesh": self._meshes[key]}
+        trs = {}
         for key_, value, default in (("translation", node.pos, (0, 0, 0)), ("rotation", node.rot, (0, 0, 0, 1)),
                                      ("scale", node.scale, (1, 1, 1))):
             value = [float(v) for v in value]
             if value != list(default):
-                entry[key_] = value
+                trs[key_] = value
+        if node.joints is None:
+            entry.update(trs)
+        else:
+            # glTF ignores a skinned mesh node's transform, so the entity's Transform goes on
+            # the joints' parent and each vertex lands at TRS . pose[joint] . v.
+            entry["skin"] = self.skin(name, node.joints, trs)
         if node.extras is not None:
             entry["extras"] = node.extras
         self._roots.append(self.b.add("nodes", entry))
+
+    def skin(self, name, pose, trs):
+        """One joint node per matrix of `pose` under a skeleton node holding `trs`; the skin's index."""
+        joints = [self.b.add("nodes", {"name": f"{name}_joint_{j}", "matrix": [float(v) for v in m.T.ravel()]})
+                  for j, m in enumerate(np.asarray(pose, np.float32))]
+        skeleton = self.b.add("nodes", {"name": f"{name}_skeleton", **trs, "children": joints})
+        self._roots.append(skeleton)
+        binds = np.tile(np.eye(4, dtype=np.float32).ravel(), (len(joints), 1))
+        return self.b.add("skins", {"joints": joints, "inverseBindMatrices": self.b.accessor(binds),
+                                    "skeleton": skeleton})
+
+    def library(self, geometry):
+        """A geometry as a mesh of its own, COLOR_0 included when it has colours; the
+        material that draws it says whether to use them. Returns the mesh index."""
+        attrs, indices = self.geometry(geometry, True)
+        prim = {"attributes": dict(attrs), "mode": 4}
+        if indices is not None:
+            prim["indices"] = indices
+        return self.b.add("meshes", {"primitives": [prim]})
 
     def geometry(self, geometry, colors):
         """Accessors for a geometry, written once however many materials use it."""
@@ -163,7 +213,26 @@ class _Writer:
         if "uvs" in geo:
             attrs["TEXCOORD_0"] = self.b.accessor(np.asarray(geo["uvs"], np.float32), target=ARRAY_BUFFER)
         if colors and "colors" in geo:
-            attrs["COLOR_0"] = self.b.accessor(np.asarray(geo["colors"], np.float32), target=ARRAY_BUFFER)
+            # glTF's COLOR_0 is linear light; manifoldx's per-vertex colours are sRGB,
+            # like material colours, so decode them on the way out.
+            from manifoldx.resources import srgb_to_linear
+
+            attrs["COLOR_0"] = self.b.accessor(srgb_to_linear(np.asarray(geo["colors"], np.float32)),
+                                               target=ARRAY_BUFFER)
+        if "joints" in geo:  # rigid: one joint, weight 1; blended: two joints, weights (w, 1 - w)
+            j = np.asarray(geo["joints"])
+            joints = np.zeros((len(pos), 4), np.uint8)
+            weights = np.zeros((len(pos), 4), np.float32)
+            if j.ndim == 1:
+                joints[:, 0] = j
+                weights[:, 0] = 1.0
+            else:
+                w = np.asarray(geo["weights"], np.float32)
+                joints[:, :2] = j
+                weights[:, 0], weights[:, 1] = w, 1.0 - w
+                weights[joints[:, 0] == joints[:, 1], :2] = (1.0, 0.0)  # one joint twice: weight it once
+            attrs["JOINTS_0"] = self.b.accessor(joints, target=ARRAY_BUFFER)
+            attrs["WEIGHTS_0"] = self.b.accessor(weights, target=ARRAY_BUFFER)
         indices = None
         if "indices" in geo:
             # glTF forbids the component type's maximum value as an index.
@@ -186,7 +255,9 @@ class _Writer:
         name = kind.__name__
         note = None
         if kind is StandardMaterial:
-            pbr = {"baseColorFactor": _rgba(mat.color), "metallicFactor": float(mat.metallic),
+            rgba = _rgba(mat.color)
+            rgba[3] *= float(mat.opacity)  # the desktop blends opacity < 1 over what is behind
+            pbr = {"baseColorFactor": rgba, "metallicFactor": float(mat.metallic),
                    "roughnessFactor": float(mat.roughness)}
             if mat.albedo_map is not None:
                 tex = self.texture(mat.albedo_map)
@@ -208,6 +279,7 @@ class _Writer:
         else:
             return None, (name, "dropped", "no glTF equivalent; its entities are not exported")
         out["name"] = name
+        out["extras"] = {"mx": {"vertex_colors": _uses_colors(mat)}}
         if out["pbrMetallicRoughness"]["baseColorFactor"][3] < 1.0:
             out["alphaMode"] = "BLEND"
         return self.b.add("materials", out), note

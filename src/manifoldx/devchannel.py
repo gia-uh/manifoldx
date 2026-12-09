@@ -11,8 +11,13 @@
   matching the regex RE; with `wait`, block up to S seconds until one arrives.
 - `GET /api/look`: the next frame presented, GUI included, as a PNG.
 - `GET /api/metrics` (under `manifoldx run --debug`): each second's frame rate, frame times, memory and
-  garbage collections, the last METRICS_KEEP seconds. Debug also logs the keys pressed, a frame slower than
-  SLOW_FRAME, a collection slower than SLOW_GC, and the metrics every METRICS_LOG seconds.
+  garbage collections, and a native core's measured split and synchronous callbacks over 1 ms, the last
+  METRICS_KEEP seconds. Debug also logs the keys pressed, a frame slower than SLOW_FRAME, a collection
+  slower than SLOW_GC, and the metrics every METRICS_LOG seconds.
+
+Under `manifoldx run --web` the app runs in a browser tab (manifoldx.web.dev): `/` and every other path
+serve the web root, the dev page moves to `/dev`, `/api/web/*` is the tab's stream and its answers, and
+state, set, emit and look are forwarded to the tab.
 
 Everything that reads or changes the app runs on the engine's thread between frames, so a request
 never races the app. The log is also written to `.manifoldx/log.txt` (rotated at 256 KB, one old file
@@ -26,10 +31,10 @@ import logging
 import os
 import queue
 import re
-import struct
+import select
+import socket
 import threading
 import time
-import zlib
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -124,8 +129,10 @@ class Meter:
         self.start = self.last = None
         self.frames, self.total, self.worst = 0, 0.0, 0.0
         self.split = {"update": 0.0, "acquire": 0.0, "render": 0.0}  # summed over the second
+        self.systems = {}  # system name -> seconds summed over the second
         self.gc_runs, self.gc_time, self.gc_at = [0, 0, 0], 0.0, None
         self.logged = 0.0
+        self.over_budget = {}
         gc.callbacks.append(self._gc)
 
     def close(self):
@@ -142,14 +149,23 @@ class Meter:
                 LOG.info("slow gc: generation %d took %.0f ms, %d collected", info["generation"], 1000 * took,
                          info["collected"])
 
-    def frame(self, now, split=None):
-        """After each frame, with the time it ended and engine.frame_split (seconds per part)."""
+    def frame(self, now, split=None, systems=None, *, over_budget=None, interval=None):
+        """After each frame, with the time it ended, engine.frame_split (seconds per part),
+        engine.system_split (seconds per system name) and, where the core measured them, the
+        present interval and the synchronous callbacks over 1 ms (seconds by name).
+
+        `interval` lets a native core report the scheduler's own measured start-to-start
+        interval instead of the time this watcher woke up."""
         if self.last is not None:
-            dt = now - self.last
+            dt = now - self.last if interval is None else interval
             self.frames += 1
             self.total += dt
             for part, seconds in (split or {}).items():
+                if part not in self.split:  # e.g. a pipelined frame's overlap
+                    self.split[part] = 0.0
                 self.split[part] += seconds
+            for name, seconds in (systems or {}).items():
+                self.systems[name] = self.systems.get(name, 0.0) + seconds
             self.worst = max(self.worst, dt)
             if dt >= SLOW_FRAME:
                 LOG.info("slow frame %.0f ms", 1000 * dt)
@@ -160,26 +176,43 @@ class Meter:
             m = {"time": time.strftime("%H:%M:%S"), "fps": round(self.frames / (now - self.start), 1),
                  "frame_ms": round(1000 * self.total / max(self.frames, 1), 1), "worst_ms": round(1000 * self.worst, 1),
                  "rss_mb": round(_rss_mb(), 1), "gc": {"runs": list(self.gc_runs), "ms": round(1000 * self.gc_time, 1)}}
+            if over_budget:
+                for name, seconds in over_budget.items():
+                    self.over_budget[name] = max(self.over_budget.get(name, 0.0), seconds)
+            if self.over_budget:
+                m["over_budget_ms"] = {name: round(1000 * seconds, 2)
+                                       for name, seconds in sorted(self.over_budget.items())}
             n = max(self.frames, 1)
             parts = {part: round(1000 * seconds / n, 1) for part, seconds in self.split.items()}
-            parts["idle"] = round(max(0.0, m["frame_ms"] - sum(parts.values())), 1)  # between frames: the loop
+            parts["idle"] = round(max(0.0, m["frame_ms"] - sum(v for k, v in parts.items() if k != "overlap")), 1)  # between frames: the loop
             m["split_ms"] = parts
+            slowest = sorted(((seconds / n, name) for name, seconds in self.systems.items()), reverse=True)[:5]
+            if slowest:
+                m["systems_ms"] = {name: round(1000 * seconds, 1) for seconds, name in slowest}
             self.history.append(m)
             if now - self.logged >= METRICS_LOG:
                 self.logged = now
-                LOG.info("fps %.0f, frame %.1f ms (worst %.0f; update %.1f, render %.1f, acquire %.1f, idle %.1f), "
-                         "%.0f MB, gc %s in %.0f ms", m["fps"], m["frame_ms"], m["worst_ms"], parts["update"],
-                         parts["render"], parts["acquire"], parts["idle"], m["rss_mb"],
-                         "/".join(map(str, self.gc_runs)), m["gc"]["ms"])
+                line = ("fps %.0f, frame %.1f ms (worst %.0f; update %.1f, render %.1f, acquire %.1f, idle %.1f), "
+                        "%.0f MB, gc %s in %.0f ms")
+                values = [m["fps"], m["frame_ms"], m["worst_ms"], parts["update"], parts["render"],
+                          parts["acquire"], parts["idle"], m["rss_mb"], "/".join(map(str, self.gc_runs)),
+                          m["gc"]["ms"]]
+                if slowest:
+                    line += ", systems %s"
+                    values.append(" ".join(f"{name} {1000 * seconds:.1f}" for seconds, name in slowest))
+                LOG.info(line, *values)
             self.start, self.frames, self.total, self.worst = now, 0, 0.0, 0.0
             self.split = dict.fromkeys(self.split, 0.0)
+            self.systems = dict.fromkeys(self.systems, 0.0)
             self.gc_runs, self.gc_time = [0, 0, 0], 0.0
+            self.over_budget = {}
 
 
 class Channel:
     """The dev channel of one `manifoldx run`: the log, the server, and the jobs the engine's thread runs."""
 
-    def __init__(self, root, hot, port=PORT, debug=False):
+    def __init__(self, root, hot, port=PORT, debug=False, web=None):
+        self.web = web  # under --web, the WebReloader: its tab runs the app
         self.dir = Path(root) / FOLDER
         self.dir.mkdir(parents=True, exist_ok=True)
         self.hot = hot  # the HotReloader: its engine is the one running now, across reloads
@@ -199,6 +232,8 @@ class Channel:
     def close(self):
         if self.meter is not None:
             self.meter.close()
+        if self.web is not None:
+            self.web.tab.close()
         self.server.shutdown()
         self.server.server_close()
         (self.dir / "server.json").unlink(missing_ok=True)
@@ -224,7 +259,13 @@ class Channel:
         """After a frame, under --debug: measure it, and log the keys pressed since the last one."""
         if self.meter is None:
             return
-        self.meter.frame(time.perf_counter(), getattr(engine, "frame_split", None))
+        self.meter.frame(
+            time.perf_counter(),
+            getattr(engine, "frame_split", None),
+            getattr(engine, "system_split", None),
+            over_budget=getattr(engine, "over_budget", None),
+            interval=getattr(engine, "frame_interval", None),
+        )
         keys = engine.input.pressed_keys
         if down := sorted(keys - self.keys):
             LOG.info("keys %s", " ".join(down))
@@ -240,6 +281,8 @@ class Channel:
 
     def look(self):
         """PNG bytes of the next frame presented."""
+        if getattr(self.hot, "looks", True) is False:
+            raise _Unavailable("look is unavailable with the Rust core: the native window has no frame readback")
         shot = Future()
         self.on_engine(lambda engine: engine._looks.append(shot))
         return shot.result(LOOK_WAIT)
@@ -249,6 +292,43 @@ def events(engine):
     """{event: [first docstring line of each handler]} for the events the app handles."""
     return {name: [((h.func.__doc__ or "").strip().splitlines() or [""])[0] for h in handlers]
             for name, handlers in sorted(engine._event_bus._handlers.items()) if handlers}
+
+
+def tab_events(engine):
+    """The events a tab can be asked to fire, as events() lists them: the app's own handlers, but
+    not startup (it ran in Python) or shutdown, and not manifoldx's (the GUI's pointer handlers),
+    which the tab does not run."""
+    return {name: [((h.func.__doc__ or "").strip().splitlines() or [""])[0] for h in app]
+            for name, handlers in sorted(engine._event_bus._handlers.items())
+            if name not in ("startup", "shutdown")
+            and (app := [h for h in handlers if not getattr(h.func, "__module__", "").startswith("manifoldx.")])}
+
+
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript",
+         ".json": "application/json", ".map": "application/json", ".glb": "model/gltf-binary",
+         ".ttf": "font/ttf"}
+KEEPALIVE = 15.0  # seconds between the comment lines that keep a tab's stream open
+
+
+class _NoTabOpen(Exception):
+    """Under --web, a request the tab answers, with no tab open."""
+
+
+class _Unavailable(Exception):
+    """A contract this core does not provide; the request answers 501 with the reason."""
+
+
+class _TabError(Exception):
+    """Under --web, the tab's answer was an error."""
+
+
+def _closed(conn) -> bool:
+    """Whether the peer of a socket that sends nothing has hung up."""
+    try:
+        readable, _, _ = select.select([conn], [], [], 0)
+        return bool(readable) and conn.recv(1, socket.MSG_PEEK) == b""
+    except OSError:
+        return True
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -273,8 +353,15 @@ class _Handler(BaseHTTPRequestHandler):
     def _answer(self, fn):
         try:
             self._send(*fn())
+        except _NoTabOpen as e:
+            self._send(503, {"error": str(e)})
+        except _Unavailable as e:
+            self._send(501, {"error": str(e)})
+        except _TabError as e:
+            self._send(500, {"error": str(e)})
         except (FutureTimeout, TimeoutError):
-            self._send(504, {"error": "the app did not answer: is it paused on an error?"})
+            who = "the tab did not answer" if self.channel.web else "the app did not answer: is it paused on an error?"
+            self._send(504, {"error": who})
         except json.JSONDecodeError as e:
             self._send(400, {"error": f"the body is not JSON: {e}"})
         except Exception as e:  # noqa: BLE001
@@ -284,6 +371,8 @@ class _Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         q = {k: v[-1] for k, v in parse_qs(url.query).items()}
         ch = self.channel
+        if ch.web is not None:
+            return self._web_get(url, q)
         if url.path == "/":
             return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
         if url.path == "/api/state":
@@ -303,9 +392,115 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, list(ch.meter.history))
         self._send(404, {"error": f"no {url.path}"})
 
+    # -- under --web: the tab runs the app --
+
+    def _web_get(self, url, q):
+        ch, path = self.channel, url.path
+        if path == "/dev":
+            return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+        if path == "/api/web/current":
+            return self._send(200, ch.web.current)
+        if path == "/api/web/stream":
+            return self._stream(q.get("tab") or f"anon-{id(self)}")
+        if path == "/api/state":
+            return self._answer(lambda: (200, self._tab("state")))
+        if path == "/api/events":
+            return self._answer(lambda: (200, ch.on_engine(tab_events)))
+        if path == "/api/look":
+            return self._answer(lambda: (200, self._tab("look"), "image/png"))
+        if path == "/api/metrics":
+            return self._send(404, {"error": "metrics are not measured under --web"})
+        if path == "/api/log":
+            return self._answer(lambda: (200, ch.lines.read(
+                after=int(q["after"]) if "after" in q else None, match=q.get("match"),
+                wait=float(q.get("wait", 0)), last=int(q.get("last", 50)))))
+        self._file(unquote(path))
+
+    def _file(self, path):
+        root = ch_root = self.channel.web.web_root.resolve()
+        f = (root / path.lstrip("/")).resolve()
+        if f.is_dir():
+            f = f / "index.html"
+        if not f.is_relative_to(ch_root) or not f.is_file():
+            return self._send(404, {"error": f"no {path}"})
+        self._send(200, f.read_bytes(), TYPES.get(f.suffix, "application/octet-stream"))
+
+    def _tab(self, kind, body=None):
+        """Ask the answering tab and return its value; raises _NoTabOpen without a tab."""
+        from manifoldx.web.dev import NoTab
+
+        try:
+            reply = self.channel.web.tab.call(kind, body)
+        except NoTab:
+            raise _NoTabOpen(f"no tab is open: open {self.channel.url}/") from None
+        if isinstance(reply, bytes):
+            return reply
+        if not reply.get("ok"):
+            raise _TabError(reply.get("error") or "the tab failed")
+        return reply.get("value")
+
+    def _stream(self, tab_id):
+        """Server-Sent Events to one tab: the current version, then every push and every call to it."""
+        tab = self.channel.web.tab
+        q = tab.connect(tab_id)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        last = time.monotonic()
+        try:
+            while True:
+                try:
+                    msg = q.get(timeout=0.25)
+                except queue.Empty:
+                    if _closed(self.connection):
+                        return
+                    if time.monotonic() - last < KEEPALIVE:
+                        continue
+                    data = b": keep\n\n"
+                else:
+                    if msg is None:  # the server closes
+                        return
+                    data = b"data: " + json.dumps(msg, allow_nan=False).encode() + b"\n\n"
+                self.wfile.write(data)
+                self.wfile.flush()
+                last = time.monotonic()
+        except OSError:
+            pass
+        finally:
+            tab.disconnect(tab_id, q)
+
+    def _web_post(self, path):
+        tab = self.channel.web.tab
+        if path.startswith("/api/web/reply/"):
+            n = int(path.removeprefix("/api/web/reply/"))
+            if self.headers.get("Content-Type", "").startswith("image/png"):
+                payload = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            else:
+                payload = self._body()
+            return self._send(200 if tab.reply(n, payload) else 404, {})
+        if path == "/api/web/state":
+            return self._answer(lambda: (tab.beacon(self._body()), (200, {}))[1])
+        if path == "/api/web/log":
+            def log():
+                for line in self._body() or []:
+                    LOG.info("%s", line["text"])
+                return 200, {}
+            return self._answer(log)
+        return self._send(404, {"error": f"no {path}"})
+
     def do_PATCH(self):
         if urlparse(self.path).path != "/api/state":
             return self._send(404, {"error": f"no {self.path}"})
+        if self.channel.web is not None:
+            def forward():
+                body = self._body()
+                if not isinstance(body, dict):
+                    return 400, {"error": "a merge patch is a JSON object"}
+                value = self._tab("patch", body)
+                LOG.info("state patched: %s", json.dumps(body)[:200])
+                return 200, value
+            return self._answer(forward)
 
         def patch():
             body = self._body()
@@ -321,12 +516,21 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if self.channel.web is not None and path.startswith("/api/web/"):
+            return self._web_post(path)
         if not path.startswith("/api/events/"):
             return self._send(404, {"error": f"no {path}"})
         name = unquote(path.removeprefix("/api/events/"))
 
         def emit():
             payload = self._body()
+            if self.channel.web is not None:
+                known = self.channel.on_engine(tab_events)
+                if name not in known:
+                    return 404, {"error": f"no handler for {name!r}", "events": sorted(known)}
+                self._tab("emit", {"name": name, "payload": payload})
+                LOG.info("event %s %s", name, json.dumps(payload)[:200])
+                return 200, {"emitted": name, "handlers": len(known[name])}
 
             def fire(engine):
                 known = events(engine)
@@ -358,15 +562,18 @@ def server_url(root="."):
 
 
 class Readback:
-    """A presented frame on its way to PNG bytes for the looks waiting, kept off the frames.
+    """A texture on its way back to the CPU for the futures waiting on it, kept off the frames.
 
-    The frame only queues a copy of its texture into a buffer. The next frame maps the buffer,
-    which the GPU has filled by then, and a thread encodes the PNG and answers the looks."""
+    The frame only queues a copy of the texture into a buffer. The next frame calls finish,
+    which maps the buffer (the GPU has filled it by then) and answers the futures. With
+    `encode` (the dev server's look turns pixels into PNG bytes) a thread does that work
+    and answers them; without it they get the (h, w, 3) uint8 RGB pixels at once."""
 
-    def __init__(self, device, texture, texture_format, looks):
+    def __init__(self, device, texture, texture_format, futures, encode=None):
         import wgpu
 
-        self.looks, self.bgra = looks, str(texture_format).startswith("bgra")
+        self.futures, self.encode = futures, encode
+        self.bgra = str(texture_format).startswith("bgra")
         self.w, self.h = texture.size[0], texture.size[1]
         self.row = (self.w * 4 + 255) // 256 * 256  # a buffer copy's rows are 256-byte aligned
         try:
@@ -377,16 +584,16 @@ class Readback:
                                            {"buffer": self.buffer, "offset": 0, "bytes_per_row": self.row,
                                             "rows_per_image": self.h}, (self.w, self.h, 1))
             device.queue.submit([encoder.finish()])
-        except Exception as e:  # noqa: BLE001  a surface without COPY_SRC: the looks say so, drawing goes on
+        except Exception as e:  # noqa: BLE001  a texture without COPY_SRC: the futures say so, drawing goes on
             self.fail(e)
 
     def fail(self, e):
-        for look in self.looks:
-            look.set_exception(e)
-        self.looks = []
+        for future in self.futures:
+            future.set_exception(e)
+        self.futures = []
 
     def finish(self):
-        if not self.looks:
+        if not self.futures:
             return
         import wgpu
 
@@ -396,28 +603,45 @@ class Readback:
             self.buffer.unmap()
         except Exception as e:  # noqa: BLE001
             return self.fail(e)
-        threading.Thread(target=self._encode, args=(data,), name="manifoldx-look", daemon=True).start()
+        if self.encode is None:
+            return self._answer(data, lambda rgb: rgb)
+        threading.Thread(target=self._answer, args=(data, self.encode), name="manifoldx-look",
+                         daemon=True).start()
 
-    def _encode(self, data):
+    def _answer(self, data, encode):
         try:
-            pixels = np.frombuffer(data, np.uint8).reshape(self.h, self.row)[:, :self.w * 4].reshape(self.h, self.w, 4)
-            shot = png(pixels[..., [2, 1, 0]] if self.bgra else pixels[..., :3])
+            result = encode(frame_rgb(data, self.w, self.h, self.row, self.bgra))
         except Exception as e:  # noqa: BLE001
             return self.fail(e)
-        for look in self.looks:
-            look.set_result(shot)
+        for future in self.futures:
+            future.set_result(result)
+
+
+def frame_rgb(data, width, height, row, bgra):
+    """(h, w, 3) uint8 RGB from a row-padded RGBA/BGRA frame read back from the GPU."""
+    pixels = np.frombuffer(data, np.uint8).reshape(height, row)[:, :width * 4].reshape(height, width, 4)
+    return np.ascontiguousarray(pixels[..., [2, 1, 0]] if bgra else pixels[..., :3])
+
+
+def answer_frame(futures, data, width, height, bgra):
+    """Resolve looks waiting on a presented frame with its PNG; runs off the engine's thread."""
+    try:
+        result = png(frame_rgb(data, width, height, width * 4, bgra))
+    except Exception as e:  # noqa: BLE001
+        for future in futures:
+            if future.set_running_or_notify_cancel():
+                future.set_exception(e)
+        return
+    for future in futures:
+        if future.set_running_or_notify_cancel():
+            future.set_result(result)
 
 
 def png(rgb):
     """PNG bytes of an (h, w, 3) uint8 image."""
-    h, w, _ = rgb.shape
-    raw = np.concatenate([np.zeros((h, 1), np.uint8), np.ascontiguousarray(rgb).reshape(h, w * 3)], axis=1)
+    from manifoldx.image import _encode_png
 
-    def chunk(kind, body):
-        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw.tobytes(), 6)) + chunk(b"IEND", b""))
+    return _encode_png(rgb)
 
 
 PAGE = """<!doctype html>

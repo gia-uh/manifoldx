@@ -1,9 +1,15 @@
 import asyncio
 import argparse
+import gc
+import os
+import threading
+import tempfile
+import warnings
 import wgpu
 import sys
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,13 +20,108 @@ from time import perf_counter_ns
 import manifoldx.ecs as ecs
 from manifoldx.ecs import EntityStore
 from manifoldx.commands import CommandBuffer, Command, CommandType
-from manifoldx.systems import SystemRegistry
+from manifoldx import _deferred, _versions, counters
+from manifoldx.systems import SystemRegistry, _gil_is_on
 from manifoldx.resources import GeometryRegistry, MaterialRegistry, VolumeRegistry
 from manifoldx.renderer import RenderPipeline
 from manifoldx.components import Component, Transform, Mesh, Material
 from manifoldx.camera import Camera
+from manifoldx.frame_clock import SmoothClock
 from manifoldx.input import InputState, _InputBridge
 
+
+
+def _overlapping_copy(rgba: np.ndarray) -> np.ndarray:
+    """RGB of a contiguous (h, w, 4) uint8 array in one pass: each pixel's 4 bytes are written 3 bytes
+    after the last one's, so the next pixel's red overwrites this one's alpha."""
+    h, w = rgba.shape[:2]
+    out = np.empty(h * w * 3 + 1, np.uint8)  # one spare byte for the last pixel's alpha
+    np.ndarray((h * w,), np.uint32, buffer=out, strides=(3,))[...] = rgba.reshape(-1).view(np.uint32)
+    return out[:-1].reshape(h, w, 3)
+
+
+class _VideoWriter:
+    """An imageio-ffmpeg stream that keeps the requested size and reports encoder failure.
+
+    imageio-ffmpeg pads frames to a multiple of 16 by default, which changes
+    the requested video size, and it does not raise when its ffmpeg process
+    exits with an error, which leaves a zero-byte file. This wrapper disables
+    the padding, keeps the process so close() can see its exit code, and
+    removes the partial file instead of returning success.
+    """
+
+    def __init__(self, writer, output, staging):
+        self._writer = writer
+        self.output = Path(output)
+        self.staging = staging
+        self.encoded = Path(staging.name) / self.output.name
+        self._process = writer.gi_frame.f_locals.get("p") if writer.gi_frame else None
+        self._closed = False
+
+    def send(self, frame):
+        self._writer.send(frame)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._writer.close()
+            code = self._process.returncode if self._process is not None else None
+            if code not in (0, None):
+                raise RuntimeError(f"video encoder exited with code {code}; no video written")
+            if not self.encoded.is_file() or self.encoded.stat().st_size == 0:
+                raise RuntimeError("video encoder wrote no frames; no video written")
+            self.encoded.replace(self.output)
+        finally:
+            self.staging.cleanup()
+
+    def discard(self):
+        """Close and remove a partial file without masking the error that caused it."""
+        if not self._closed:
+            self._closed = True
+            try:
+                self._writer.close()
+            except Exception:
+                pass
+        self.staging.cleanup()
+
+
+def _overlap_is_ordered() -> bool:
+    """Whether numpy writes the overlapping copy in ascending order here, checked once on a small frame."""
+    probe = np.arange(4 * 257 * 3, dtype=np.uint32).astype(np.uint8).reshape(3, 257, 4)
+    return bool(np.array_equal(_overlapping_copy(probe), probe[:, :, :3]))
+
+
+_OVERLAP_OK = None
+
+
+_pipeline_gil_warned = False
+
+
+def _warn_pipeline_gil() -> None:
+    """Say once that pipelined frames need the free-threaded build."""
+    global _pipeline_gil_warned
+    if _pipeline_gil_warned:
+        return
+    _pipeline_gil_warned = True
+    warnings.warn(
+        "GIL on: pipelined frames run serially (use the free-threaded build, 3.14t)",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+
+
+def _drop_alpha(rgba: np.ndarray) -> np.ndarray:
+    """A C-contiguous (h, w, 3) copy of an (h, w, 4) uint8 frame. Slicing off alpha copies 3 of every 4
+    bytes one at a time (about 16 ms at 1080p); one overlapping 32-bit copy does it in about 2 ms."""
+    global _OVERLAP_OK
+    if _OVERLAP_OK is None:
+        _OVERLAP_OK = _overlap_is_ordered()
+    rgba = np.ascontiguousarray(rgba, dtype=np.uint8)
+    if _OVERLAP_OK:
+        return _overlapping_copy(rgba)
+    return rgba[:, :, :3].copy()
 
 class _TransformProxy:
     """Read/write the Transform row of a single entity (pos 0:3, rot 3:7, scale 7:10).
@@ -45,6 +146,7 @@ class _TransformProxy:
         )
 
     @pos.setter
+    @_deferred.deferred_in_pipeline
     def pos(self, v):
         rel = np.asarray(v, np.float64) - self._offset()
         self._store._components["Transform"][self._i, 0:3] = rel.astype(np.float32)
@@ -54,6 +156,7 @@ class _TransformProxy:
         return self._store._components["Transform"][self._i, 3:7].copy()
 
     @rot.setter
+    @_deferred.deferred_in_pipeline
     def rot(self, v):
         self._store._components["Transform"][self._i, 3:7] = np.asarray(v, np.float32)
 
@@ -62,6 +165,7 @@ class _TransformProxy:
         return self._store._components["Transform"][self._i, 7:10].copy()
 
     @scale.setter
+    @_deferred.deferred_in_pipeline
     def scale(self, v):
         self._store._components["Transform"][self._i, 7:10] = np.asarray(v, np.float32)
 
@@ -73,8 +177,10 @@ class EntityHandle:
         self._engine = engine
         self.index = index
         self._geometry_id = geometry_id
+        self.indices = np.array([index], np.int32)  # every entity the spawn made (Engine.spawn with n > 1)
         self.transform = _TransformProxy(engine.store, index, engine)
 
+    @_deferred.deferred_in_pipeline
     def destroy(self, free_geometry: bool = True):
         """Destroy this entity and free its geometry's GPU buffers.
 
@@ -87,6 +193,7 @@ class EntityHandle:
         if free_geometry and self._geometry_id is not None:
             self._engine._geometries_to_free.add(self._geometry_id)
 
+    @_deferred.deferred_in_pipeline
     def set_geometry(self, mesh):
         """Overwrite this entity's vertex buffer (requires equal vertex count).
 
@@ -110,6 +217,13 @@ class EntityHandle:
                 "set_geometry got a mesh with joints for an entity spawned without them; "
                 "spawn it from a geometry with joints (Mesh(joints=...)) to skin it."
             )
+        if orig is not None and "positions" in orig:
+            # Mirror the rewritten vertices on the CPU side: the shadow auto-fit
+            # reads them through the registry and caches a box per geometry id.
+            orig["positions"] = np.array(geo["positions"], dtype=orig["positions"].dtype)
+        cache = getattr(self._engine._render_pipeline, "_geom_local_bounds", None)
+        if cache is not None:
+            cache.pop(self._geometry_id, None)
         bufs = reg.get_gpu_buffers(self._geometry_id)
         if bufs is None:
             return  # buffers not created until the first render pass
@@ -119,18 +233,25 @@ class EntityHandle:
         if stride >= 6:
             inter[:, 3:6] = geo["normals"]
         if bufs.get("has_colors"):
-            inter[:, 6:9] = geo["colors"]
+            from manifoldx.resources import srgb_to_linear
+
+            inter[:, 6:9] = srgb_to_linear(geo["colors"])  # sRGB in, linear light in the buffer
             if "surfaces" in geo:
                 inter[:, 9] = np.asarray(geo["surfaces"], dtype=np.float32)
+            if bufs.get("has_facade") and "facade" in geo:
+                inter[:, 10:14] = np.asarray(geo["facade"], dtype=np.float32).reshape(-1, 4)
         elif bufs.get("has_uvs"):
             inter[:, 6:8] = geo["uvs"]
         if bufs.get("has_joints"):
-            joints = geo["joints"] if "joints" in geo else orig["joints"]
-            inter[:, bufs["joints_offset"] // 4] = np.asarray(joints, dtype=np.uint32).view(
+            from manifoldx.skinning import pack_joints
+
+            src = geo if "joints" in geo else orig
+            inter[:, bufs["joints_offset"] // 4] = pack_joints(src["joints"], src.get("weights")).view(
                 np.float32
             )
-        self._engine._device.queue.write_buffer(bufs["vertex_buffer"], 0, inter.tobytes())
+        counters.write_buffer(self._engine._device.queue, bufs["vertex_buffer"], 0, inter.tobytes())
 
+    @_deferred.deferred_in_pipeline
     def set_material(self, material):
         """Draw this entity with `material` from the next frame on.
 
@@ -140,6 +261,7 @@ class EntityHandle:
         mat_id = self._engine._material_registry.register(material)
         self._engine.store._components["Material"][self.index, 0] = mat_id
 
+    @_deferred.deferred_in_pipeline
     def set_joints(self, matrices):
         """Pose this entity's joints: (J, 4, 4) matrices, 1 <= J <= MAX_JOINTS.
 
@@ -268,6 +390,45 @@ class _View:
     fog: bool = False
 
 
+_types_warmed = False
+_types_stop = threading.Event()  # set when the first canvas starts: the frame resolves what is left itself
+
+
+def _warm_wgpu_types() -> None:
+    """Resolve the C type strings wgpu's native backend asks cffi for, once per process, on a background thread.
+
+    cffi parses each type string the first time it is used, re-reading every typedef it knows, about 28 ms a type;
+    a first frame asks for some 75 of them, two seconds before anything shows. Started when an Engine is made, the
+    parsing overlaps what the app loads before its first frame. The thread stops once the first canvas starts,
+    since from then on it would only take cffi's lock from the frame that needs the types. A name wgpu no longer
+    has is skipped."""
+    global _types_warmed
+    if _types_warmed:
+        return
+    _types_warmed = True
+
+    def run():
+        import re
+
+        try:
+            from wgpu.backends.wgpu_native import _api
+            from wgpu.backends.wgpu_native._ffi import ffi
+
+            # In the order the backend's source names them, which is close to the order a first frame asks.
+            names = dict.fromkeys(re.findall(r'"(WGPU\w+(?: \*|\[\])?)"', Path(_api.__file__).read_text()))
+        except (ImportError, OSError):
+            return
+        for name in names:
+            if _types_stop.is_set():
+                return
+            try:
+                ffi.typeof(name)
+            except Exception:  # cffi raises its own CDefError or FFIError for a type it does not know
+                pass
+
+    threading.Thread(target=run, name="wgpu-types", daemon=True).start()
+
+
 def _clear_color(color):
     """An sRGB hex or RGB/RGBA tuple as the linear RGBA a clear colour takes."""
     if color is None:
@@ -284,6 +445,16 @@ def _clear_color(color):
     return (r, g, b, float(color[3]) if len(color) == 4 else 1.0)
 
 class Engine:
+    def __new__(cls, *args, **kwargs):
+        if cls is Engine and (args or "title" in kwargs):
+            from manifoldx._core import _selection
+
+            if _selection()[0] == "rust":
+                from manifoldx._core import _make_native_engine
+
+                return _make_native_engine(*args, **kwargs)
+        return super().__new__(cls)
+
     def __init__(
         self,
         title: str,
@@ -295,7 +466,13 @@ class Engine:
         max_fps: float = 240.0,
         max_entities: int = 100_000,
         check_numerics: bool = True,
+        pipelined: bool | None = None,
+        smooth_dt: bool = True,
     ):
+        from manifoldx._core import _validate_engine_core
+
+        _validate_engine_core()
+        _warm_wgpu_types()
         self.title = title
         self.h = height
         self.w = width
@@ -310,6 +487,18 @@ class Engine:
         self.max_fps = max_fps
         self.check = check_numerics  # Enable/disable validation warnings
         ecs.ENABLE_VALIDATION = check_numerics  # Set global flag for ECS validation
+        # Render frame N while frame N+1's systems run, in run() on a
+        # free-threaded build. Off by default; always off for headless frames.
+        # None: pipelined in run() on the free-threaded build, serial with the GIL
+        # (silently). True asks for it and warns when the GIL makes it serial.
+        self.pipelined = pipelined
+        # Wall-clock dt is smoothed over recent frames (manifoldx.frame_clock); False hands systems the raw
+        # start-to-start interval.
+        self.smooth_dt = smooth_dt
+        self._pipeline_on = False  # set by run(); `_draw_frame` obeys it
+        self._pipeline_frames = 0  # frames drawn; the first one is serial
+        self._pipeline_executor: ThreadPoolExecutor | None = None
+        self._pipeline_check = _versions._check_enabled()
 
         # Private stuff
         self._running = False
@@ -317,6 +506,8 @@ class Engine:
         self._wgpu_context = None
         self._adapter = None
         self._device = None
+        self._owns_device = False  # True when this engine requested _device itself
+        self._closed = False
         self._event_loop = None
         self._present_mode = "fifo"
         self._texture_format = wgpu.TextureFormat.bgra8unorm
@@ -342,10 +533,13 @@ class Engine:
 
         self.state = hot._state if hot._state is not None else hot.State()
         self._looks = []  # futures waiting for the next presented frame as PNG bytes (the dev server's look)
-        self._look_copy = None  # a frame copied for them, read back on the frame after
-        # Seconds the last frame spent: updating (events, async, systems), acquiring the window's
-        # next image (vsync, or the GPU behind), and rendering the rest. manifoldx run --debug reads it.
-        self.frame_split = {"update": 0.0, "acquire": 0.0, "render": 0.0}
+        self._texture_reads = {}  # read_texture futures by texture id, copied on the next frame
+        self._readbacks = []  # textures copied this frame for looks and reads, read back on the frame after
+        # Seconds the last frame spent: updating (events, async, systems), acquiring
+        # the window's next image (vsync, or the GPU behind), rendering the rest, and
+        # (in a pipelined frame) how much of the update overlapped the render.
+        # manifoldx run --debug reads it.
+        self.frame_split = {"update": 0.0, "acquire": 0.0, "render": 0.0, "overlap": 0.0}
         self._acquire_s = 0.0
 
         # Input layer — keyboard + mouse + resize. The bridge attaches to
@@ -359,6 +553,11 @@ class Engine:
 
         self.gui = _GuiRoot()
 
+        # Lines over the scene, a fixed width in screen pixels (manifoldx/lines.py).
+        from manifoldx.lines import Lines
+
+        self.lines = Lines()
+
         # GUI input bridge — routes pointer events through hit-test
         # and per-widget state. Subscribes to pointer_down/move/up at
         # construction; needs `self.gui` to already exist.
@@ -368,8 +567,19 @@ class Engine:
 
         # === ECS Infrastructure ===
         self.store = EntityStore(max_entities)
-        self.commands = CommandBuffer()
+        if self._pipeline_check:
+            self.store._watch()
+        # One command buffer per running system: the current thread's while a
+        # system runs (see _bind_commands), otherwise the frame's.
+        self._frame_commands = CommandBuffer()
+        self._command_tls = threading.local()
         self.systems = SystemRegistry()
+        # Timing of the systems phase: seconds per system name, reset by run_all,
+        # and the wall seconds of each parallel group, in run order.
+        self.system_split: dict[str, float] = {}
+        self.group_split: list[float] = []
+        # The frame pool for parallel groups, created on the first group.
+        self._frame_pool: ThreadPoolExecutor | None = None
 
         # Resource registries
         self._geometry_registry = GeometryRegistry(self._device)
@@ -395,20 +605,21 @@ class Engine:
         self._fixed_dt_value = 1 / 60
         self._last_time = None
         self._start_time = None
+        self._smooth_clock = SmoothClock()
         self.elapsed: float = 0.0
-        self.background_color = (0.1, 0.1, 0.2)  # RGB clear color; set for e.g. fog horizon
+        self._background_color = (0.1, 0.1, 0.2)  # RGB clear color; set for e.g. fog horizon
         self._executor = None
         self._process_executor = None
         self._pending_tasks = []
-        self.fog_enabled = False
-        self.fog_start = 0.0
+        self._fog_enabled = False
+        self._fog_start = 0.0
         # Points that swaying meshes part around, such as grass around whatever walks
         # through it: up to renderer.MAX_BENDERS (x, z, radius, strength) in world coordinates.
         # Inside the radius a vertex below 1 unit of its model's height leans away from
         # the point by strength times its sway height, fading out toward the edge.
-        self.benders = []
-        self.fog_end = 1.0
-        self.fog_color = (0.1, 0.1, 0.2)
+        self._benders = []
+        self._fog_end = 1.0
+        self._fog_color = (0.1, 0.1, 0.2)
 
         # Register built-in components
         Transform.register(self.store)
@@ -417,7 +628,6 @@ class Engine:
 
         # Camera for MVP matrices
         self._camera = Camera()
-        self.camera = self._camera
 
         # External lights (not in ECS)
         self._lights = []
@@ -437,6 +647,8 @@ class Engine:
         # Directional sun (separate from the point-light array). Consumed by
         # StandardMaterial as a directional term; also a shadow caster.
         self._sun = None
+        self._post = None  # manifoldx.post.Post, set by set_post
+        self._post_passes = None
         # Spot light (flashlight): cone + distance falloff, and a shadow caster.
         self._spot = None
         # Floating origin (x, z), float64: entities, camera and lights are stored
@@ -488,6 +700,19 @@ class Engine:
         """Queue an event for delivery at the start of the next frame."""
         self._event_bus.emit(event, payload)
 
+    def watch(self, *paths) -> None:
+        """Under `manifoldx run`, also reload when one of these files changes, as when a source file does.
+
+        Paths and globs (`**` recursive) are relative to the app's folder (the working directory
+        for `-m`); call it before `engine.run()`. Without `manifoldx run` it does nothing.
+
+            engine.watch("game/regions.toml", "data/*.src")
+        """
+        from manifoldx import hot
+
+        if hot._watched is not None:
+            hot._watched.extend(paths)
+
     def tick(self):
         """Return a future that resolves at the next frame boundary."""
         return self._frame_waiters.add_tick()
@@ -537,11 +762,155 @@ class Engine:
         if exc is not None:
             self._task_errors.append(exc)
 
-    def system(self, func):
-        """Decorator to register a system function.
+    @property
+    def commands(self) -> CommandBuffer:
+        """The command buffer of the running system, or the frame's buffer outside one."""
+        bound = getattr(self._command_tls, "buffer", None)
+        return self._frame_commands if bound is None else bound
 
+    @contextmanager
+    def _bind_commands(self, buf: CommandBuffer | None):
+        """Bind `buf` as this thread's command buffer until the block ends.
+
+        A parallel system's commands go to its own buffer, which the group
+        appends to the frame's in registration order once every system finished.
+        """
+        previous = getattr(self._command_tls, "buffer", None)
+        self._command_tls.buffer = buf
+        try:
+            yield
+        finally:
+            self._command_tls.buffer = previous
+
+    def _deferring(self) -> bool:
+        """Whether this thread defers render-state writes into the command buffer."""
+        return _deferred.deferring(self)
+
+    @contextmanager
+    def _defer_calls(self):
+        """Defer this thread's engine calls into its command buffer until the block ends.
+
+        The switch a pipelined frame sets around its systems (PR D), and what
+        tests use. Off by default: with it off every call acts at once, as before.
+        The commands run at the frame's apply step; here, `commands.execute`.
+        """
+        with _deferred.defer_calls(self):
+            yield
+
+    @contextmanager
+    def _in_system(self, name: str):
+        """Mark this thread as running system `name`, so its deferred calls and bench spans note it."""
+        previous = getattr(self._command_tls, "system_name", None)
+        self._command_tls.system_name = counters.system.name = name
+        try:
+            yield
+        finally:
+            self._command_tls.system_name = counters.system.name = previous
+
+    # === Render-state fields behind deferring properties ===
+    # A plain attribute write from a system would race the render; these
+    # setters queue the write as a CALL while the thread defers, and act at
+    # once otherwise. The renderer reads the properties, never the fields.
+
+    @property
+    def camera(self) -> Camera:
+        """The camera the render draws with."""
+        return self._camera
+
+    @camera.setter
+    def camera(self, value) -> None:
+        if self._deferring():
+            _deferred.defer(self, setattr, self, "_camera", value)
+            return
+        self._camera = value
+
+    @property
+    def background_color(self):
+        """The clear colour (RGB, linear) of a frame drawn without a background."""
+        return self._background_color
+
+    @background_color.setter
+    def background_color(self, value) -> None:
+        if self._deferring():
+            _deferred.defer(self, setattr, self, "_background_color", value)
+            return
+        self._background_color = value
+
+    @property
+    def fog_enabled(self) -> bool:
+        return self._fog_enabled
+
+    @fog_enabled.setter
+    def fog_enabled(self, value) -> None:
+        if self._deferring():
+            _deferred.defer(self, setattr, self, "_fog_enabled", value)
+            return
+        self._fog_enabled = value
+
+    @property
+    def fog_start(self) -> float:
+        return self._fog_start
+
+    @fog_start.setter
+    def fog_start(self, value) -> None:
+        if self._deferring():
+            _deferred.defer(self, setattr, self, "_fog_start", value)
+            return
+        self._fog_start = value
+
+    @property
+    def fog_end(self) -> float:
+        return self._fog_end
+
+    @fog_end.setter
+    def fog_end(self, value) -> None:
+        if self._deferring():
+            _deferred.defer(self, setattr, self, "_fog_end", value)
+            return
+        self._fog_end = value
+
+    @property
+    def fog_color(self):
+        return self._fog_color
+
+    @fog_color.setter
+    def fog_color(self, value) -> None:
+        if self._deferring():
+            _deferred.defer(self, setattr, self, "_fog_color", value)
+            return
+        self._fog_color = value
+
+    @property
+    def benders(self):
+        """Up to renderer.MAX_BENDERS (x, z, radius, strength) points that swaying meshes part around.
+
+        While the thread defers, this is a view whose mutations are queued.
+        """
+        return _deferred.deferring_list(self, self._benders)
+
+    @benders.setter
+    def benders(self, value) -> None:
+        value = list(value)
+        if self._deferring():
+            _deferred.defer(self, setattr, self, "_benders", value)
+            return
+        self._benders = value
+
+    def _get_frame_pool(self) -> ThreadPoolExecutor:
+        """The pool a group runs on: one thread per core, created on first use."""
+        if self._frame_pool is None:
+            self._frame_pool = ThreadPoolExecutor(os.cpu_count() or 1, thread_name_prefix="manifoldx-frame")
+        return self._frame_pool
+
+    def system(self, func=None, *, parallel: bool = False):
+        """Decorator to register a system function, bare or with `parallel=True`.
+
+        Consecutive `parallel=True` systems form a group and run at the same
+        time, each on its own command buffer; a system without it is a barrier.
         Parses Query type hints to determine which components to query.
         """
+        if func is None:  # @engine.system(parallel=...)
+            return lambda f: self.system(f, parallel=parallel)
         import inspect
         from manifoldx.systems import Query
 
@@ -560,15 +929,17 @@ class Engine:
                     elif hasattr(c, "__name__"):
                         component_names.append(c.__name__)
 
-        self.systems.register(func, component_names)
+        self.systems.register(func, component_names, parallel=parallel)
         return func
 
     def remove_system(self, func) -> None:
         """Unregister a system added with `@engine.system`.
 
         Safe to call from inside any system, the one being removed included; a
-        removed system does not run again, the current frame included. Raises
-        ValueError if `func` is not a registered system.
+        removed system does not run again, the current frame included. A
+        parallel system removed before its group starts is skipped; one removed
+        while its group is running finishes this frame. Raises ValueError if
+        `func` is not a registered system.
         """
         self.systems.remove(func)
 
@@ -597,6 +968,7 @@ class Engine:
         """
         return self._volume_registry.register(data, name=name)
 
+    @_deferred.deferred_in_pipeline
     def update_volume(self, handle: int, data: "np.ndarray") -> None:
         """Replace voxel data for a registered volume. Same shape required.
 
@@ -647,10 +1019,12 @@ class Engine:
         self._compute_runner.register(cls)
         return cls
 
+    @_deferred.deferred_in_pipeline
     def set_lights(self, lights: list):
         """Set external lights (passed to renderer, not in ECS)."""
         self._lights = lights
 
+    @_deferred.deferred_in_pipeline
     def add_light(self, light):
         """Add a single light to the external lights list."""
         self._lights.append(light)
@@ -705,6 +1079,7 @@ class Engine:
         """The floating origin (x, z) in world coordinates, float64."""
         return self._origin
 
+    @_deferred.deferred_in_pipeline
     def set_origin(self, x: float, z: float) -> None:
         """Move the floating origin: every entity then draws at pos - origin.
 
@@ -745,6 +1120,7 @@ class Engine:
         for gid in pending - used:
             self._geometry_registry.release(gid)
 
+    @_deferred.deferred_in_pipeline
     def enable_fog(self, start, end, color=None):
         """Linear distance fog for StandardMaterial; color defaults to background_color."""
         self.fog_enabled = True
@@ -752,6 +1128,7 @@ class Engine:
         self.fog_end = float(end)
         self.fog_color = tuple(color) if color is not None else tuple(self.background_color)
 
+    @_deferred.deferred_in_pipeline
     def set_sun(self, light):
         """Set the single directional sun (a DirectionalLight).
 
@@ -761,6 +1138,17 @@ class Engine:
         """
         self._sun = light
 
+    def set_post(self, **effects):
+        """Turn screen-space effects on or off after the main pass (manifoldx.post): ssao, bloom, shafts
+        (light shafts from the sun), grade (a colour grade) and fxaa. Each takes its settings
+        (`ssao=SSAO(radius=2)`), True for its defaults, or None/False to turn it off; effects not named
+        keep their state. All off draws the frame as before. Returns the Post now in force."""
+        from manifoldx.post import Post
+
+        self._post = (self._post or Post()).changed(**effects)
+        return self._post
+
+    @_deferred.deferred_in_pipeline
     def set_spot(self, light):
         """Set the single spot light (a SpotLight) — a flashlight cone with
         angular + distance falloff. Consumed by StandardMaterial; when shadows
@@ -768,6 +1156,7 @@ class Engine:
         """
         self._spot = light
 
+    @_deferred.deferred_in_pipeline
     def enable_shadows(
         self,
         target=(0.0, 0.0, 0.0),
@@ -778,6 +1167,8 @@ class Engine:
         bias=0.005,
         pcf_radius=1,
         auto_fit=True,
+        cascades=1,
+        shadow_distance=None,
     ):
         """Enable directional shadow mapping for the sun set via set_sun().
 
@@ -786,7 +1177,19 @@ class Engine:
         auto_fit: when True (default), the shadow frustum is fit to the scene's
         bounding sphere every frame and target/extent/near/far are ignored. Set
         False to drive the ortho box manually via target/extent/near/far.
+        cascades: how many maps of `resolution` squared share the camera's view,
+        1 to 4. With 1 (default) one map covers the box above. With more, the view
+        from the camera's near plane to `shadow_distance` splits into that many
+        slices, each with its own map, so shadows are sharp near the camera and
+        still reach far; target/extent/near/far/auto_fit and bias are then unused
+        (each cascade sets its bias from its texel size). Spot lights keep one map.
+        shadow_distance: how far from the camera cascades cast, in metres; default
+        the camera's far plane, at most 300.
         """
+        from manifoldx.shadow import MAX_CASCADES
+
+        if not 1 <= int(cascades) <= MAX_CASCADES:
+            raise ValueError(f"cascades must be 1 to {MAX_CASCADES}, got {cascades}")
         self._shadow_config = {
             "target": tuple(target),
             "extent": float(extent),
@@ -796,8 +1199,11 @@ class Engine:
             "bias": float(bias),
             "pcf_radius": int(pcf_radius),
             "auto_fit": bool(auto_fit),
+            "cascades": int(cascades),
+            "shadow_distance": None if shadow_distance is None else float(shadow_distance),
         }
 
+    @_deferred.deferred_in_pipeline
     def set_environment(self, env):
         """Set the IBL environment.
 
@@ -907,7 +1313,7 @@ class Engine:
             if self._loading_panel is None:
                 self._loading_panel = Panel(
                     children=[ValueDisplay(getter=self._loading_line, min_width=200)],
-                    anchor="top-left",
+                    anchor="center",
                     style_overrides={
                         "width": 230,
                         "height": 40,
@@ -917,10 +1323,6 @@ class Engine:
                     },
                 )
                 self.gui.append(self._loading_panel)
-            # anchors other than top-left paint top-left (manifoldx#13): centre by offset
-            # offsets are in UI pixels, so centre in the scaled viewport
-            s = self.gui.effective_scale(self.h)
-            self._loading_panel.offset = (self.w / s / 2 - 115, self.h / s / 2 - 20)
         elif self._loading_panel is not None:
             self.gui.remove(self._loading_panel)
             self._loading_panel = None
@@ -1027,11 +1429,11 @@ class Engine:
         dt = (current_time - self._last_time) / 1_000_000_000
         self._last_time = current_time
         self.elapsed = (current_time - self._start_time) / 1_000_000_000
-        return dt
+        return self._smooth_clock.step(dt) if self.smooth_dt else dt
 
     # === Spawn & Destroy ===
-    def spawn(self, *args, n: int = 1, **kwargs):
-        """Spawn entities - register components immediately, then emit SPAWN command."""
+    def _spawn_data(self, n: int, args: tuple, kwargs: dict):
+        """Turn a spawn's components into the arrays the store writes, and the first geometry id."""
         # Handle Mesh, Material, and Transform component objects
         processed_kwargs = {}
         mesh_geo_id = None
@@ -1075,13 +1477,30 @@ class Engine:
         if isinstance(t, Transform) and t._pos is not None and self._origin != (0.0, 0.0):
             rel = np.asarray(t._pos, np.float64) - np.array([self._origin[0], 0.0, self._origin[1]])
             processed_kwargs["Transform"][:, 0:3] = rel.astype(np.float32)
+        return processed_kwargs, mesh_geo_id
 
-        # NOW spawn the entities immediately (not deferred)
-        if n > 0:
+    def spawn(self, *args, n: int = 1, **kwargs):
+        """Spawn n entities now, with these components, and return a handle to the first (None for n=0);
+        its `indices` holds all n entity indices, which need not be consecutive.
+
+        From a parallel system the indices are reserved now (so the handle is
+        valid at once) and the rows, the alive bit and the hooks are written
+        after its group, in registration order with its siblings' writes.
+        While a thread defers calls, the same holds until the apply step.
+        """
+        processed_kwargs, mesh_geo_id = self._spawn_data(n, args, kwargs)
+        if n <= 0:
+            return None
+        if self._deferring():
+            indices = self.store.reserve(n)
+            _deferred.defer(self, self.store.write_reserved, indices, **processed_kwargs)
+        else:
             indices = self.store.spawn(n, **processed_kwargs)
-            return EntityHandle(self, int(indices[0]), mesh_geo_id)
-        return None
+        handle = EntityHandle(self, int(indices[0]), mesh_geo_id)
+        handle.indices = indices
+        return handle
 
+    @_deferred.deferred_in_pipeline
     def set_joints(self, indices, matrices):
         """Pose many skinned entities in one call: matrices[k] poses entity indices[k].
 
@@ -1113,6 +1532,34 @@ class Engine:
                 )
         self._render_pipeline._joints.set_many(idx, m)
 
+    def bake_poses(self, frames, into: int | None = None) -> int:
+        """Keep a clip of (K, J, 4, 4) poses on the GPU, shared by every entity that plays it; returns its id.
+
+        A looping cycle bakes its first pose again as the last frame, so position K - 1 equals 0. With `into`,
+        a clip id of the same K frames, the poses replace that clip's in place: clips are never freed, so a
+        caller that keeps baking new ones reuses those nobody plays.
+        """
+        return self._render_pipeline._joints.bake(frames, at=into)
+
+    def set_pose_frames(self, indices, clip, positions):
+        """Draw entities `indices` at `positions` (frames, 0 to K - 1) of the baked `clip` (one or one each).
+
+        The GPU blends frame floor(p) with the next, so moving a crowd costs one u32 per entity a frame and
+        no matrices; `set_joints` on an entity gives it its own pose again.
+        """
+        self._render_pipeline._joints.play(indices, clip, positions)
+
+    @_deferred.deferred_in_pipeline
+    def set_material(self, entity, material) -> None:
+        """Draw `entity` (an EntityHandle or an entity index) with `material` from the
+        next frame on, as EntityHandle.set_material does. Raises ValueError when the
+        entity is not alive.
+        """
+        index = entity.index if isinstance(entity, EntityHandle) else int(entity)
+        if not (0 <= index < len(self.store._alive) and self.store._alive[index]):
+            raise ValueError(f"set_material: entity {index} is not alive")
+        self.store._components["Material"][index, 0] = self._material_registry.register(material)
+
     def destroy(self, indices):
         """Destroy entities matching condition by emitting DESTROY command."""
         if indices is None:
@@ -1143,7 +1590,7 @@ class Engine:
         self.gui.clear()
         if self._loading_panel is not None:
             self.gui.append(self._loading_panel)
-        self._gui_bridge._captured = None  # a drag on a removed widget ends here
+        self._gui_bridge._captured = {}  # a drag on a removed widget ends here
 
     # === Canvas Initialization ===
 
@@ -1161,15 +1608,24 @@ class Engine:
         w, h = canvas.get_logical_size()
         self.input._viewport_size = (int(round(w)), int(round(h)))
 
+        _types_stop.set()
         # Get the wgpu context from the canvas
         self._wgpu_context = canvas.get_wgpu_context()
 
         if gpu is not None:
             self._adapter, self._device, self._texture_format = gpu
+            self._owns_device = False
         else:
             # Request adapter and device (use sync API to avoid deprecation warnings)
             self._adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
-            self._device = self._adapter.request_device_sync()
+            # indirect-first-instance lets the mesh pass replay one render bundle (render/passes/mesh.py)
+            features = [f for f in ("indirect-first-instance",) if f in self._adapter.features]
+            from manifoldx import gputime
+
+            if gputime.wanted(self._adapter):  # GPU time per pass (gpu_timings)
+                features.append("timestamp-query")
+            self._device = self._adapter.request_device_sync(required_features=features)
+            self._owns_device = True
 
             # Get preferred texture format from canvas context
             # Configure the swap chain (sRGB target: it encodes gamma, once)
@@ -1192,6 +1648,39 @@ class Engine:
 
     # === Frame Rendering (shared by run() and render()) ===
 
+    def _get_pipeline_executor(self) -> ThreadPoolExecutor:
+        """The systems thread of a pipelined frame, one frame at a time."""
+        if self._pipeline_executor is None:
+            self._pipeline_executor = ThreadPoolExecutor(
+                1, thread_name_prefix="manifoldx-systems"
+            )
+        return self._pipeline_executor
+
+    def _version_state(self) -> dict:
+        """What the render reads, as version numbers, for MANIFOLDX_PIPELINE=check."""
+        camera = self._camera
+        lights = [self._sun, self._spot, *self._lights]
+        return {
+            "the entity store": self.store._version_value,
+            "the geometry registry": self._geometry_registry._version_value,
+            "the material registry": self._material_registry._version_value,
+            "the volume registry": self._volume_registry._version_value,
+            "the camera": (id(camera), getattr(getattr(camera, "_version", None), "value", None)),
+            "the lights": tuple(
+                (id(light), getattr(getattr(light, "_version", None), "value", None))
+                for light in lights
+            ),
+        }
+
+    def _check_versions(self, before: dict) -> None:
+        """Fail if a structure the render read changed while it ran."""
+        after = self._version_state()
+        for name, version in before.items():
+            if after[name] != version:
+                raise RuntimeError(
+                    f"pipelined frame: {name} changed while the render read it"
+                )
+
     def _draw_frame(self):
         """Draw a single frame. Backend-agnostic - used by both run() and render()."""
         started = time.perf_counter()
@@ -1209,6 +1698,7 @@ class Engine:
             return False
 
         dt = self._compute_dt()
+        is_fixed = self._use_fixed_dt
         self._last_dt = dt
 
         # Step 2: resolve frame waiters (tick / delay / elapsed_at)
@@ -1242,43 +1732,122 @@ class Engine:
         # Step 4: pump asyncio loop (async handlers + waiter wakers).
         self._pump_aio_loop()
 
-        # Step 5: run user systems (may emit commands).
-        self.systems.run_all(self, dt)
+        # The first frame is serial: its systems have to run before anything
+        # can render. A dev-channel look also takes the serial path, so the
+        # frame it captures is the one its systems made.
+        pipeline = self._pipeline_on and self._pipeline_frames > 0 and not self._looks
+        pipeline = pipeline and not self._texture_reads
+        if not pipeline:
+            # Step 5: run user systems (may emit commands).
+            self.systems.run_all(self, dt)
 
-        # Step 6: flush command buffer (events + handlers + systems).
-        # Commands queued between frames (async tasks resumed by the running loop
-        # in run() mode) are still in the buffer here, so they are not lost.
-        self.commands.execute(self.store)
-        self.commands.clear()
+            # Step 6: flush command buffer (events + handlers + systems).
+            # Commands queued between frames (async tasks resumed by the running
+            # loop in run() mode) are still in the buffer here, so they are not lost.
+            self.commands.execute(self.store)
+            self.commands.clear()
+            self._free_geometries()
+
+            # Step 7: GPU compute systems.
+            self._compute_runner.run_all(dt)
+            self._frame_index += 1
+
+            # Under a fixed timestep the clock is the sum of the steps simulated so
+            # far: this step is done, so the next frame (and every reader after it)
+            # sees one more dt. Wall-clock mode leaves elapsed to _compute_dt.
+            if is_fixed:
+                self.elapsed += dt
+
+            updated = time.perf_counter()
+            self._render_only(dt)
+            self.frame_split = {
+                "update": updated - started,
+                "acquire": self._acquire_s,
+                "render": time.perf_counter() - updated - self._acquire_s,
+                "overlap": 0.0,
+            }
+            self._pipeline_frames += 1
+            return True  # Continue rendering
+
+        # Pipelined: hand this frame's systems to one worker, draw the state the
+        # last frame applied while they run, then wait and apply their buffers.
+        systems_buffer = CommandBuffer()
+
+        def run_systems():
+            with self._bind_commands(systems_buffer), self._defer_calls():
+                self.systems.run_all(self, dt, defer=True)
+
+        systems_started = time.perf_counter()
+        systems = self._get_pipeline_executor().submit(run_systems)
+        render_started = time.perf_counter()
+        render_error: BaseException | None = None
+        try:
+            self._render_only(dt)
+        except BaseException as error:  # wait for the worker, then surface this one
+            render_error = error
+        render_ended = time.perf_counter()
+        systems_error: BaseException | None = None
+        try:
+            systems.result()
+        except BaseException as error:
+            systems_error = error
+        systems_ended = time.perf_counter()
+
+        if render_error is not None:
+            raise render_error
+        if systems_error is not None:
+            raise systems_error
+
+        # Step 6: events and handlers queued theirs before the systems started;
+        # the systems' buffer follows, so apply both in call order.
+        self._frame_commands.extend(systems_buffer)
+        self._frame_commands.execute(self.store)
+        self._frame_commands.clear()
         self._free_geometries()
 
         # Step 7: GPU compute systems.
         self._compute_runner.run_all(dt)
         self._frame_index += 1
+        if is_fixed:
+            self.elapsed += dt
 
         updated = time.perf_counter()
-        self._render_only(dt)
-        self.frame_split = {"update": updated - started, "acquire": self._acquire_s,
-                            "render": time.perf_counter() - updated - self._acquire_s}
+        render_seconds = render_ended - render_started
+        self.frame_split = {
+            "update": (updated - started) - render_seconds,
+            "acquire": self._acquire_s,
+            "render": render_seconds - self._acquire_s,
+            "overlap": max(
+                0.0,
+                min(systems_ended, render_ended) - max(systems_started, render_started),
+            ),
+        }
+        self._pipeline_frames += 1
         return True  # Continue rendering
 
     def _render_only(self, dt):
         """Steps 8 onward of _draw_frame: draw the current state, no simulation."""
+        before = self._version_state() if self._pipeline_check else None
         # Step 8: render pipeline.
         self._render_pipeline.run(self, dt)
         try:
             self._draw_passes()
         finally:
             self._render_pipeline.end_frame()
+        if before is not None:
+            self._check_versions(before)
 
     def _draw_passes(self):
 
         # Ensure render pipeline is initialized
         self._render_pipeline._ensure_pipeline(self._device, self._texture_format)
 
-        if self._look_copy is not None:  # the GPU finished last frame's copy by now
-            copy, self._look_copy = self._look_copy, None
-            copy.finish()
+        readbacks, self._readbacks = self._readbacks, []
+        for readback in readbacks:  # the GPU finished last frame's copies by now
+            readback.finish()
+        timer = self._gpu_timer()
+        if timer is not None and timer.pending is not None:
+            timer.read()
 
         # Get the next frame's texture and create view; waiting here is vsync or the GPU behind
         acquiring = time.perf_counter()
@@ -1291,11 +1860,21 @@ class Engine:
         if tex_size != self._depth_texture_size:
             self._depth_texture = self._device.create_texture(
                 size=(tex_size[0], tex_size[1], 1),
-                format=wgpu.TextureFormat.depth24plus,
-                usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
+                format=wgpu.TextureFormat.depth32float,
+                usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.TEXTURE_BINDING,  # post reads it
             )
             self._depth_texture_view = self._depth_texture.create_view()
             self._depth_texture_size = tex_size
+
+        post = self._post if self._post is not None and self._post.active() else None
+        scene_view = texture_view
+        if post is not None:
+            from manifoldx.post import PostPasses
+
+            if self._post_passes is None or self._post_passes.fmt != self._texture_format:
+                self._post_passes = PostPasses(self._device, self._texture_format)
+            self._post_passes.resize(tex_size)
+            scene_view = self._post_passes.scene
 
         # Second cameras first: each view is its own submit, so its globals and
         # instance uploads land before the main pass overwrites them.
@@ -1311,9 +1890,10 @@ class Engine:
 
         # Create render pass with clear color and depth attachment
         render_pass = command_encoder.begin_render_pass(
+            timestamp_writes=None if timer is None else timer.writes("main"),
             color_attachments=[
                 {
-                    "view": texture_view,
+                    "view": scene_view,
                     "resolve_target": None,
                     "clear_value": (*self.background_color, 1.0),
                     "load_op": wgpu.LoadOp.clear,
@@ -1322,18 +1902,32 @@ class Engine:
             ],
             depth_stencil_attachment={
                 "view": self._depth_texture_view,
-                "depth_clear_value": 1.0,
+                "depth_clear_value": 0.0,
                 "depth_load_op": wgpu.LoadOp.clear,
                 "depth_store_op": wgpu.StoreOp.store,
             },
         )
 
         # Issue draw calls via render pipeline
-        self._render_pipeline.render(self, render_pass)
+        self._render_pipeline.render(self, render_pass, gui=post is None)
 
         # End render pass
         render_pass.end()
 
+        if post is not None:  # the effects into the swapchain, then the GUI over them
+            self._post_passes.run(post, command_encoder, texture_view, self._depth_texture_view, self._camera,
+                                  self._sun, timer, self.background_color)
+            gui_pass = command_encoder.begin_render_pass(
+                color_attachments=[{"view": texture_view, "resolve_target": None, "load_op": wgpu.LoadOp.load,
+                                    "store_op": wgpu.StoreOp.store}],
+                depth_stencil_attachment={"view": self._depth_texture_view, "depth_load_op": wgpu.LoadOp.load,
+                                          "depth_store_op": wgpu.StoreOp.store},
+            )
+            self._render_pipeline.render_gui(self, gui_pass)
+            gui_pass.end()
+
+        if timer is not None:
+            timer.resolve(command_encoder)
         # Submit command buffer
         self._device.queue.submit([command_encoder.finish()])
 
@@ -1341,7 +1935,8 @@ class Engine:
             looks, self._looks = self._looks, []
             from manifoldx import devchannel
 
-            self._look_copy = devchannel.Readback(self._device, texture, self._texture_format, looks)
+            self._readbacks.append(devchannel.Readback(self._device, texture, self._texture_format,
+                                                       looks, encode=devchannel.png))
 
     def log(self, message: str) -> None:
         """A line for the dev log under `manifoldx run` (its page, /api/log, .manifoldx/log.txt); nothing otherwise.
@@ -1362,7 +1957,8 @@ class Engine:
         `background` is the clear colour in sRGB, like GUI colours: a hex string or an
         RGB or RGBA tuple in [0, 1] (default: the engine's background, opaque). The
         world's fog applies only with fog=True: fog grows with distance from the
-        camera, and a minimap camera high above the ground would come out pale."""
+        camera, and a minimap camera high above the ground would come out pale.
+        read_texture(handle) reads the texture's pixels back as a numpy array."""
         from manifoldx.textures import TextureHandle
 
         if self._device is None:
@@ -1378,7 +1974,7 @@ class Engine:
         )
         depth = self._device.create_texture(
             size=(w, h, 1),
-            format=wgpu.TextureFormat.depth24plus,
+            format=wgpu.TextureFormat.depth32float,
             usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
         )
         sampler = self._device.create_sampler(
@@ -1397,25 +1993,64 @@ class Engine:
                                        _clear_color(background), fog)
         return handle
 
+    @_deferred.deferred_in_pipeline
     def refresh_texture(self, handle) -> None:
         """Render a render_to_texture view again on the next frame."""
         self._views[handle.id].pending = True
 
+    @_deferred.deferred_in_pipeline
     def set_texture_live(self, handle, live: bool) -> None:
         """Render a render_to_texture view every frame (True) or only on request."""
         self._views[handle.id].live = bool(live)
 
+    @_deferred.deferred_in_pipeline
     def drop_texture(self, handle) -> None:
         """Stop rendering a render_to_texture view; its texture keeps the last image."""
         self._views.pop(handle.id, None)
 
+    def read_texture(self, handle):
+        """Read a texture's pixels back from the GPU, without stalling the frame.
+
+        `handle` is the TextureHandle that render_to_texture returns. The method returns a
+        concurrent.futures.Future that resolves to a numpy array of shape (height, width, 3),
+        dtype uint8, holding the texture's RGB pixels in sRGB, the way they would appear on
+        screen. The copy is queued on the next frame, after the texture renders, and read
+        on the frame after that, so the future is done after one or two more frames, from
+        the window's loop or from render_frame calls alike; nothing resolves it while no
+        frames are drawn. A texture made with live=False that has not rendered yet is read
+        after its first render, not before; one that already rendered is read as it stands,
+        and refresh_texture before read_texture reads it after it renders again. The future
+        holds an exception instead when the copy fails, for a texture that cannot be copied."""
+        from concurrent.futures import Future
+
+        future = Future()
+        self._texture_reads.setdefault(handle.id, (handle, []))[1].append(future)
+        return future
+
+    def _copy_reads(self, rendering) -> None:
+        """Queue the copies read_texture asked for, of textures that will not render this
+        frame (now) or of those in `rendering`, the ids just rendered."""
+        from manifoldx import devchannel
+
+        reads = self._texture_reads
+        for tid in list(reads):
+            view = self._views.get(tid)
+            if (view is not None and (view.live or view.pending)) and tid not in rendering:
+                continue
+            handle, futures = reads.pop(tid)
+            self._readbacks.append(devchannel.Readback(self._device, handle.texture,
+                                                       handle.texture.format, futures))
+
     def _render_views(self) -> None:
         views = [v for v in self._views.values() if v.live or v.pending]
+        if self._texture_reads:
+            self._copy_reads(())  # textures that do not render this frame hold their last image
         if not views:
             return
         saved = (self._camera, self.w, self.h, self.fog_enabled)
+        timer = self._gpu_timer()
         try:
-            for view in views:
+            for i, view in enumerate(views):
                 view.pending = False
                 self._camera = view.camera
                 self.fog_enabled = saved[3] and view.fog
@@ -1423,6 +2058,8 @@ class Engine:
                 encoder = self._device.create_command_encoder()
                 bg = view.background or (*self.background_color, 1.0)
                 render_pass = encoder.begin_render_pass(
+                    timestamp_writes=None if timer is None else timer.writes("views", begin=i == 0,
+                                                                             end=i == len(views) - 1),
                     color_attachments=[{
                         "view": view.handle.view,
                         "resolve_target": None,
@@ -1432,7 +2069,7 @@ class Engine:
                     }],
                     depth_stencil_attachment={
                         "view": view.depth_view,
-                        "depth_clear_value": 1.0,
+                        "depth_clear_value": 0.0,
                         "depth_load_op": wgpu.LoadOp.clear,
                         "depth_store_op": wgpu.StoreOp.store,
                     },
@@ -1440,12 +2077,34 @@ class Engine:
                 self._render_pipeline._render_scene_passes(self, render_pass)
                 render_pass.end()
                 self._device.queue.submit([encoder.finish()])
+                if view.handle.id in self._texture_reads:
+                    self._copy_reads((view.handle.id,))
         finally:
             self._camera, self.w, self.h, self.fog_enabled = saved
 
     # One frame is enough: shadows and IBL are complete on the first frame
     # (measured: identical output for 1, 2 and 3 frames, with shadows and with IBL).
     _STILL_FRAMES = 1
+
+    def _gpu_timer(self):
+        """The GPU timer (manifoldx.gputime) once the device can time passes, else None."""
+        timer = getattr(self, "_gpu_timer_obj", False)
+        if timer is False:
+            from manifoldx import gputime
+
+            device = getattr(self, "_device", None)
+            if device is None:
+                return None
+            ok = gputime.wanted(self._adapter) and "timestamp-query" in device.features
+            timer = self._gpu_timer_obj = gputime.GpuTimer(device) if ok else None
+        return timer
+
+    def gpu_timings(self) -> dict | None:
+        """The GPU time of the newest frame read back, in milliseconds per pass ("views" for all second
+        cameras together, "shadow", "main") and "total" from the first pass's start to the last's end; None
+        without timestamp queries on this adapter, with MANIFOLDX_GPU_TIMINGS=0, or before two frames."""
+        timer = self._gpu_timer()
+        return None if timer is None or timer.last is None else dict(timer.last)
 
     def render_frame(
         self, *, supersample: int = 2, pass_: str = "beauty", groups=None, dt: float = 1 / 30
@@ -1495,7 +2154,6 @@ class Engine:
             self.set_fixed_timestep(dt)
         self._settle()
         rgb = self._draw_still()
-        self.elapsed += self._fixed_dt_value
         if supersample == 1:
             return rgb
         small = rgb.reshape(self.h, ss, self.w, ss, 3).mean(axis=(1, 3))
@@ -1517,13 +2175,14 @@ class Engine:
 
         return export_engine(self, path, names=names, extras=extras, strict=strict)
 
-    def _ensure_offscreen(self, supersample: int):
+    def _ensure_offscreen(self, supersample: int, gpu=None):
+        """gpu is (adapter, device, texture_format) to reuse, as _init_canvas takes it."""
         size = (self.w * supersample, self.h * supersample)
         if self._still_size is None:
-            from manifoldx.backends import get_offscreen_canvas
+            from manifoldx.backends import get_headless_canvas
 
             self._follow_resize = False
-            self._init_canvas(get_offscreen_canvas(width=size[0], height=size[1]))
+            self._init_canvas(get_headless_canvas(width=size[0], height=size[1]), gpu=gpu)
             self._running = True
             self._fire_startup()
             self._settle()
@@ -1535,14 +2194,21 @@ class Engine:
             )
 
     def _draw_still(self, simulate: bool = True) -> np.ndarray:
-        frame = None
-        for _ in range(self._STILL_FRAMES):
-            if simulate:
-                self._draw_frame()
-            else:
-                self._render_only(getattr(self, "_last_dt", 0.0) or 0.0)
-            frame = self._render_canvas.draw()
-        return np.asarray(frame)[:, :, :3].copy()
+        # Headless frames are always serial, whatever the constructor says: a
+        # still's systems have to have run before it is drawn.
+        pipeline = self._pipeline_on
+        self._pipeline_on = False
+        try:
+            frame = None
+            for _ in range(self._STILL_FRAMES):
+                if simulate:
+                    self._draw_frame()
+                else:
+                    self._render_only(getattr(self, "_last_dt", 0.0) or 0.0)
+                frame = self._render_canvas.draw()
+            return _drop_alpha(np.asarray(frame))
+        finally:
+            self._pipeline_on = pipeline
 
     def _flat_for_label(self, label: int):
         from manifoldx.resources import FlatMaterial
@@ -1607,6 +2273,7 @@ class Engine:
         others = np.setdiff1d(alive, meshes)
         saved_mats = mats[alive].copy()
         saved_view = (self.background_color, self._environment, self.fog_enabled, self.gui)
+        saved_post, self._post = self._post, None  # labels must reach the read-back exact
         try:
             assign(mats, meshes)
             self.store._alive[others] = False  # not drawn by any pass
@@ -1614,11 +2281,15 @@ class Engine:
             self._environment = None
             self.fog_enabled = False
             self.gui = _GuiRoot()
-            return self._draw_still(simulate=False)
+            lines_visible, self.lines.visible = self.lines.visible, False  # lines carry no ids
+            rgb = self._draw_still(simulate=False)
+            self.lines.visible = lines_visible
+            return rgb
         finally:
             mats[alive] = saved_mats
             self.store._alive[others] = True
             self.background_color, self._environment, self.fog_enabled, self.gui = saved_view
+            self._post = saved_post
 
     def _pump_aio_loop(self) -> None:
         """Drive the engine's asyncio loop until quiescent (when applicable).
@@ -1686,9 +2357,46 @@ class Engine:
                 self._aio_loop.close()
         if self._render_canvas is not None:
             self._input_bridge.detach(self._render_canvas)
+        self._shutdown_task_workers()
+        if self._frame_pool is not None:
+            self._frame_pool.shutdown(wait=False, cancel_futures=True)
+            self._frame_pool = None
+        if self._pipeline_executor is not None:
+            self._pipeline_executor.shutdown(wait=False, cancel_futures=True)
+            self._pipeline_executor = None
+
+    def _shutdown_task_workers(self):
         for executor in (self._executor, self._process_executor):
             if executor is not None:
                 executor.shutdown(wait=False, cancel_futures=True)
+        self._pending_tasks.clear()
+
+    def close(self) -> None:
+        """Stop the engine and free the GPU device it requested; safe to call twice.
+
+        Fires 'shutdown' and stops async tasks and background workers, as a hot
+        reload does. A device passed in with `gpu=` belongs to its owner and stays
+        up. Call it when a script builds many engines, such as one render_frame
+        engine per image: on free-threaded Python an engine left to the garbage
+        collector keeps its device long enough to exhaust GPU memory.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._detach()
+        if self._owns_device and self._device is not None:
+            self._device.destroy()
+        # The engine's parts point back at it (input and GUI bridges, compute
+        # runner), and in wgpu a device and its queue point at each other, so
+        # only the collector frees a device. Drop every attribute, then collect
+        # once: the device is freed now, not when the collector next runs.
+        # A closed engine is not usable again.
+        self.__dict__.clear()
+        self._closed = True
+        gc.collect()
+
+    def scene(self, name):
+        raise RuntimeError("Engine.scene requires the installed native core")
 
     def run(self):
         """Run the engine with real-time rendering.
@@ -1716,6 +2424,14 @@ class Engine:
         self._init_canvas(canvas)
 
         self._running = True
+        self._pipeline_frames = 0  # the first frame of a run is serial
+        if self.pipelined is not False:
+            if _gil_is_on():
+                if self.pipelined:
+                    _warn_pipeline_gil()
+                self._pipeline_on = False
+            else:
+                self._pipeline_on = True
 
         # 'startup' fires on the first frame, inside the running loop (see _run_loop).
         self._startup_pending = True
@@ -1794,62 +2510,70 @@ class Engine:
 
         self._running = True
 
+        # Video rendering is headless: never pipeline it.
+        self._pipeline_on = False
+
         # Set up video writer with imageio-ffmpeg
         writer = self._get_video_writer(output, fps, self.w, self.h, codec, quality)
 
-        # Fire built-in 'startup' event before the first frame, and wait for what it loads.
-        self._fire_startup()
-
-        # Progress tracking
         pbar = None
-        if progress:
-            try:
-                from tqdm import tqdm
+        try:
+            # Fire built-in 'startup' event before the first frame, and wait for what it loads.
+            self._fire_startup()
 
-                pbar = tqdm(total=frame_count, desc="Rendering video", unit="frames")
-            except ImportError:
-                pass
+            # Progress tracking
+            if progress:
+                try:
+                    from tqdm import tqdm
 
-        self._settle()
+                    pbar = tqdm(total=frame_count, desc="Rendering video", unit="frames")
+                except ImportError:
+                    pass
 
-        # === RENDER LOOP ===
-        for frame_idx in range(frame_count):
-            # Draw the frame (backend-agnostic)
-            self._draw_frame()
+            self._settle()
+            for frame_idx in range(frame_count):
+                # Draw the frame (backend-agnostic)
+                self._draw_frame()
 
-            # Capture frame from canvas
-            frame = self._render_canvas.draw()
+                # Capture frame from canvas
+                frame = self._render_canvas.draw()
 
-            # Convert RGBA to RGB (most video codecs don't support alpha)
-            frame_rgb = frame[:, :, :3].copy()  # Make contiguous
+                # Convert RGBA to RGB (most video codecs don't support alpha)
+                frame_rgb = frame[:, :, :3].copy()  # Make contiguous
 
-            # Write to video
-            writer.send(frame_rgb)
+                # Write to video
+                writer.send(frame_rgb)
 
-            # Update progress
+                # Update progress
+                if pbar:
+                    pbar.update(1)
+
+                # Update elapsed time
+                self.elapsed = (frame_idx + 1) * dt
+
+            writer.close()
+        except BaseException:
+            writer.discard()
+            raise
+        finally:
             if pbar:
-                pbar.update(1)
-
-            # Update elapsed time
-            self.elapsed = (frame_idx + 1) * dt
-
-        # Clean up
-        writer.close()
-        writer = None  # type: ignore
-        if pbar:
-            pbar.close()
-
-        self._running = False
-
-        # Fire 'shutdown' and tear down the asyncio loop cleanly so
-        # long-running async handlers don't leak as pending tasks.
-        self.shutdown_events()
+                pbar.close()
+            self._running = False
+            # Fire 'shutdown' and tear down the asyncio loop cleanly so
+            # long-running async handlers don't leak as pending tasks.
+            self.shutdown_events()
 
         print(f"Video saved: {output}")
 
     def _get_video_writer(self, output, fps, width, height, codec, quality):
-        """Set up imageio-ffmpeg video writer."""
-        import imageio_ffmpeg
+        """Set up the imageio-ffmpeg stream that writes one video."""
+        try:
+            import imageio_ffmpeg
+        except ImportError:
+            raise ImportError(
+                "Video rendering requires imageio-ffmpeg.\n"
+                "Install with: pip install manifold-gfx[offline]"
+            ) from None
 
         # Quality presets (1-10 scale for imageio-ffmpeg)
         quality_map = {
@@ -1858,23 +2582,33 @@ class Engine:
             "high": 5,
             "ultra": 8,
         }
-        quality_value = quality_map.get(quality, 5)
+        if quality not in quality_map:
+            raise ValueError(f"quality must be one of {', '.join(quality_map)}, got {quality!r}")
+        if width < 1 or height < 1:
+            raise ValueError(f"video size must be positive, got {width}x{height}")
 
-        # Get writer with ffmpeg
-        writer = imageio_ffmpeg.write_frames(
-            output,
-            size=(width, height),
-            fps=fps,
-            codec="libx264" if codec == "h264" else codec,
-            quality=quality_value,
-            pix_fmt_in="rgb24",
-            pix_fmt_out="yuv420p",
-        )
+        # yuv420p needs even sides; yuv444p keeps any requested size exact.
+        pix_fmt_out = "yuv420p" if width % 2 == 0 and height % 2 == 0 else "yuv444p"
 
-        # Seed the generator
-        writer.send(None)
+        staging = tempfile.TemporaryDirectory(dir=Path(output).parent, prefix=".manifoldx-video-")
+        try:
+            writer = imageio_ffmpeg.write_frames(
+                str(Path(staging.name) / Path(output).name),
+                size=(width, height),
+                fps=fps,
+                codec="libx264" if codec == "h264" else codec,
+                quality=quality_map[quality],
+                pix_fmt_in="rgb24",
+                pix_fmt_out=pix_fmt_out,
+                macro_block_size=1,
+            )
 
-        return writer
+            # Seed the generator, then keep its process so close() can check the exit code.
+            writer.send(None)
+            return _VideoWriter(writer, output, staging)
+        except BaseException:
+            staging.cleanup()
+            raise
 
     def cli(
         self,

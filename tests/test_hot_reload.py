@@ -198,3 +198,84 @@ def test_reload_cancels_old_async_handlers(tmp_path):
         hot.step()
     assert all(t.done() for t in old_tasks)
     assert hot.state.ticks % 1000 < 10  # only the new ticker still counts
+
+
+def test_a_launcher_in_the_projects_venv_stays_main_across_reloads(tmp_path, monkeypatch):
+    # `uv run manifoldx run -m pkg.mod`: __main__ is .venv/bin/manifoldx, inside the project folder.
+    import types
+
+    (tmp_path / "venvpkg").mkdir()
+    write(tmp_path / "venvpkg" / "__init__.py", "")
+    write(tmp_path / "venvpkg" / "entry.py", APP.format(version=1))
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    write(tmp_path / ".venv" / "bin" / "manifoldx", "")
+    launcher = types.ModuleType("__main__")
+    launcher.__file__ = str(tmp_path / ".venv" / "bin" / "manifoldx")
+    monkeypatch.setitem(sys.modules, "__main__", launcher)
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / ".venv"))
+    monkeypatch.chdir(tmp_path)
+    hot = HotReloader(module="venvpkg.entry", canvas_factory=offscreen, poll=0, channel=False)
+    try:
+        hot.start()
+        hot.step()
+        write(tmp_path / "venvpkg" / "entry.py", APP.format(version=2))
+        hot.step()
+        hot.step()
+        assert hot.state.version == 2
+        assert sys.modules["__main__"] is launcher
+    finally:
+        sys.modules.pop("venvpkg", None)
+
+
+WATCHING = """
+import manifoldx as mx
+
+engine = mx.Engine("hot", width=64, height=64)
+engine.watch({paths})
+engine.state.setdefault("loads", 0)
+engine.state.loads += 1
+engine.run()
+"""
+
+
+def test_a_watched_data_file_reloads_like_a_source(tmp_path):
+    (tmp_path / "data").mkdir()
+    rules, side = tmp_path / "rules.toml", tmp_path / "data" / "a.src"
+    write(rules, "x = 1\n")
+    write(side, "a\n")
+    app = tmp_path / "app.py"
+    write(app, WATCHING.format(paths='"rules.toml", "data/*.src"'))
+    hot = HotReloader(script=str(app), canvas_factory=offscreen, poll=0)
+    hot.start()
+    hot.step()
+    assert hot.state.loads == 1
+
+    write(rules, "x = 2\n")
+    hot.step()
+    assert hot.state.loads == 2
+    write(side, "b\n")
+    hot.step()
+    assert hot.state.loads == 3
+    hot.step()
+    assert hot.state.loads == 3  # nothing changed since
+
+
+def test_an_unwatched_data_file_does_not_reload(tmp_path):
+    rules = tmp_path / "rules.toml"
+    write(rules, "x = 1\n")
+    app = tmp_path / "app.py"
+    write(app, WATCHING.format(paths=""))
+    hot = HotReloader(script=str(app), canvas_factory=offscreen, poll=0)
+    hot.start()
+    hot.step()
+    write(rules, "x = 2\n")
+    hot.step()
+    assert hot.state.loads == 1
+
+
+def test_watch_without_manifoldx_run_does_nothing(tmp_path):
+    engine = mx.Engine("plain", width=64, height=64)
+    engine.watch("rules.toml", str(tmp_path / "*.src"))
+    from manifoldx import hot
+
+    assert hot._watched is None

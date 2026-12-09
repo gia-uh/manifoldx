@@ -5,15 +5,30 @@ from manifoldx.engine import Engine
 from manifoldx import backends
 from manifoldx.types import Vector3, Vector4, Float, Color
 from manifoldx.ecs import EntityStore, ComponentView
+from manifoldx.world import (
+    Clock as Clock,
+    Entity as Entity,
+    PythonGraphicsBridge as PythonGraphicsBridge,
+    Readback as Readback,
+    World as World,
+)
+from manifoldx.compute.kernel import kernel as kernel
+from manifoldx import shader as shader
+from manifoldx.shader import ShaderMaterial
+from manifoldx.compute.shader import clamp as clamp, f32 as f32, vec3 as vec3
 from manifoldx.systems import Query
-from manifoldx.components import Transform, Mesh, Material, Colors, Layer
+from manifoldx.components import Transform, Mesh, Material, Colors, Layer, Tint, Fade, Palette
 from manifoldx.camera import Camera
 from manifoldx.input import KeyEvent, PointerEvent, WheelEvent, ResizeEvent
+from manifoldx.rigid import Collider as Collider, RigidBody as RigidBody
+from manifoldx.resources import PBR as PBR
 from manifoldx.resources import cube, sphere, plane, basic, phong, standard
+from manifoldx.texture import Texture as Texture
 from manifoldx.assets import load_obj
 from manifoldx.textures import load_texture, texture_from_array, texture_from_svg, write_texture
 from manifoldx.skinning import MAX_JOINTS
 from manifoldx import compute  # noqa: E402, F401
+from manifoldx import modeling  # noqa: E402, F401
 from manifoldx import physics  # noqa: E402, F401
 from manifoldx import random  # noqa: E402, F401
 from manifoldx import viz  # noqa: E402, F401
@@ -91,6 +106,12 @@ colors = _ColorsProxy()
 
 __all__ = [
     "Engine",
+    "kernel",
+    "shader",
+    "ShaderMaterial",
+    "clamp",
+    "f32",
+    "vec3",
     "backends",
     "Camera",
     "Vector3",
@@ -98,10 +119,15 @@ __all__ = [
     "Float",
     "Color",
     "EntityStore",
+    "RigidBody",
+    "Collider",
     "ComponentView",
     "Query",
     "Transform",
     "Layer",
+    "Tint",
+    "Palette",
+    "Fade",
     "Mesh",
     "Material",
     "Colors",
@@ -112,6 +138,7 @@ __all__ = [
     "phong",
     "standard",
     "load_obj",
+    "Texture",
     "load_texture",
     "texture_from_array",
     "texture_from_svg",
@@ -124,6 +151,7 @@ __all__ = [
     "material",
     "colors",
     "compute",
+    "modeling",
     "physics",
     "random",
     "viz",

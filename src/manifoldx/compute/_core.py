@@ -16,10 +16,12 @@ Spec: `.knowledge/analysis/2026-05-06-compute-systems-design.md`.
 """
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Optional, TypeVar
 
 import numpy as np
 from dataclasses import dataclass, field
+from manifoldx import counters
 
 
 # =============================================================================
@@ -151,6 +153,20 @@ class Compute:
       will transpile it.)
 
     Then register with the engine: `engine.compute(MyCompute)`.
+
+    Native dispatch uses the same invocation row for all component bindings.
+    With `"entity_count"`, rows are live identities sorted by slot, including
+    live entities that lack a particular component. Other modes use physical
+    slot indices. `"max_entities"` dispatches the capacity, and a numeric or
+    callable dispatch dispatches that many indices. The `entity_count` uniform
+    always reports the number of live entities.
+
+    Missing component rows read as zero. Only live member rows in the declared
+    invocation range are published. GPU-only rows follow the live identity and
+    reset on slot reuse. The GPU still launches whole workgroups. WGSL that
+    writes across rows must guard its indices against padding. In registration
+    order, each program sees earlier writes before the renderer reads the
+    final mirrored results.
     """
 
     workgroup_size: int = 64
@@ -170,7 +186,9 @@ class Compute:
         uniforms: Dict[str, Any] = {}
         uniform_defaults: Dict[str, Any] = {}
 
-        annotations = cls.__dict__.get("__annotations__", {})
+        # inspect.get_annotations, not __dict__["__annotations__"]: Python 3.14
+        # evaluates class annotations lazily and leaves that key unset.
+        annotations = inspect.get_annotations(cls)
         for name, ann in annotations.items():
             if name.startswith("_"):
                 continue
@@ -406,7 +424,7 @@ class ComputeRunner:
             comp_name = comp_type.__name__
             if rows and not getattr(comp_type, "_gpu_only", False):
                 arr = engine.store._components[comp_name]
-                device.queue.write_buffer(buf, 0, arr[:rows])
+                counters.write_buffer(device.queue, buf, 0, arr[:rows])
 
         # 2. Resolve uniforms + pack into bytes.
         engine._last_dt = dt  # auto-bound 'frame_dt' uses this
@@ -433,7 +451,7 @@ class ComputeRunner:
             pad = (-len(packed)) % 16
             if pad:
                 packed = packed + b"\x00" * pad
-            device.queue.write_buffer(cc.uniform_buffer, 0, packed)
+            counters.write_buffer(device.queue, cc.uniform_buffer, 0, packed)
 
         # 3. Build the bind group fresh each dispatch (cheap; lets buffers move).
         entries = []

@@ -1,9 +1,15 @@
 """GPU resource management: Geometry, Material registries and factories."""
 
+import threading
+
 import numpy as np
 import wgpu
 from abc import ABC, abstractmethod
+from importlib.resources import files
 from typing import Any, Dict, Optional
+
+from manifoldx import _deferred, _versions
+from manifoldx import counters
 
 # _SPRITE_QUAD is imported lazily inside GeometryRegistry.__init__ to avoid
 # a circular import: resources -> viz.geometry -> viz -> viz.materials -> resources.
@@ -14,7 +20,7 @@ from typing import Any, Dict, Optional
 # =============================================================================
 
 
-class Material(ABC):
+class Material(_deferred._DeferredWrites, ABC):
     """Abstract base class for PBR materials."""
 
     binding_slot: int = -1
@@ -53,6 +59,9 @@ def material_rgb(color) -> np.ndarray:
     sRGB and decoded on sampling: `#cc2222` as `color=` and as an albedo map
     render alike.
     """
+    if hasattr(color, "to_linear"):  # a manifoldx.types.Color knows its own space
+        lin = color.to_linear()
+        return np.array([lin.r, lin.g, lin.b], dtype=np.float32)
     if isinstance(color, str):
         h = color.lstrip("#")
         rgb = [int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0]
@@ -361,6 +370,145 @@ class WaterMaterial(Material):
         rgb = material_rgb(self.color)
         return np.tile(np.array([*rgb, self.fresnel_power], dtype=np.float32), (n, 1))
 
+
+_SEA_SHADER = """
+struct Globals {
+    vp:              mat4x4<f32>,   // offset   0
+    view:            mat4x4<f32>,   // offset  64
+    proj:            mat4x4<f32>,   // offset 128
+    camera_pos:      vec3<f32>,     // offset 192
+    time:            f32,           // offset 204  (seconds, wraps every 64)
+    viewport_size:   vec2<f32>,     // offset 208
+    origin_mod:      vec2<f32>,     // offset 216  (the floating origin's x, z mod 256)
+    ibl_intensity:   f32,           // offset 224
+    ibl_enabled:     u32,           // offset 228
+    _pad_ibl:        vec2<f32>,     // offset 232
+    light_view_proj: mat4x4<f32>,   // offset 240
+    sun_direction:   vec3<f32>,     // offset 304
+    _pad_sun0:       f32,           // offset 316
+    sun_color:       vec3<f32>,     // offset 320
+    sun_intensity:   f32,           // offset 332
+    shadow_enabled:  u32,           // offset 336
+    shadow_bias:     f32,           // offset 340
+    shadow_map_size: f32,           // offset 344
+    shadow_pcf_radius: u32,         // offset 348
+    spot_position:   vec3<f32>,     // offset 352
+    spot_range:      f32,           // offset 364
+    spot_direction:  vec3<f32>,     // offset 368
+    spot_cos_inner:  f32,           // offset 380
+    spot_color:      vec3<f32>,     // offset 384
+    spot_intensity:  f32,           // offset 396
+    spot_cos_outer:  f32,           // offset 400
+    shadow_caster:   u32,           // offset 404  (0=none, 1=sun, 2=spot)
+    fog_start:       f32,           // offset 408
+    fog_end:         f32,           // offset 412
+    fog_color:       vec3<f32>,     // offset 416
+    fog_enabled:     u32,           // offset 428
+    benders:         array<vec4<f32>, 8>,  // offset 432  (x, z, radius, strength) in the render frame
+};
+struct Transforms { models: array<mat4x4<f32>> };
+struct SeaUniforms {
+    deep: vec4<f32>,     // rgb the deep water's colour, a the fresnel power
+    zenith: vec4<f32>,   // the sky's colour overhead, linear
+    horizon: vec4<f32>,  // the sky's colour at the horizon, linear
+    waves: vec4<f32>,    // height of the ripples' slopes, wavelength (m), speed, glitter strength
+};
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var<storage, read> transforms: Transforms;
+@group(0) @binding(2) var<uniform> material: SeaUniforms;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @builtin(instance_index) instance: u32,
+};
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    let model = transforms.models[in.instance];
+    out.world_pos = (model * vec4<f32>(in.position, 1.0)).xyz;
+    out.position = globals.vp * vec4<f32>(out.world_pos, 1.0);
+    return out;
+}
+
+// The slope of a sum of travelling waves at p (metres, wrapped with the floating origin so it never jumps).
+fn ripples(p: vec2<f32>, t: f32) -> vec2<f32> {
+    var g = vec2<f32>(0.0);
+    let L = material.waves.y;
+    let dirs = array<vec2<f32>, 6>(vec2<f32>(1.0, 0.2), vec2<f32>(-0.4, 1.0), vec2<f32>(0.7, -0.7),
+                                   vec2<f32>(-1.0, -0.3), vec2<f32>(0.3, 0.95), vec2<f32>(0.9, 0.45));
+    let scale = array<f32, 6>(1.0, 0.61, 0.37, 0.23, 0.14, 0.09);
+    for (var i = 0; i < 6; i = i + 1) {
+        let d = normalize(dirs[i]);
+        let k = 6.2831853 / (L * scale[i]);
+        let w = sqrt(9.81 * k) * material.waves.z;
+        g = g + d * k * cos(dot(d, p) * k - w * t) * scale[i];
+    }
+    return g * material.waves.x;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let p = in.world_pos.xz + globals.origin_mod;
+    let dist = distance(globals.camera_pos, in.world_pos);
+    // far ripples average out before they shimmer: a pixel's footprint against the wavelength
+    let calm = exp(-dist / (material.waves.y * 25.0));
+    let slope = ripples(p, globals.time) * calm;
+    let N = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
+    let V = normalize(globals.camera_pos - in.world_pos);
+    let sun = normalize(-globals.sun_direction);
+    let day = smoothstep(-0.05, 0.25, sun.y);
+    let deep = material.deep.rgb * (0.25 + 0.75 * day);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(N, V), 0.0), material.deep.a);
+    let R = reflect(-V, N);
+    let sky = mix(material.horizon.rgb, material.zenith.rgb, pow(clamp(R.y, 0.0, 1.0), 0.55));
+    var col = mix(deep, sky, fresnel);
+    // The sun's glitter: a broad lobe for the path on the water and a sharp one for the sparks in it.
+    let H = normalize(V + sun);
+    let nh = max(dot(N, H), 0.0);
+    let sc = globals.sun_color * clamp(globals.sun_intensity, 0.0, 3.0);
+    col = col + sc * (pow(nh, 220.0) * 6.0 + pow(nh, 2400.0) * 40.0) * material.waves.w * fresnel * 4.0;
+    if globals.fog_enabled != 0u {
+        let fd = clamp((dist - globals.fog_start) / (globals.fog_end - globals.fog_start), 0.0, 1.0);
+        col = mix(col, globals.fog_color, fd);
+    }
+    return vec4<f32>(min(col, vec3<f32>(1.0)), 1.0);
+}
+"""
+
+
+class SeaMaterial(Material):
+    """Open water under a sky: ripples from the clock, the sky reflected by a fresnel term, the sun's glitter
+    as a path of sparks toward it, and the fog. zenith and horizon are the sky's linear colours, which an app
+    sets each frame as its sky changes; waves are (slope, wavelength m, speed, glitter)."""
+
+    binding_slot = 0
+
+    def __init__(self, color=(0.02, 0.09, 0.16), fresnel_power: float = 5.0, zenith=(0.18, 0.36, 0.78),
+                 horizon=(0.6, 0.72, 0.85), waves=(0.02, 6.0, 1.0, 1.0)):
+        self.color = color
+        self.fresnel_power = fresnel_power
+        self.zenith = tuple(zenith)
+        self.horizon = tuple(horizon)
+        self.waves = tuple(waves)
+
+    @classmethod
+    def _compile(cls) -> str:
+        return _SEA_SHADER
+
+    @classmethod
+    def uniform_type(cls) -> Dict[str, str]:
+        return {"deep": "vec4<f32>", "zenith": "vec4<f32>", "horizon": "vec4<f32>", "waves": "vec4<f32>"}
+
+    def get_data(self, n: int, registry) -> np.ndarray:
+        row = np.array([*material_rgb(self.color), self.fresnel_power, *self.zenith[:3], 0.0,
+                        *self.horizon[:3], 0.0, *self.waves[:4]], dtype=np.float32)
+        return np.tile(row, (n, 1))
 
 _ATMO_SCATTER_SHADER = """
 struct Globals {
@@ -772,8 +920,19 @@ struct LightData {
 @group(1) @binding(2) var prefiltered_map: texture_cube<f32>;
 @group(1) @binding(3) var brdf_lut:        texture_2d<f32>;
 
-@group(2) @binding(0) var shadow_map:     texture_depth_2d;
+@group(2) @binding(0) var shadow_map:     texture_depth_2d_array;
 @group(2) @binding(1) var shadow_sampler: sampler_comparison;
+
+// The sun's cascades (renderer._sun_cascades); count <= 1 means one map, layer 0, globals.light_view_proj.
+struct Cascades {
+    light_view_proj: array<mat4x4<f32>, 4>,
+    splits:      vec4<f32>,  // view-space far distance of each cascade
+    texel:       vec4<f32>,  // world size of one texel of each cascade's map
+    depth_range: vec4<f32>,  // depth of each cascade's box, metres
+    count:       u32,
+    _pad0: u32, _pad1: u32, _pad2: u32,
+};
+@group(2) @binding(2) var<uniform> cascades: Cascades;
 
 const PI: f32 = 3.14159265359;
 
@@ -857,8 +1016,60 @@ fn calculateSpot(N: vec3<f32>, V: vec3<f32>, worldPos: vec3<f32>, F0: vec3<f32>,
     return (kD * albedo / PI + specular) * radiance * max(dot(N, L), 0.0);
 }
 
+// PCF: average an (2r+1)x(2r+1) grid of comparisons in one layer for soft edges.
+// r == 0 collapses to a single hard-shadow tap. textureSampleCompareLevel
+// (explicit level, no derivatives) is legal in non-uniform control flow.
+fn shadowTaps(layer: i32, uv: vec2<f32>, ref_depth: f32) -> f32 {
+    let texel = 1.0 / globals.shadow_map_size;
+    let r = i32(globals.shadow_pcf_radius);
+    var sum = 0.0;
+    var count = 0.0;
+    for (var dy = -r; dy <= r; dy = dy + 1) {
+        for (var dx = -r; dx <= r; dx = dx + 1) {
+            let off = vec2<f32>(f32(dx), f32(dy)) * texel;
+            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + off, layer, ref_depth);
+            count += 1.0;
+        }
+    }
+    return sum / count;
+}
+
+// One cascade's shadow: the point pushed off the surface by a texel and a depth bias of a texel,
+// both in that cascade's own size, so near and far cascades neither acne nor float.
+fn cascadeShadow(k: i32, world_pos: vec3<f32>, N: vec3<f32>, ndl: f32) -> f32 {
+    let texel = cascades.texel[k];
+    let p = world_pos + N * texel * (1.0 + (1.0 - ndl));
+    let lp = cascades.light_view_proj[k] * vec4<f32>(p, 1.0);
+    let uv = vec2<f32>(lp.x * 0.5 + 0.5, -lp.y * 0.5 + 0.5);
+    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || lp.z > 1.0 || lp.z < 0.0 {
+        return 1.0;
+    }
+    let bias = texel / cascades.depth_range[k] * (1.0 + 2.0 * (1.0 - ndl));
+    return shadowTaps(k, uv, lp.z - bias);
+}
+
 fn shadowFactor(world_pos: vec3<f32>, N: vec3<f32>) -> f32 {
     if globals.shadow_enabled == 0u { return 1.0; }
+    if cascades.count > 1u {
+        let depth = -(globals.view * vec4<f32>(world_pos, 1.0)).z;
+        let n = i32(cascades.count);
+        if depth > cascades.splits[n - 1] { return 1.0; }
+        var k = 0;
+        while k < n - 1 && depth > cascades.splits[k] { k = k + 1; }
+        let ndl = max(dot(N, normalize(-globals.sun_direction)), 0.0);
+        var shade = cascadeShadow(k, world_pos, N, ndl);
+        // Over the far 10% of a cascade blend into the next, and the last one into no shadow.
+        var near_k = 0.0;
+        if k > 0 { near_k = cascades.splits[k - 1]; }
+        let blend = 0.1 * (cascades.splits[k] - near_k);
+        let t = clamp((depth - (cascades.splits[k] - blend)) / blend, 0.0, 1.0);
+        if t > 0.0 {
+            var next = 1.0;
+            if k < n - 1 { next = cascadeShadow(k + 1, world_pos, N, ndl); }
+            shade = mix(shade, next, t);
+        }
+        return shade;
+    }
     let lp = globals.light_view_proj * vec4<f32>(world_pos, 1.0);
     let ndc = lp.xyz / lp.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
@@ -873,25 +1084,11 @@ fn shadowFactor(world_pos: vec3<f32>, N: vec3<f32>) -> f32 {
     }
     let ndl = max(dot(N, Lc), 0.0);
     let bias = globals.shadow_bias * (1.0 + 4.0 * (1.0 - ndl));
-    // PCF: average an (2r+1)x(2r+1) grid of comparisons for soft edges.
-    // r == 0 collapses to a single hard-shadow tap. textureSampleCompareLevel
-    // (explicit level, no derivatives) is legal in non-uniform control flow.
-    let ref_depth = ndc.z - bias;
-    let texel = 1.0 / globals.shadow_map_size;
-    let r = i32(globals.shadow_pcf_radius);
-    var sum = 0.0;
-    var count = 0.0;
-    for (var dy = -r; dy <= r; dy = dy + 1) {
-        for (var dx = -r; dx <= r; dx = dx + 1) {
-            let off = vec2<f32>(f32(dx), f32(dy)) * texel;
-            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + off, ref_depth);
-            count += 1.0;
-        }
-    }
+    let shade = shadowTaps(0, uv, ndc.z - bias);
     // Fade to unshadowed over the outer 15% of the map, so the edge of what it
     // covers never shows on screen as a line where the shadows stop.
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    return mix(1.0, sum / count, smoothstep(0.0, 0.15, edge));
+    return mix(1.0, shade, smoothstep(0.0, 0.15, edge));
 }
 
 struct VertexInput {
@@ -1201,10 +1398,31 @@ fn sp_tiles(u: vec2<f32>, aa: f32, w: f32) -> vec2<f32> {
     return vec2<f32>(0.5 * sp_h1(c + row * 5.0) + 0.5 * clamp(f.y, 0.0, 1.0),
                      1.0 - smoothstep(w, w + aa, min(dy, side)));
 }
-// The albedo of surface `id` (0 none, 1 grass .. 7 tiles) round the linear colour `base`,
+// Square cement slabs a metre across with their joints, a tone per slab. worn adds what age does: a crack
+// across some slabs, stains that spread over several, and here and there a broken slab gone dark.
+fn sp_pavement(u: vec2<f32>, aa: f32, w: f32, worn: bool) -> vec2<f32> {
+    let c = floor(u);
+    let f = fract(u);
+    let joint = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+    var ink = 1.0 - smoothstep(w, w + aa, joint);
+    var t = 0.42 + 0.22 * sp_h1(c) + 0.12 * (sp_vnoise(u * 2.7) - 0.5);
+    if (worn) {
+        if (sp_h1(c + 7.3) < 0.35) {  // one crack, corner to edge
+            let a = sp_h2(c + 1.7) * vec2<f32>(1.0, 0.25);
+            let b = vec2<f32>(0.2, 0.75) + sp_h2(c + 4.1) * vec2<f32>(0.6, 0.25);
+            let wob = 0.04 * (sp_vnoise(u * 9.0) - 0.5);
+            ink = max(ink, 1.0 - smoothstep(w * 0.6, w * 0.6 + aa, sp_seg(f + wob, a, b)));
+        }
+        let stain = sp_fbm(u * 0.35 + 11.0);
+        t = t - 0.35 * smoothstep(0.58, 0.72, stain);
+        if (sp_h1(c + 3.9) < 0.06) { t = 0.12; }  // a broken slab: the dark under it shows
+    }
+    return vec2<f32>(clamp(t, 0.0, 1.0), ink);
+}
+// The albedo of surface `id` (0 none, 1 grass .. 7 tiles, 8 pavement, 9 worn pavement) round the linear colour `base`,
 // at pattern coordinate `proj` (world units) whose screen derivative length is `fw`.
 fn surface_albedo(base: vec3<f32>, id: i32, proj: vec2<f32>, fw: f32) -> vec3<f32> {
-    if (id <= 0 || id > 7) { return base; }
+    if (id <= 0 || id > 9) { return base; }
     let k0 = id - 1;
     let prm = material.patterns[k0];  // scale, contrast, tones, ink width
     let dark = material.darks[k0 / 4][k0 % 4];
@@ -1219,7 +1437,9 @@ fn surface_albedo(base: vec3<f32>, id: i32, proj: vec2<f32>, fw: f32) -> vec3<f3
         case 3: { r = sp_bricks(u, vec2<f32>(0.5, 0.25), aa, prm.w); }
         case 4: { r = sp_bricks(u, vec2<f32>(1.0, 0.55), aa, prm.w); }
         case 5: { r = sp_planks(u, aa, prm.w); }
-        default: { r = sp_tiles(u, aa, prm.w); }
+        case 6: { r = sp_tiles(u, aa, prm.w); }
+        case 7: { r = sp_pavement(u, aa, prm.w, false); }
+        default: { r = sp_pavement(u, aa, prm.w, true); }
     }
     let t = r.x;
     var k = select(-0.5, 0.5, t >= 0.5);
@@ -1246,8 +1466,8 @@ _STANDARDMATERIAL_VCOLOR_SHADER = (
     .replace(
         "    cut:       vec4<f32>,   // x0, z0, x1, z1: an xz rectangle where nothing draws (empty when x1 <= x0)\n};",
         "    cut:       vec4<f32>,   // x0, z0, x1, z1: an xz rectangle where nothing draws (empty when x1 <= x0)\n"
-        "    patterns:  array<vec4<f32>, 7>,  // per surface: scale, contrast, tones, ink width\n"
-        "    darks:     array<vec4<f32>, 2>,  // per surface: ink darkness, four to a vec4\n};",
+        "    patterns:  array<vec4<f32>, 9>,  // per surface: scale, contrast, tones, ink width\n"
+        "    darks:     array<vec4<f32>, 3>,  // per surface: ink darkness, four to a vec4\n};",
     )
     .replace(
         "@group(0) @binding(3) var<uniform> light_data: LightData;\n",
@@ -1308,6 +1528,380 @@ _STANDARDMATERIAL_VCOLOR_SHADER = (
 )
 
 
+TINTS_BINDING = 10  # group(0) storage: array<vec4<f32>>, one Tint per instance, in the transforms' order
+
+
+def tint_shader(source: str) -> str:
+    """A vertex-colour shader whose vertex colours are multiplied by the instance's tint (StandardMaterial
+    with tinted=True): the tints sit in a storage buffer in the same order as the transforms."""
+    return source.replace(
+        "@group(0) @binding(3) var<uniform> light_data: LightData;\n",
+        "@group(0) @binding(3) var<uniform> light_data: LightData;\n"
+        f"@group(0) @binding({TINTS_BINDING}) var<storage, read> tints: array<vec4<f32>>;\n",
+        1,
+    ).replace(
+        "    out.vcolor = in.color;\n",
+        "    out.vcolor = vec4<f32>(in.color.xyz * tints[in.instance].xyz, in.color.w);\n",
+        1,
+    )
+
+
+PALETTE_BINDING = 11  # group(0) storage: array<vec4<f32>>, PALETTE_SLOTS rows per instance, in the transforms' order
+PALETTE_SLOTS = 8  # colours in a Palette
+PALETTE_SURFACE = 32  # surface id of a vertex in palette slot 0; slot k is PALETTE_SURFACE + k
+
+
+def palette_shader(source: str) -> str:
+    """A vertex-colour shader whose vertices of surface PALETTE_SURFACE + k take slot k of their instance's
+    palette times their own colour (StandardMaterial with paletted=True); other vertices keep their colour."""
+    return source.replace(
+        "@group(0) @binding(3) var<uniform> light_data: LightData;\n",
+        "@group(0) @binding(3) var<uniform> light_data: LightData;\n"
+        f"@group(0) @binding({PALETTE_BINDING}) var<storage, read> palettes: array<vec4<f32>>;\n",
+        1,
+    ).replace(
+        "    out.vcolor = in.color;\n",
+        f"    let pslot = i32(in.color.w + 0.5) - {PALETTE_SURFACE};\n"
+        "    var pcolor = in.color.xyz;\n"
+        f"    if (pslot >= 0 && pslot < {PALETTE_SLOTS}) {{\n"
+        f"        pcolor = pcolor * palettes[in.instance * {PALETTE_SLOTS}u + u32(pslot)].xyz;\n"
+        "    }\n"
+        "    out.vcolor = vec4<f32>(pcolor, in.color.w);\n",
+        1,
+    )
+
+
+# A 4x4 Bayer matrix and the screen-door test of a Fade (StandardMaterial with faded=True, and the shadow
+# pass): a fade f in 0..1 keeps the pixels whose threshold is under f, so f of them draw; a negative fade
+# keeps the complementary pixels, so one entity at -(1 - t) and another at t cover every pixel once.
+FADE_WGSL = """
+var<private> FADE_BAYER: array<u32, 16> = array<u32, 16>(0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u,
+                                                         3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+fn fade_dropped(pixel: vec2<f32>, fade: f32) -> bool {
+    let p = vec2<u32>(pixel) % vec2<u32>(4u);
+    let t = (f32(FADE_BAYER[p.y * 4u + p.x]) + 0.5) / 16.0;
+    return select(t >= fade, t < 1.0 + fade, fade < 0.0);
+}
+"""
+
+
+def fade_shader(source: str) -> str:
+    """A StandardMaterial shader that drops pixels of an instance by its fade (StandardMaterial with
+    faded=True): the fade is the w of the instance's row in the tints buffer, passed flat to the fragment."""
+    if f"@binding({TINTS_BINDING})" not in source:
+        source = source.replace(
+            "@group(0) @binding(3) var<uniform> light_data: LightData;\n",
+            "@group(0) @binding(3) var<uniform> light_data: LightData;\n"
+            f"@group(0) @binding({TINTS_BINDING}) var<storage, read> tints: array<vec4<f32>>;\n",
+            1,
+        )
+    return (
+        source.replace(
+            "@group(0) @binding(3) var<uniform> light_data: LightData;\n",
+            "@group(0) @binding(3) var<uniform> light_data: LightData;\n" + FADE_WGSL,
+            1,
+        )
+        .replace(
+            "    @location(1) world_pos:    vec3<f32>,\n",
+            "    @location(1) world_pos:    vec3<f32>,\n    @location(7) @interpolate(flat) fade: f32,\n",
+            1,
+        )
+        .replace(
+            "    out.world_normal = normalize((model * vec4<f32>(in.normal, 0.0)).xyz);\n",
+            "    out.world_normal = normalize((model * vec4<f32>(in.normal, 0.0)).xyz);\n"
+            "    out.fade = tints[in.instance].w;\n",
+            1,
+        )
+        .replace(
+            "fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n",
+            "fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n"
+            "    if (fade_dropped(in.position.xy, in.fade)) {\n        discard;\n    }\n",
+            1,
+        )
+    )
+
+
+DETAIL_ASPHALT = 10  # surface id (vcolor.w) of asphalt for a StandardMaterial with detail=True
+SURFACE_WATER = 14  # shore water using the ninth layer of the terrain array
+SURFACE_TERRAIN = 13  # four terrain weights in the facade column, four colours + four normal/roughness layers
+SURFACE_BAKED = 12  # surface id of a vertex coloured by a baked image (StandardMaterial with baked=)
+
+
+def baked_columns(colors, uv) -> np.ndarray:
+    """The three colour columns of SURFACE_BAKED vertices: u and v in the baked image, and the vertex's own
+    sRGB colour packed as one integer (r * 65536 + g * 256 + b, exact in a float32), drawn when its entity
+    has no image."""
+    c = np.clip(np.round(np.asarray(colors, np.float64) * 255), 0, 255)
+    packed = c[:, 0] * 65536 + c[:, 1] * 256 + c[:, 2]
+    return np.c_[np.asarray(uv, np.float32), packed.astype(np.float32)]
+
+
+BAKED_BINDING = 4  # group(0): a baked material's sampler at 4 and texture_2d_array at 5
+
+# A baked image (StandardMaterial with baked=): a SURFACE_BAKED vertex carries its uv in vcolor.xy and its
+# own sRGB colour packed in vcolor.z; the instance's layer is the x of its row in the tints buffer, -1 for
+# none. Sampled with explicit gradients, so the branch on the surface id is free to be non-uniform.
+BAKED_WGSL = """
+@group(0) @binding(4) var baked_sampler: sampler;
+@group(0) @binding(5) var baked_tex: texture_2d_array<f32>;
+fn baked_own(packed: f32) -> vec3<f32> {
+    let p = u32(packed + 0.5);
+    let c = vec3<f32>(f32((p >> 16u) & 255u), f32((p >> 8u) & 255u), f32(p & 255u)) / 255.0;
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+"""
+
+
+def baked_shader(source: str) -> str:
+    """A vertex-colour StandardMaterial shader whose SURFACE_BAKED vertices take their albedo from the
+    instance's layer of a texture array (StandardMaterial with baked=): the layer is the x of the instance's
+    row in the tints buffer, passed flat to the fragment; an instance with layer -1 draws the vertices' own
+    colours."""
+    if f"@binding({TINTS_BINDING})" not in source:
+        source = source.replace(
+            "@group(0) @binding(3) var<uniform> light_data: LightData;\n",
+            "@group(0) @binding(3) var<uniform> light_data: LightData;\n"
+            f"@group(0) @binding({TINTS_BINDING}) var<storage, read> tints: array<vec4<f32>>;\n",
+            1,
+        )
+    out = (
+        source.replace(
+            "@group(0) @binding(3) var<uniform> light_data: LightData;\n",
+            "@group(0) @binding(3) var<uniform> light_data: LightData;\n" + BAKED_WGSL,
+            1,
+        )
+        .replace(
+            "    @location(1) world_pos:    vec3<f32>,\n",
+            "    @location(1) world_pos:    vec3<f32>,\n    @location(8) @interpolate(flat) layer: f32,\n",
+            1,
+        )
+        .replace(
+            "    out.world_normal = normalize((model * vec4<f32>(in.normal, 0.0)).xyz);\n",
+            "    out.world_normal = normalize((model * vec4<f32>(in.normal, 0.0)).xyz);\n"
+            "    out.layer = tints[in.instance].x;\n",
+            1,
+        )
+        .replace(
+            "    let sp_fw = length(fwidth(sp_proj));\n",
+            "    let sp_fw = length(fwidth(sp_proj));\n"
+            "    let bk_dx = dpdx(in.vcolor.xy);\n    let bk_dy = dpdy(in.vcolor.xy);\n",
+            1,
+        )
+    )
+    # The last definition of vertex_albedo (a vertex colour with its surface pattern, or a facade over it)
+    # becomes vertex_albedo_s, and vertex_albedo is that or, on a SURFACE_BAKED vertex, the image.
+    at = out.rfind("    let vertex_albedo = ")
+    end = out.index(";\n", at) + 2 if at >= 0 else -1
+    if at < 0:
+        raise ValueError("baked needs a vertex-colour StandardMaterial shader")
+    out = (
+        out[:at] + out[at:end].replace("let vertex_albedo =", "let vertex_albedo_s =", 1)
+        + "    var vertex_albedo = vertex_albedo_s;\n"
+        f"    if (i32(in.vcolor.w + 0.5) == {SURFACE_BAKED}) {{\n"
+        "        if (in.layer >= 0.0) {\n"
+        "            vertex_albedo = textureSampleGrad(baked_tex, baked_sampler, in.vcolor.xy,\n"
+        "                                              i32(in.layer + 0.5), bk_dx, bk_dy).rgb * material.albedo;\n"
+        "        } else {\n"
+        "            vertex_albedo = baked_own(in.vcolor.z) * material.albedo;\n"
+        "        }\n"
+        "    }\n"
+        + out[end:]
+    )
+    if "in.vfacade" in out:
+        # Keep the ordinary baked path, including buildings, in the same pipeline.
+        helper = files("manifoldx").joinpath("terrain.wgsl").read_text(encoding="utf-8")
+        out = out.replace(BAKED_WGSL, BAKED_WGSL + helper, 1)
+        out = out.replace("let N = normalize(in.world_normal);", "var N = normalize(in.world_normal);")
+        start = out.index("    let F0 = mix(vec3<f32>(0.04), vertex_albedo")
+        head, lighting = out[:start], out[start:]
+        head += """    let tile_dx = dpdx(sp_w.xz) * 0.25;
+    let tile_dy = dpdy(sp_w.xz) * 0.25;
+    var wet_tint = vec3<f32>(0.0);
+    var wet_share = 0.0;
+    if i32(in.vcolor.w + 0.5) == 14 && textureNumLayers(baked_tex) >= 9u {
+        let view = globals.camera_pos - in.world_pos;
+        var water = shore_water(baked_tex, baked_sampler, in.vcolor.xyz * material.albedo, in.vfacade, sp_w.xz,
+            max(length(tile_dx), length(tile_dy)), view, globals.time, normalize(-globals.sun_direction));
+        if globals.fog_enabled != 0u {
+            water = mix(water, globals.fog_color, clamp((length(view) - globals.fog_start) /
+                max(globals.fog_end - globals.fog_start, 1.0), 0.0, 1.0));
+        }
+        wet_share = smoothstep(0.0, mix(0.85, 1.65, in.vfacade.w), in.vfacade.z);
+        if wet_share >= 1.0 { return vec4<f32>(water, material.opacity); }
+        wet_tint = water;
+        vertex_albedo = in.vcolor.xyz * material.albedo;
+    }
+    var tile_rough = material.roughness;
+    if i32(in.vcolor.w + 0.5) == 13 {
+        let tile = terrain_sample(baked_tex, baked_sampler, in.vcolor.xyz * material.albedo, N,
+            tile_rough, in.vfacade, sp_w.xz, tile_dx, tile_dy, distance(globals.camera_pos, in.world_pos));
+        vertex_albedo = tile.color;
+        tile_rough = tile.roughness;
+        N = tile.normal;
+    }
+"""
+        lighting = lighting.replace("return vec4<f32>(color, material.opacity);",
+                                    "return vec4<f32>(mix(color, wet_tint, wet_share), material.opacity);")
+        out = head + lighting.replace("material.roughness", "tile_rough")
+    if "vertex_albedo_s" not in out or "baked_tex" not in out:
+        raise ValueError("baked needs a vertex-colour StandardMaterial shader")
+    return out
+
+
+DETAIL_GROUND = 11  # surface id of bare ground and grass, likewise
+
+# Procedural detail (StandardMaterial with detail=True): value noise over the world's (x, z), a few octaves
+# of it, round the vertex colour of the vertices whose surface id is DETAIL_ASPHALT or DETAIL_GROUND. Every
+# wavelength is a power of two metres, so a lattice point's integer coordinate is that of the floating
+# origin's 256 m tile plus its own, exact at any distance from the world's origin: the noise never repeats.
+# Each octave fades out where a wave would span fewer than eight pixels and is skipped under three
+# pixels, so far away the surface keeps its flat colour, never shimmers and costs nothing.
+DETAIL_WGSL = """
+// ---- procedural detail: asphalt and ground from world-space value noise ----
+const DT_FAR = vec2<f32>(250.0, 600.0);  // metres from the eye over which all detail fades out
+const DT_DRY = vec3<f32>(0.266, 0.171, 0.051);  // dry yellow-brown grass, linear (#8c7340)
+const DT_DEEP = vec3<f32>(0.033, 0.089, 0.014);  // deep green, linear (#33541f)
+const DT_SOIL = vec3<f32>(0.133, 0.073, 0.033);  // soil, linear (#664d33)
+
+// Dave Hoskins' hash without sine, at four lattice points (x, y) at once: 0..1 each. The points are under 4096
+// plus the seed's offset, where an f32 still holds every bit the hash needs.
+fn dt_hash4(x: vec4<f32>, y: vec4<f32>, seed: f32) -> vec4<f32> {
+    let a = fract((x + seed * 317.0) * 0.1031);
+    let b = fract(y * 0.1030);
+    let d = a * (b + 33.33) + b * (a + 33.33) + a * (a + 33.33);
+    return fract((a + b + 2.0 * d) * (a + d));
+}
+// Value noise in 0..1 of wavelength lam metres (a power of two up to 256) at p, metres from the corner of
+// the origin's tile `tile`. The lattice wraps every 4096 waves, far wider than the eye could match.
+fn dt_noise(p: vec2<f32>, lam: f32, tile: vec2<i32>, seed: f32) -> f32 {
+    let q = p / lam;
+    let i = floor(q);
+    var f = q - i;
+    f = f * f * (3.0 - 2.0 * f);
+    let c = vec2<i32>(i) + tile * i32(256.0 / lam);
+    let x = vec2<f32>(vec2<i32>(c.x, c.x + 1) & vec2<i32>(4095));
+    let y = vec2<f32>(vec2<i32>(c.y, c.y + 1) & vec2<i32>(4095));
+    let h = dt_hash4(vec4<f32>(x.x, x.y, x.x, x.y), vec4<f32>(y.x, y.x, y.y, y.y), seed);
+    return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y);
+}
+// How much of an octave of wavelength lam shows where a pixel spans fw metres: all of it from eight pixels
+// a wave, none under three. fw.x is a pixel's mean span (the geometric mean of its two sides), for the soft
+// octaves of two metres and more; fw.y its longest side, for the fine ones, which would shimmer down a
+// street seen at a grazing angle.
+fn dt_w(lam: f32, fw: vec2<f32>) -> f32 { return smoothstep(3.0, 8.0, lam / select(fw.y, fw.x, lam >= 2.0)); }
+
+// Asphalt: soft blotches metres across (repaired patches darker and smoother, worn stretches greyer and
+// rougher), stains a metre across, grain, and the aggregate's light stones a few centimetres across.
+fn dt_asphalt(base: vec3<f32>, p: vec2<f32>, t: vec2<i32>, fw: vec2<f32>, far: f32) -> vec4<f32> {
+    var col = base;
+    var r = 0.0;
+    let w8 = dt_w(8.0, fw) * far;
+    if (w8 > 0.0) {
+        let n = dt_noise(p, 8.0, t, 1.0);
+        let patched = smoothstep(0.62, 0.7, n) * w8;
+        let worn = smoothstep(0.38, 0.3, n) * w8;
+        let grey = vec3<f32>(dot(col, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        col = col * (1.0 + 0.6 * (n - 0.5) * w8) * (1.0 - 0.4 * patched);
+        col = mix(col, grey * 1.7, 0.6 * worn);
+        r += 0.06 * worn - 0.15 * patched;
+    }
+    let w1 = dt_w(1.0, fw) * far;
+    if (w1 > 0.0) {
+        col *= 1.0 + 0.8 * (dt_noise(p, 1.0, t, 2.0) - 0.5) * w1;
+    }
+    let w025 = dt_w(0.25, fw) * far;
+    if (w025 > 0.0) {
+        col *= 1.0 + 0.9 * (dt_noise(p, 0.25, t, 3.0) - 0.5) * w025;
+    }
+    let w003 = dt_w(0.03125, fw) * far;
+    if (w003 > 0.0) {
+        let s = dt_noise(p, 0.03125, t, 4.0);
+        col *= 1.0 + (0.9 * smoothstep(0.62, 0.85, s) - 0.5 * smoothstep(0.38, 0.15, s)) * w003;
+    }
+    return vec4<f32>(col, r);
+}
+
+// Ground: mottled greens and dry yellow-brown over tens of metres (on top of what the vertex colours vary
+// over larger distances), lighter and darker patches a few metres across with soil showing through, most
+// where it is dry, then tufts down to a few centimetres.
+fn dt_ground(base: vec3<f32>, p: vec2<f32>, t: vec2<i32>, fw: vec2<f32>, far: f32) -> vec4<f32> {
+    var col = base;
+    var dry = 0.5;
+    let w16 = dt_w(16.0, fw) * far;
+    if (w16 > 0.0) {
+        dry = dt_noise(p, 16.0, t, 5.0);
+        let lum = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
+        col = mix(col, DT_DRY * (1.3 * lum / 0.18), 0.7 * smoothstep(0.5, 0.7, dry) * w16);
+        col = mix(col, DT_DEEP * (lum / 0.07), 0.5 * smoothstep(0.5, 0.3, dry) * w16);
+    }
+    let w2 = dt_w(2.0, fw) * far;
+    if (w2 > 0.0) {
+        let n = dt_noise(p, 2.0, t, 6.0);
+        col *= 1.0 + 0.5 * (n - 0.5) * w2;
+        col = mix(col, DT_SOIL, 0.7 * smoothstep(0.7, 0.8, 0.7 * n + 0.3 * dry) * w2);
+    }
+    let w025 = dt_w(0.25, fw) * far;
+    if (w025 > 0.0) {
+        col *= 1.0 + 0.5 * (dt_noise(p, 0.25, t, 7.0) - 0.5) * w025;
+    }
+    let w006 = dt_w(0.0625, fw) * far;
+    if (w006 > 0.0) {
+        col *= 1.0 + 0.4 * (dt_noise(p, 0.0625, t, 8.0) - 0.5) * w006;
+    }
+    return vec4<f32>(col, 0.0);
+}
+
+// The albedo (xyz) and roughness change (w) of surface `id` round the linear colour `base`, at p metres from
+// the corner of the origin's tile, where a pixel spans fw metres (see dt_w) and the eye is dist metres away.
+fn detail_surface(base: vec3<f32>, id: i32, p: vec2<f32>, fw: vec2<f32>, dist: f32) -> vec4<f32> {
+    let far = 1.0 - smoothstep(DT_FAR.x, DT_FAR.y, dist);
+    if (far <= 0.0 || (id != 10 && id != 11)) { return vec4<f32>(base, 0.0); }
+    let t = vec2<i32>(globals.origin_tile);
+    if (id == 10) { return dt_asphalt(base, p, t, fw, far); }
+    return dt_ground(base, p, t, fw, far);
+}
+"""
+
+
+def detail_shader(source: str) -> str:
+    """A vertex-colour StandardMaterial shader with procedural detail (StandardMaterial with detail=True):
+    the vertices of surface DETAIL_ASPHALT or DETAIL_GROUND take DETAIL_WGSL's albedo and roughness, the
+    rest draw as before."""
+    head, sep, tail = source.partition("    let F0 = mix(vec3<f32>(0.04), vertex_albedo, material.metallic);\n")
+    if not sep:
+        raise ValueError("detail needs a vertex-colour StandardMaterial shader")
+    roughness = "tile_rough" if "var tile_rough =" in head else "material.roughness"
+    tail = tail.replace("vertex_albedo", "detail_albedo").replace(roughness, "detail_rough")
+    head = (
+        head.replace(
+            "    _pad_ibl:        vec2<f32>,     // offset 232\n",
+            "    origin_tile:     vec2<f32>,     // offset 232  (floor(origin / 256): the floating origin's tile)\n",
+            1,
+        )
+        .replace(
+            "@group(0) @binding(3) var<uniform> light_data: LightData;\n",
+            "@group(0) @binding(3) var<uniform> light_data: LightData;\n" + DETAIL_WGSL,
+            1,
+        )
+        .replace(
+            "    let sp_fw = length(fwidth(sp_proj));\n",
+            "    let sp_fw = length(fwidth(sp_proj));\n"
+            "    let dt_dx = length(dpdx(sp_w.xz));\n    let dt_dy = length(dpdy(sp_w.xz));\n"
+            "    let dt_fw = vec2<f32>(sqrt(dt_dx * dt_dy), max(dt_dx, dt_dy));\n",
+            1,
+        )
+    )
+    return (
+        head
+        + "    let dt = detail_surface(vertex_albedo, i32(in.vcolor.w + 0.5), sp_w.xz, dt_fw,\n"
+        "                            distance(globals.camera_pos, in.world_pos));\n"
+        "    let detail_albedo = dt.xyz;\n"
+        f"    let detail_rough = clamp({roughness} + dt.w, 0.04, 1.0);\n"
+        "    let F0 = mix(vec3<f32>(0.04), detail_albedo, material.metallic);\n"
+        + tail
+    )
+
+
 # Surface patterns (vertex_colors materials): id -> (scale, contrast, tones, ink width,
 # ink darkness). Ids: 1 grass, 2 cobbles, 3 veins, 4 brick, 5 blocks, 6 planks, 7 tiles;
 # 0 draws the flat vertex colour. Tuned values from a game's art direction; blocks
@@ -1320,7 +1914,38 @@ SURFACE_PATTERNS = {
     5: (1.0, 0.10, 2, 0.05, 0.45),
     6: (1.0, 0.10, 2, 0.05, 0.45),
     7: (1.0, 0.16, 3, 0.07, 0.60),
+    8: (1.0, 0.10, 3, 0.025, 0.45),
+    9: (0.9, 0.14, 3, 0.03, 0.55),
 }
+
+
+_FACADE_WGSL = files("manifoldx").joinpath("facade.wgsl").read_text(encoding="utf-8")
+
+# The vertex-colour shader for geometry that carries a "facade" key: four floats per vertex after the
+# colour (resources.pack_vertices), which facade_albedo turns into windows, doors and wear.
+_STANDARDMATERIAL_FACADE_SHADER = (
+    _STANDARDMATERIAL_VCOLOR_SHADER.replace(
+        "    @location(2) color:    vec4<f32>,   // rgb + surface pattern id\n",
+        "    @location(2) color:    vec4<f32>,   // rgb + surface pattern id\n"
+        "    @location(3) facade:   vec4<f32>,   // bays along, floors up, building type, seed\n",
+    )
+    .replace(
+        "    @location(2) vcolor:       vec4<f32>,\n};",
+        "    @location(2) vcolor:       vec4<f32>,\n    @location(3) vfacade:      vec4<f32>,\n};",
+    )
+    .replace("    out.vcolor = in.color;\n", "    out.vcolor = in.color;\n    out.vfacade = in.facade;\n")
+    .replace(
+        "    let sp_fw = length(fwidth(sp_proj));\n",
+        "    let sp_fw = length(fwidth(sp_proj));\n    let fc_fw = fwidth(in.vfacade.xy);\n",
+    )
+    .replace(
+        "                                       i32(in.vcolor.w + 0.5), sp_proj, sp_fw);\n",
+        "                                       i32(in.vcolor.w + 0.5), sp_proj, sp_fw);\n"
+        "    let vertex_albedo = facade_albedo(surface_albedo_v, in.vfacade, fc_fw);\n",
+    )
+    .replace("    let vertex_albedo = surface_albedo(in.vcolor.xyz", "    let surface_albedo_v = surface_albedo(in.vcolor.xyz")
+    .replace(_SURFACE_PATTERNS_WGSL, _SURFACE_PATTERNS_WGSL + _FACADE_WGSL, 1)
+)
 
 
 class StandardMaterial(Material):
@@ -1347,6 +1972,11 @@ class StandardMaterial(Material):
         opacity=1.0,
         cut=None,
         surface_patterns=None,
+        tinted=False,
+        faded=False,
+        detail=False,
+        baked=None,
+        paletted=False,
     ):
         from manifoldx.textures import TextureHandle
 
@@ -1378,14 +2008,46 @@ class StandardMaterial(Material):
         # draws, such as far land under near water. Set it again any frame to move it.
         self.cut = cut
         self.surface_patterns = {**SURFACE_PATTERNS, **(surface_patterns or {})}
+        # tinted (with vertex_colors): each entity's Tint component multiplies its vertex colours, so
+        # one geometry drawn in one batch can wear a different colour per instance.
+        if tinted and not vertex_colors:
+            raise ValueError("tinted needs vertex_colors=True")
+        self.tinted = bool(tinted)
+        # paletted (with vertex_colors): the vertices of surface PALETTE_SURFACE + k take colour k of their
+        # entity's Palette times their own colour, so one geometry dresses each instance differently.
+        if paletted and (not vertex_colors or tinted or baked is not None):
+            raise ValueError("paletted needs vertex_colors=True, no tint and no baked image")
+        self.paletted = bool(paletted)
+        # faded: each entity's Fade component (1 drawn, 0 gone) drops that share of its pixels against a
+        # 4x4 pattern, in its shadow too, so a level of detail can give way to another without a pop.
+        self.faded = bool(faded)
+        # detail (with vertex_colors): the vertices of surface DETAIL_ASPHALT or DETAIL_GROUND get procedural
+        # detail from their world position (DETAIL_WGSL), fading out with distance; other surfaces draw as before.
+        if detail and not vertex_colors:
+            raise ValueError("detail needs vertex_colors=True")
+        self.detail = bool(detail)
+        # baked (with vertex_colors): a texture_array; the SURFACE_BAKED vertices of an entity with a Baked
+        # layer take their albedo from that layer at their uv (see baked_columns), so each streamed node of
+        # one material wears its own image. The rest of the mesh draws as before.
+        if baked is not None and (not vertex_colors or tinted or not getattr(baked, "layers", 0)):
+            raise ValueError("baked needs vertex_colors=True, no tint, and a texture_array")
+        self.baked = baked
 
     @property
     def pipeline_subtype(self):
         if self.albedo_map is not None:
-            return "textured"
-        if self.vertex_colors:
-            return "vcolor"
-        return None
+            base = "textured"
+        elif self.vertex_colors:
+            base = "vcolor-tint" if self.tinted else "vcolor-palette" if self.paletted else "vcolor"
+            if self.baked is not None:
+                base += "-baked"
+            if self.detail:
+                base += "-detail"
+        else:
+            base = None
+        if self.faded:
+            return "fade" if base is None else base + "-fade"
+        return base
 
     @property
     def pipeline_state(self):
@@ -1397,14 +2059,18 @@ class StandardMaterial(Material):
         return self.mirror is None and self.opacity >= 1.0
 
     def get_texture_bindings(self):
+        if self.baked is not None:
+            from manifoldx.textures import ready
+
+            return {BAKED_BINDING: ready(self.baked)}
         if self.albedo_map is None:
             return {}
         return {4: self.albedo_map}
 
     @classmethod
-    def _compile(cls, textured: bool = False, vertex_colors: bool = False) -> str:
+    def _compile(cls, textured: bool = False, vertex_colors: bool = False, facade: bool = False) -> str:
         if vertex_colors:
-            return _STANDARDMATERIAL_VCOLOR_SHADER
+            return _STANDARDMATERIAL_FACADE_SHADER if facade else _STANDARDMATERIAL_VCOLOR_SHADER
         return _STANDARDMATERIAL_TEXTURED_SHADER if textured else _STANDARDMATERIAL_SHADER
 
     @classmethod
@@ -1416,8 +2082,23 @@ class StandardMaterial(Material):
             "ao": "f32",
         }
 
+    def _bump_version(self, name) -> None:
+        if not name.startswith("_"):
+            self.__dict__.pop("_row", None)  # get_data builds the row again
+        super()._bump_version(name)
+
     def get_data(self, n: int, registry) -> np.ndarray:
-        """Return material data as numpy array (albedo, roughness, metallic, ao + padding)."""
+        """Return material data as numpy array (albedo, roughness, metallic, ao + padding).
+
+        The mesh pass asks for one row of every material in every frame, so that row is kept until a field is
+        written; a spawn of n entities gets its own array."""
+        row = self.__dict__.get("_row")
+        if row is None:
+            row = self._build_data(1)
+            self.__dict__["_row"] = row
+        return row if n == 1 else np.repeat(row, n, axis=0)
+
+    def _build_data(self, n: int) -> np.ndarray:
         albedo = material_rgb(self.color)
 
         data = np.zeros((n, 16), dtype=np.float32)
@@ -1434,11 +2115,11 @@ class StandardMaterial(Material):
         if self.cut is not None:
             data[:, 12:16] = self.cut
         if self.vertex_colors:  # the pattern table the vcolor shader reads
-            table = np.zeros((n, 44), dtype=np.float32)
-            for sid in range(1, 8):
+            table = np.zeros((n, 48), dtype=np.float32)
+            for sid in range(1, 10):
                 scale, contrast, tones, ink, dark = self.surface_patterns[sid]
                 table[:, (sid - 1) * 4:(sid - 1) * 4 + 4] = (scale, contrast, tones, ink)
-                table[:, 28 + sid - 1] = dark
+                table[:, 36 + sid - 1] = dark
             data = np.concatenate([data, table], axis=1)
         return data
 
@@ -1451,7 +2132,9 @@ class StandardMaterial(Material):
 def pack_vertices(geometry_obj: dict):
     """A geometry's vertices as the interleaved bytes its vertex buffer holds,
     and the layout: (data, info), with data None when it has no positions.
-    Pure numpy, so it can run off the frame (a Streamer worker)."""
+    Per-vertex colours are sRGB and are decoded to the linear light the shaders
+    work in, as material colours are. Pure numpy, so it can run off the frame
+    (a Streamer worker)."""
     buffers = {}
     data = None
 
@@ -1482,16 +2165,26 @@ def pack_vertices(geometry_obj: dict):
             buffers["has_colors"] = False
         elif has_normals and has_colors:
             normals = geometry_obj["normals"].astype(np.float32)
-            colors = geometry_obj["colors"].astype(np.float32)
+            # Vertex colours are sRGB, like a material's `color=` or a hex colour in a
+            # gradient; the shader works in linear light, so decode them here, once.
+            colors = srgb_to_linear(geometry_obj["colors"].astype(np.float32))
             n_verts = len(positions)
-            interleaved = np.zeros((n_verts, 10), dtype=np.float32)
+            has_facade = "facade" in geometry_obj
+            interleaved = np.zeros((n_verts, 14 if has_facade else 10), dtype=np.float32)
             interleaved[:, 0:3] = positions
             interleaved[:, 3:6] = normals
             interleaved[:, 6:9] = colors
             if "surfaces" in geometry_obj:  # the surface pattern id, 0 for none
                 interleaved[:, 9] = np.asarray(geometry_obj["surfaces"], dtype=np.float32)
+            if "baked_uv" in geometry_obj:  # SURFACE_BAKED vertices: uv in rg, their own colour packed in b
+                baked = interleaved[:, 9] == SURFACE_BAKED
+                interleaved[baked, 6:9] = baked_columns(geometry_obj["colors"][baked],
+                                                        np.asarray(geometry_obj["baked_uv"])[baked])
+            if has_facade:  # bays along, floors up, building type, seed (StandardMaterial's facades)
+                interleaved[:, 10:14] = np.asarray(geometry_obj["facade"], dtype=np.float32).reshape(-1, 4)
             data = interleaved.tobytes()
-            buffers["stride"] = 10 * 4  # pos(3) + normal(3) + color(3) + surface id(1)
+            buffers["stride"] = interleaved.shape[1] * 4  # pos(3) + normal(3) + color(3) + surface id(1) [+ facade(4)]
+            buffers["has_facade"] = has_facade
             buffers["has_normals"] = True
             buffers["has_uvs"] = False
             buffers["has_colors"] = True
@@ -1513,15 +2206,15 @@ def pack_vertices(geometry_obj: dict):
             buffers["has_uvs"] = False
             buffers["has_colors"] = False
 
-        # Skinned geometry: one uint32 joint index after the floats above,
-        # so every other attribute keeps its offset.
+        # Skinned geometry: one uint32 of packed joints (skinning.pack_joints) after
+        # the floats above, so every other attribute keeps its offset.
         buffers["has_joints"] = "joints" in geometry_obj
         if buffers["has_joints"]:
             from manifoldx.skinning import append_joint_column, validate_joints
 
             joints = validate_joints(geometry_obj["joints"], len(positions))
             rows = np.frombuffer(data, dtype=np.float32).reshape(len(positions), -1)
-            data = append_joint_column(rows, joints).tobytes()
+            data = append_joint_column(rows, joints, geometry_obj.get("weights")).tobytes()
             buffers["joints_offset"] = buffers["stride"]
             buffers["stride"] += 4
 
@@ -1550,12 +2243,20 @@ class GeometryRegistry:
         self._name_to_id: Dict[str, int] = {}  # name -> registry id
         self._next_id = 1
         self._gpu_buffers: Dict[int, dict] = {}  # id -> {vertex_buffer, index_buffer}
+        self._lock = threading.Lock()  # the id counter: two threads must not share an id
+        # Bumped when a geometry appears or goes, for MANIFOLDX_PIPELINE=check.
+        self._version = _versions._Counter()
 
         # Register built-in geometries by name
         self._register_builtin(_sprite_quad["name"], _sprite_quad)
         self._register_builtin(_axis_line_x["name"], _axis_line_x)
         self._register_builtin(_axis_line_y["name"], _axis_line_y)
         self._register_builtin(_axis_line_z["name"], _axis_line_z)
+
+    @property
+    def _version_value(self) -> int:
+        """A number that changes when the set of geometries or their buffers change."""
+        return self._version.value
 
     def create_buffers(self, geometry_id: int, geometry_obj: dict, queue):
         """Create GPU buffers for geometry.
@@ -1572,7 +2273,7 @@ class GeometryRegistry:
                 size=len(data),
                 usage=wgpu.BufferUsage.VERTEX | wgpu.BufferUsage.COPY_DST,
             )
-            queue.write_buffer(vertex_buffer, 0, data)
+            counters.write_buffer(queue, vertex_buffer, 0, data)
             buffers["vertex_buffer"] = vertex_buffer
 
         # Create index buffer
@@ -1584,23 +2285,26 @@ class GeometryRegistry:
                 size=len(data),
                 usage=wgpu.BufferUsage.INDEX | wgpu.BufferUsage.COPY_DST,
             )
-            queue.write_buffer(index_buffer, 0, data)
+            counters.write_buffer(queue, index_buffer, 0, data)
             buffers["index_buffer"] = index_buffer
-            buffers["index_count"] = len(indices)
+            buffers["index_count"] = int(np.asarray(indices).size)  # (M, 3) triangles too
 
         self._gpu_buffers[geometry_id] = buffers
         return buffers
 
+    @_deferred.deferred_in_pipeline
     def adopt_buffers(self, geometry_id: int, buffers: dict) -> None:
         """Take GPU buffers built elsewhere for a registered geometry: the dict
         create_buffers would have made (pack_vertices' info plus vertex_buffer,
         and index_buffer and index_count when indexed)."""
         self._gpu_buffers[geometry_id] = buffers
+        self._version.bump()
 
     def get_gpu_buffers(self, geometry_id: int) -> dict:
         """Get GPU buffers for geometry."""
         return self._gpu_buffers.get(geometry_id)
 
+    @_deferred.deferred_in_pipeline
     def release(self, geometry_id: int) -> None:
         """Forget a geometry and destroy its GPU buffers. Named built-ins stay."""
         if geometry_id in self._name_to_id.values():
@@ -1613,18 +2317,25 @@ class GeometryRegistry:
         geo = self._geometries.pop(geometry_id, None)
         if geo is not None:
             self._object_to_id.pop(id(geo), None)
+        self._version.bump()
 
     def register(self, geometry_obj) -> int:
-        """Register a geometry, return ID. Same object returns same ID."""
-        obj_id = id(geometry_obj)
-        if obj_id in self._object_to_id:
-            return self._object_to_id[obj_id]
+        """Register a geometry, return ID. Same object returns same ID.
 
-        new_id = self._next_id
-        self._next_id += 1
-        self._object_to_id[obj_id] = new_id
-        self._geometries[new_id] = geometry_obj
-        return new_id
+        The id is handed out under a lock: a caller uses the id at once, so
+        this acts now even while calls are deferred (see the plan's departures).
+        """
+        with self._lock:
+            obj_id = id(geometry_obj)
+            if obj_id in self._object_to_id:
+                return self._object_to_id[obj_id]
+
+            new_id = self._next_id
+            self._next_id += 1
+            self._object_to_id[obj_id] = new_id
+            self._geometries[new_id] = geometry_obj
+            self._version.bump()
+            return new_id
 
     def _register_builtin(self, name: str, geometry_obj: dict) -> int:
         """Register a named built-in geometry. Returns the assigned ID."""
@@ -1667,18 +2378,38 @@ class MaterialRegistry:
         self._materials: Dict[int, Any] = {}
         self._object_to_id: Dict[int, int] = {}
         self._next_id = 1
+        self._lock = threading.Lock()  # the id counter: two threads must not share an id
+        self._version = _versions._Counter()
+
+    @property
+    def _version_value(self) -> int:
+        """A number that changes when a material is registered."""
+        return self._version.value
 
     def register(self, material_obj) -> int:
-        """Register material, return ID. Same object returns same ID."""
-        obj_id = id(material_obj)
-        if obj_id in self._object_to_id:
-            return self._object_to_id[obj_id]
+        """Register material, return ID. Same object returns same ID.
 
-        new_id = self._next_id
-        self._next_id += 1
-        self._object_to_id[obj_id] = new_id
-        self._materials[new_id] = material_obj
-        return new_id
+        The id is handed out under a lock: a caller uses the id at once, so
+        this acts now even while calls are deferred (see the plan's departures).
+        """
+        with self._lock:
+            obj_id = id(material_obj)
+            if obj_id in self._object_to_id:
+                return self._object_to_id[obj_id]
+
+            new_id = self._next_id
+            self._next_id += 1
+            self._object_to_id[obj_id] = new_id
+            self._materials[new_id] = material_obj
+            self._version.bump()
+            return new_id
+
+    def _unregister(self, material_obj):
+        with self._lock:
+            material_id = self._object_to_id.pop(id(material_obj), None)
+            if material_id is not None:
+                del self._materials[material_id]
+                self._version.bump()
 
     def get(self, material_id: int) -> Any:
         """Get material by ID."""
@@ -1917,6 +2648,25 @@ def phong(color, shininess: float = 32.0):
     return PhongMaterial(color, shininess)
 
 
+def PBR(*, color, roughness=0.5, metallic=0.0):
+    """Create the scene's physically based material.
+
+    ``color`` is an sRGB header or a seeded ``Texture``. A procedural texture
+    carries how it colours geometry: marble bakes local-space vertex colours,
+    while grass attaches a tileable albedo image when the renderer has a device.
+    """
+    from manifoldx.texture import ProceduralTexture
+
+    if isinstance(color, str):
+        color = {"blue": "#0000ff", "green": "#008000", "red": "#ff0000"}.get(color, color)
+    if isinstance(color, ProceduralTexture):
+        material = StandardMaterial(color="#ffffff", roughness=roughness, metallic=metallic,
+                                    vertex_colors=color.mode == "vertex")
+        material.procedural = color
+        return material
+    return StandardMaterial(color=color, roughness=roughness, metallic=metallic)
+
+
 def standard(color, roughness: float = 0.5, metallic: float = 0.0) -> StandardMaterial:
     """Create PBR material."""
     return StandardMaterial(color, roughness, metallic)
@@ -1927,10 +2677,11 @@ def standard(color, roughness: float = 0.5, metallic: float = 0.0) -> StandardMa
 # =============================================================================
 
 
-class PointLight:
+class PointLight(_deferred._DeferredWrites):
     """Point light for GPU."""
 
     def __init__(self, color, intensity, position, distance=0, decay=2):
+        self._version = _versions._Counter()
         self.color = color
         self.intensity = intensity
         self.position = position
@@ -1960,7 +2711,7 @@ class PointLight:
         return data
 
 
-class SpotLight:
+class SpotLight(_deferred._DeferredWrites):
     """Spot light for GPU."""
 
     def __init__(
@@ -1974,6 +2725,7 @@ class SpotLight:
         distance=0,
         decay=2,
     ):
+        self._version = _versions._Counter()
         self.color = color
         self.intensity = intensity
         self.position = position
@@ -2010,10 +2762,11 @@ class SpotLight:
         return data
 
 
-class DirectionalLight:
+class DirectionalLight(_deferred._DeferredWrites):
     """Directional light for GPU."""
 
     def __init__(self, color, intensity, direction):
+        self._version = _versions._Counter()
         self.color = color
         self.intensity = intensity
         self.direction = direction
@@ -2068,6 +2821,13 @@ class VolumeRegistry:
         self._device = device
         self._volumes: Dict[int, _VolumeResource] = {}
         self._next_id = 1
+        self._lock = threading.Lock()  # the id counter: two threads must not share an id
+        self._version = _versions._Counter()
+
+    @property
+    def _version_value(self) -> int:
+        """A number that changes when a volume is registered or updated."""
+        return self._version.value
 
     def register(self, data: np.ndarray, *, name: str | None = None) -> int:
         if data.ndim != 3:
@@ -2082,11 +2842,14 @@ class VolumeRegistry:
                 "volume data must be C-contiguous; "
                 "call `np.ascontiguousarray(array)` before registering."
             )
-        handle = self._next_id
-        self._next_id += 1
-        self._volumes[handle] = _VolumeResource(data=data, name=name or f"volume_{handle}")
+        with self._lock:
+            handle = self._next_id
+            self._next_id += 1
+            self._volumes[handle] = _VolumeResource(data=data, name=name or f"volume_{handle}")
+            self._version.bump()
         return handle
 
+    @_deferred.deferred_in_pipeline
     def update(self, handle: int, data: np.ndarray) -> None:
         res = self.get(handle)
         if data.shape != res.data.shape:
@@ -2100,6 +2863,7 @@ class VolumeRegistry:
             raise ValueError("volume data must be C-contiguous.")
         res.data = data
         res.dirty = True
+        self._version.bump()
 
     def get(self, handle: int) -> _VolumeResource:
         if handle not in self._volumes:

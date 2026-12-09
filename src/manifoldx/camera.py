@@ -4,19 +4,25 @@ import math
 
 import numpy as np
 
+from manifoldx import _deferred, _versions
 
-class Camera:
+
+class Camera(_deferred._DeferredWrites):
     """Camera with position, target, FOV and projection."""
 
     def __init__(
         self, position=(0, 1, 2), target=(0, 0, 0), fov=60, up=(0, 1, 0), near=0.1, far=1000.0
     ):
+        # Bumped by every public field write, for MANIFOLDX_PIPELINE=check.
+        self._version = _versions._Counter()
         self.position = np.array(position, dtype=np.float32)
         self.target = np.array(target, dtype=np.float32)
         self.fov = fov
         self.up = np.array(up, dtype=np.float32)
         self.near = near
         self.far = far
+        # Heights on screen are world heights times this, around y = 0: a relief map's exaggeration.
+        self.vertical_scale = 1.0
         # Render layers this camera draws: a set of Layer indices, or None for all.
         self.layers: set[int] | None = None
         self._compute_spherical()
@@ -31,6 +37,14 @@ class Camera:
         self._elevation = float(np.degrees(np.arcsin(direction_normalized[1])))
 
     def get_view_matrix(self):
+        """The view matrix: the look-at matrix, after scaling world heights by vertical_scale
+        around y = 0, so everything drawn (and project) shows the stretched heights."""
+        view = self._look_at()
+        if self.vertical_scale != 1.0:
+            view[:, 1] *= self.vertical_scale  # view @ diag(1, k, 1, 1)
+        return view
+
+    def _look_at(self):
         """Compute view matrix using look-at formula.
 
         Convention: camera looks down -Z in view space (standard OpenGL/WebGPU).
@@ -44,6 +58,10 @@ class Camera:
         ux, uy, uz = (float(v) for v in self.up)
         rx, ry, rz = fy * uz - fz * uy, fz * ux - fx * uz, fx * uy - fy * ux  # forward x up
         n = math.sqrt(rx * rx + ry * ry + rz * rz)
+        if n < 1e-9:  # looking along up (a top view): world -z, north, is up on screen
+            ux, uy, uz = (0.0, 0.0, -1.0) if abs(fz) < 0.9 else (0.0, 1.0, 0.0)
+            rx, ry, rz = fy * uz - fz * uy, fz * ux - fx * uz, fx * uy - fy * ux
+            n = math.sqrt(rx * rx + ry * ry + rz * rz)
         rx, ry, rz = rx / n, ry / n, rz / n
         tx, ty, tz = ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx  # right x forward
 
@@ -61,15 +79,10 @@ class Camera:
         return direction / np.linalg.norm(direction)
 
     def get_right(self):
-        forward = self.get_forward()
-        right = np.cross(forward, self.up)
-        return right / np.linalg.norm(right)
+        return self._look_at()[0, :3]  # the view's first row, top views included
 
     def get_up(self):
-        right = self.get_right()
-        forward = self.get_forward()
-        up = np.cross(right, forward)
-        return up / np.linalg.norm(up)
+        return self._look_at()[1, :3]
 
     def get_view_projection_matrix(self, aspect):
         view = self.get_view_matrix()
@@ -82,8 +95,10 @@ class Camera:
     def get_projection_matrix(self, aspect, near=0.1, far=100.0):
         """Compute perspective projection matrix for WebGPU.
 
-        WebGPU NDC: x,y in [-1,1], z in [0,1].
-        Uses the same formula as pylinalg mat_perspective with depth_range=(0,1).
+        WebGPU NDC: x,y in [-1,1], z in [0,1]. Depth is reversed: the near
+        plane maps to 1 and the far plane to 0, so a float depth buffer keeps
+        its precision far away (the renderer clears depth to 0 and draws what
+        is greater).
         """
         fov_rad = np.radians(self.fov)
         f = 1.0 / np.tan(fov_rad / 2.0)
@@ -91,11 +106,10 @@ class Camera:
         proj = np.zeros((4, 4), dtype=np.float32)
         proj[0, 0] = f / aspect
         proj[1, 1] = f
-        # WebGPU depth range [0, 1]:
-        # c = -(far*1 - near*0) / (far - near) = -far / (far - near)
-        # d = -(far * near * (1 - 0)) / (far - near) = -far*near / (far - near)
-        proj[2, 2] = -far / (far - near)
-        proj[2, 3] = -(far * near) / (far - near)
+        # Reversed depth: z_ndc = (c * z_view + d) / -z_view is 1 at -near
+        # and 0 at -far, with c = near / (far - near), d = far*near / (far - near).
+        proj[2, 2] = near / (far - near)
+        proj[2, 3] = (far * near) / (far - near)
         proj[3, 2] = -1.0
 
         return proj
@@ -119,27 +133,32 @@ class Camera:
         xy[:, 1] = (1 - clip[:, 1] / w) / 2 * height
         return xy, w
 
+    @_deferred.deferred_in_pipeline
     def move_to(self, position):
         """Set camera world position."""
         self.position = np.array(position, dtype=np.float32)
         self._compute_spherical()
 
+    @_deferred.deferred_in_pipeline
     def move_by(self, delta):
         """Move camera by delta in world space."""
         self.position += np.array(delta, dtype=np.float32)
         self._compute_spherical()
 
+    @_deferred.deferred_in_pipeline
     def look_at(self, target):
         """Set the point the camera looks at."""
         self.target = np.array(target, dtype=np.float32)
         self._compute_spherical()
 
+    @_deferred.deferred_in_pipeline
     def set_pose(self, position, target):
         """Set both position and target at once."""
         self.position = np.array(position, dtype=np.float32)
         self.target = np.array(target, dtype=np.float32)
         self._compute_spherical()
 
+    @_deferred.deferred_in_pipeline
     def orbit(self, d_azimuth=0.0, d_elevation=0.0):
         """Rotate camera around target by delta angles.
 
@@ -163,6 +182,7 @@ class Camera:
 
         self.position = self.target + self._distance * direction
 
+    @_deferred.deferred_in_pipeline
     def pan(self, dx, dy, relative_to_viewport=True):
         """Pan the camera perpendicular to view direction.
 
@@ -189,6 +209,7 @@ class Camera:
         """Get current distance from camera to target."""
         return float(self._distance)
 
+    @_deferred.deferred_in_pipeline
     def zoom(self, factor):
         """Zoom by dividing distance to target by factor.
 
@@ -203,6 +224,7 @@ class Camera:
         forward = self.get_forward()
         self.position = self.target - forward * self._distance
 
+    @_deferred.deferred_in_pipeline
     def dolly(self, distance):
         """Move camera toward/away from target by distance.
 
@@ -215,6 +237,7 @@ class Camera:
         forward = self.get_forward()
         self.position = self.target - forward * self._distance
 
+    @_deferred.deferred_in_pipeline
     def fit(self, radius, center=(0, 0, 0), margin=0.8, azimuth=45, elevation=30):
         """Position camera to frame a sphere.
 
@@ -242,6 +265,7 @@ class Camera:
 
         self.position = self.target + self._distance * direction
 
+    @_deferred.deferred_in_pipeline
     def fit_bounds(self, center, extent, margin=0.8, azimuth=45, elevation=30):
         """Position camera to frame an axis-aligned bounding box.
 
