@@ -1193,7 +1193,7 @@ mod tests {
     #[test]
     fn select_members_keeps_only_entities_carrying_every_column() {
         let (mut world, position, mesh, marker) = world(8);
-        let pos = world
+        world
             .spawn(
                 1,
                 &[ComponentPayload {
