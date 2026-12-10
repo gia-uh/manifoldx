@@ -605,7 +605,9 @@ impl PyNativeWorld {
         let ids = decode_handles(py, handles)?;
         let live: Vec<u8> = {
             let world = self.lock()?;
-            ids.into_iter().map(|id| u8::from(world.live_identity(id.slot()) == Some(id))).collect()
+            ids.into_iter()
+                .map(|id| u8::from(world.live_identity(id.slot()) == Some(id)))
+                .collect()
         };
         Ok(PyBytes::new(py, &live))
     }

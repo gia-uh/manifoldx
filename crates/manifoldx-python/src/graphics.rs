@@ -2378,9 +2378,15 @@ mod tests {
 
         scene.camera_light = true;
         scene.camera = Camera::new([0.0, 0.0, 2.0], [0.0; 3]);
-        assert_eq!(scene.directional_light().unwrap().direction, [0.0, 0.0, -2.0]);
+        assert_eq!(
+            scene.directional_light().unwrap().direction,
+            [0.0, 0.0, -2.0]
+        );
         scene.camera = Camera::new([2.0, 0.0, 0.0], [0.0; 3]);
-        assert_eq!(scene.directional_light().unwrap().direction, [-2.0, 0.0, 0.0]);
+        assert_eq!(
+            scene.directional_light().unwrap().direction,
+            [-2.0, 0.0, 0.0]
+        );
 
         scene.lights.push(PointLight {
             position: [1.0; 3],
@@ -2400,6 +2406,9 @@ mod tests {
 
         scene.sun = None;
         scene.lights.clear();
-        assert_eq!(scene.directional_light().unwrap().direction, [-2.0, 0.0, 0.0]);
+        assert_eq!(
+            scene.directional_light().unwrap().direction,
+            [-2.0, 0.0, 0.0]
+        );
     }
 }
