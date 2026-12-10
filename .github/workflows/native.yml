@@ -1,13 +1,37 @@
-# The rust-core branch carries the Rust migration, and its PRs run focused
-# checks instead of the whole suite: the native gates and applicable
-# regressions. The full suite (test.yml) still runs
-# on main and release branches; main-parity for rust-core stays a
-# coordinator decision until the phase-0 policy adds it.
+# The Rust core is the default engine, so its checks run where the Python suite
+# runs: on every pull request to main and on every push to it. The wheel matrix
+# proves the installed extension, and the native job runs the workspace crates
+# and the gates. The path filter keeps the wheel builds off changes that cannot
+# affect them, such as documentation.
 name: Native
 
 on:
   pull_request:
-    branches: [rust-core, feat/native-component-store]
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'Makefile'
+      - '.github/workflows/native.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'Makefile'
+      - '.github/workflows/native.yml'
 
 jobs:
   native:
@@ -89,7 +113,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          # A pull request checks its head; a push to main checks the merge.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - uses: actions/checkout@v4
         with:
