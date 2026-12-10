@@ -8,15 +8,32 @@ from manifoldx._core import _selection
 import manifoldx.engine as engine_module
 
 state = sys.argv[1]
-for value in (None, "", "python"):
-    if value is None:
-        os.environ.pop("MANIFOLDX_CORE", None)
-    else:
-        os.environ["MANIFOLDX_CORE"] = value
+# An empty value and "python" select the reference on purpose, and neither
+# loads the extension.
+for value in ("", "python"):
+    os.environ["MANIFOLDX_CORE"] = value
     engine = Engine("selection", max_entities=16)
     assert engine._device is None
     assert engine.store.max_entities == 16
     assert "manifoldx._core_native" not in sys.modules
+
+# Unset selects the shipped native engine when the installed extension loads,
+# the reference when the wheel carries none, and fails loudly on a broken one.
+os.environ.pop("MANIFOLDX_CORE", None)
+if state == "installed":
+    name, _ = _selection()
+    assert name == "rust", name
+    assert "manifoldx._core_native" in sys.modules
+elif state == "missing":
+    name, _ = _selection()
+    assert name == "python", name
+else:
+    try:
+        _selection()
+    except ImportError as exc:
+        assert "could not load" in str(exc), exc
+    else:
+        raise AssertionError("unset selected a broken extension")
 
 os.environ["MANIFOLDX_CORE"] = "rust"
 

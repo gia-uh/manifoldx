@@ -1193,15 +1193,27 @@ mod tests {
     #[test]
     fn select_members_keeps_only_entities_carrying_every_column() {
         let (mut world, position, mesh, marker) = world(8);
-        let pos = world
-            .spawn(1, &[ComponentPayload { component: position, data: f32_rows(&[&[1.0, 2.0, 3.0]]) }])
+        world
+            .spawn(
+                1,
+                &[ComponentPayload {
+                    component: position,
+                    data: f32_rows(&[&[1.0, 2.0, 3.0]]),
+                }],
+            )
             .unwrap();
         let pos_mesh = world
             .spawn(
                 1,
                 &[
-                    ComponentPayload { component: position, data: f32_rows(&[&[4.0, 5.0, 6.0]]) },
-                    ComponentPayload { component: mesh, data: u32_rows(&[&[7]]) },
+                    ComponentPayload {
+                        component: position,
+                        data: f32_rows(&[&[4.0, 5.0, 6.0]]),
+                    },
+                    ComponentPayload {
+                        component: mesh,
+                        data: u32_rows(&[&[7]]),
+                    },
                 ],
             )
             .unwrap();
@@ -1209,8 +1221,14 @@ mod tests {
             .spawn(
                 1,
                 &[
-                    ComponentPayload { component: mesh, data: u32_rows(&[&[8]]) },
-                    ComponentPayload { component: marker, data: ColumnData::U32(Vec::new()) },
+                    ComponentPayload {
+                        component: mesh,
+                        data: u32_rows(&[&[8]]),
+                    },
+                    ComponentPayload {
+                        component: marker,
+                        data: ColumnData::U32(Vec::new()),
+                    },
                 ],
             )
             .unwrap();
@@ -1218,9 +1236,18 @@ mod tests {
             .spawn(
                 1,
                 &[
-                    ComponentPayload { component: position, data: f32_rows(&[&[9.0, 10.0, 11.0]]) },
-                    ComponentPayload { component: mesh, data: u32_rows(&[&[12]]) },
-                    ComponentPayload { component: marker, data: ColumnData::U32(Vec::new()) },
+                    ComponentPayload {
+                        component: position,
+                        data: f32_rows(&[&[9.0, 10.0, 11.0]]),
+                    },
+                    ComponentPayload {
+                        component: mesh,
+                        data: u32_rows(&[&[12]]),
+                    },
+                    ComponentPayload {
+                        component: marker,
+                        data: ColumnData::U32(Vec::new()),
+                    },
                 ],
             )
             .unwrap();
@@ -1236,9 +1263,15 @@ mod tests {
         );
         assert_eq!(world.select_members(&[position, marker]).unwrap(), all);
         assert_eq!(world.select_members(&[]).unwrap(), Vec::new());
-        assert_eq!(world.select_members(&[position, mesh, marker]).unwrap(), all);
+        assert_eq!(
+            world.select_members(&[position, mesh, marker]).unwrap(),
+            all
+        );
         assert_eq!(world.select_members(&[position]).unwrap().len(), 3);
-        assert!(world.select_members(&[position]).unwrap().contains(&pos_mesh[0]));
+        assert!(world
+            .select_members(&[position])
+            .unwrap()
+            .contains(&pos_mesh[0]));
     }
 
     #[test]
@@ -1678,9 +1711,16 @@ impl World {
 
 impl World {
     pub(crate) fn selection_field(
-        &self, id: EntityId, component: usize, offset: usize, width: usize,
+        &self,
+        id: EntityId,
+        component: usize,
+        offset: usize,
+        width: usize,
     ) -> Result<&[f32], &'static str> {
-        let column = self.columns.get(component).ok_or("unknown selection column")?;
+        let column = self
+            .columns
+            .get(component)
+            .ok_or("unknown selection column")?;
         let ColumnData::F32(data) = &column.data else {
             return Err("selection field requires an f32 column");
         };
@@ -1693,11 +1733,17 @@ impl World {
     }
 
     pub(crate) fn write_selection_field(
-        &mut self, id: EntityId, component: usize, offset: usize, value: &[f32],
+        &mut self,
+        id: EntityId,
+        component: usize,
+        offset: usize,
+        value: &[f32],
     ) -> Result<(), &'static str> {
         self.selection_field(id, component, offset, value.len())?;
         let column = &mut self.columns[component];
-        let ColumnData::F32(data) = &mut column.data else { unreachable!() };
+        let ColumnData::F32(data) = &mut column.data else {
+            unreachable!()
+        };
         let start = id.slot() as usize * column.schema.width as usize + offset;
         data[start..start + value.len()].copy_from_slice(value);
         self.version += 1;

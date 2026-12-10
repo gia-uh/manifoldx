@@ -106,7 +106,9 @@ pub fn union_solid_shells(solids: Vec<SolidMesh>) -> Result<SolidMesh, String> {
     }
     let faces = mesh
         .tri_verts
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|face| {
             [
                 index[face[0] as usize],

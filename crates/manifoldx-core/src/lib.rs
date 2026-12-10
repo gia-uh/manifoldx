@@ -14,9 +14,9 @@ pub mod contact;
 pub mod ecs;
 pub mod frame_probe;
 pub mod kernel;
+pub mod rigid;
 pub mod road_terrain;
 pub mod runtime;
-pub mod rigid;
 pub mod streaming;
 pub mod vehicles;
 

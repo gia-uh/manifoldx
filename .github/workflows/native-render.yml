@@ -1,11 +1,12 @@
-# Compile and package the first native mesh renderer slice at an exact SHA.
-# The runner has no GPU; the uploaded binary is executed offscreen on the
-# GPU host, which is where the render evidence comes from.
+# Compile and package the native mesh renderer at the exact head SHA of a pull
+# request that touches it. The runner has no GPU; the uploaded binary is
+# executed offscreen on the GPU host, which is where the render evidence comes
+# from.
 name: Native renderer
 
 on:
   pull_request:
-    branches: [rust-core]
+    branches: [main]
     paths:
       - 'crates/manifoldx-render/**'
       - 'Cargo.toml'

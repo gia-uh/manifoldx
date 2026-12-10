@@ -45,6 +45,9 @@ const PUSH: f64 = 0.8;
 pub type V3 = [f64; 3];
 pub type Quaternion = [f64; 4];
 
+/// Pose, rotation, velocity, gear, rpm and mean ground height of one vehicle.
+pub type Motion = (V3, Quaternion, V3, i32, f64, f64);
+
 /// Bounded driver inputs. Values outside their range are rejected, never
 /// clamped silently.
 #[derive(Clone, Copy, Debug, Default)]
@@ -450,7 +453,7 @@ impl Sim {
         self.state.lit
     }
 
-    pub fn motion(&self) -> (V3, Quaternion, V3, i32, f64, f64) {
+    pub fn motion(&self) -> Motion {
         let ground = self.state.ground_y.iter().sum::<f64>() / self.state.ground_y.len() as f64;
         (
             self.state.position,

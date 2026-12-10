@@ -65,7 +65,7 @@ type Registration = (String, Option<f64>, Vec<usize>, Vec<usize>, Py<PyAny>);
 type Prepared = (String, Option<f64>, Vec<usize>, Vec<usize>, Participant);
 
 enum CpuProgram {
-    Rigid(manifoldx_core::rigid::scene::RigidScene),
+    Rigid(Box<manifoldx_core::rigid::scene::RigidScene>),
     Entity(usize, Arc<Program>),
     Selection(Arc<manifoldx_core::selection::Program>),
 }
@@ -76,7 +76,8 @@ impl CpuProgram {
         let time = (clock.time() + clock.dt()) as f32;
         match self {
             Self::Rigid(scene) => scene.dispatch(world, clock.dt()),
-            Self::Entity(column, program) => program.dispatch_at(world, *column, dt, time)
+            Self::Entity(column, program) => program
+                .dispatch_at(world, *column, dt, time)
                 .map_err(|error| error.to_string()),
             Self::Selection(program) => program.dispatch(world, dt, time),
         }
@@ -97,14 +98,30 @@ fn prepare(py: Python<'_>, registration: Registration) -> PyResult<Prepared> {
             return Err(PyValueError::new_err("kernel must run on the frame lane"));
         }
         Participant::Kernel(CpuProgram::Entity(column, Arc::clone(&program.0)))
-    } else if let Ok(program) = callback.bind(py).extract::<PyRef<'_, kernel::RigidProgram>>() {
-        if hz.is_some() { return Err(PyValueError::new_err("rigid physics requires the native frame lane")); }
-        let scene = manifoldx_core::rigid::scene::RigidScene::new(program.columns,program.gravity,program.dt)
-            .map_err(PyValueError::new_err)?;
-        Participant::Kernel(CpuProgram::Rigid(scene))
-    } else if let Ok(program) = callback.bind(py).extract::<PyRef<'_, kernel::SelectionProgram>>() {
+    } else if let Ok(program) = callback
+        .bind(py)
+        .extract::<PyRef<'_, kernel::RigidProgram>>()
+    {
         if hz.is_some() {
-            return Err(PyValueError::new_err("selection system must run on the frame lane"));
+            return Err(PyValueError::new_err(
+                "rigid physics requires the native frame lane",
+            ));
+        }
+        let scene = manifoldx_core::rigid::scene::RigidScene::new(
+            program.columns,
+            program.gravity,
+            program.dt,
+        )
+        .map_err(PyValueError::new_err)?;
+        Participant::Kernel(CpuProgram::Rigid(Box::new(scene)))
+    } else if let Ok(program) = callback
+        .bind(py)
+        .extract::<PyRef<'_, kernel::SelectionProgram>>()
+    {
+        if hz.is_some() {
+            return Err(PyValueError::new_err(
+                "selection system must run on the frame lane",
+            ));
         }
         Participant::Kernel(CpuProgram::Selection(Arc::clone(&program.0)))
     } else {
@@ -951,7 +968,8 @@ impl Loop {
             let (ready, current) = match &mut system.work {
                 Work::Kernel(program) => {
                     let start = Instant::now();
-                    let rows = program.dispatch(world, clock)
+                    let rows = program
+                        .dispatch(world, clock)
                         .map_err(|err| format!("Rust CPU kernel {}: {err}", system.name))?;
                     report.kernel_dispatches += 1;
                     report.kernel_rows += rows as u64;
@@ -1829,8 +1847,9 @@ impl FrameLoop {
         let world = world.ok_or("World already running")?;
         for (_, hz, reads, writes, participant) in registrations {
             match participant {
-                Participant::Kernel(CpuProgram::Entity(column, program)) =>
-                    program.validate_column(world, *column)?,
+                Participant::Kernel(CpuProgram::Entity(column, program)) => {
+                    program.validate_column(world, *column)?
+                }
                 Participant::Kernel(CpuProgram::Selection(program)) => program.validate(world)?,
                 _ => {}
             }

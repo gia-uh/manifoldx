@@ -14,5 +14,5 @@ pub mod terrain;
 pub use collision::Contact;
 pub use fleet::{Assist, Fleet, Frame, Pose};
 pub use ground::Ground;
-pub use sim::{Controls, Sim, Snapshot, DT};
+pub use sim::{Controls, Motion, Sim, Snapshot, DT};
 pub use spec::{Engine, Gearbox, Tyre, VehicleSpec, Wheel};

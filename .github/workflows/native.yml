@@ -1,13 +1,37 @@
-# The rust-core branch carries the Rust migration, and its PRs run focused
-# checks instead of the whole suite: the native gates and applicable
-# regressions. The full suite (test.yml) still runs
-# on main and release branches; main-parity for rust-core stays a
-# coordinator decision until the phase-0 policy adds it.
+# The Rust core is the default engine, so its checks run where the Python suite
+# runs: on every pull request to main and on every push to it. The wheel matrix
+# proves the installed extension, and the native job runs the workspace crates
+# and the gates. The path filter keeps the wheel builds off changes that cannot
+# affect them, such as documentation.
 name: Native
 
 on:
   pull_request:
-    branches: [rust-core, feat/native-component-store]
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'Makefile'
+      - '.github/workflows/native.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'Makefile'
+      - '.github/workflows/native.yml'
 
 jobs:
   native:
@@ -38,6 +62,10 @@ jobs:
 
       - name: Packaging and startup contracts with CPU Engine callers
         # Root conftest probes a GPU during configuration; these checks need none.
+        # They assert the Python reference contracts (set_material, commands,
+        # _running), which the web exporter pins.
+        env:
+          MANIFOLDX_CORE: python
         run: >-
           uv run --no-sync pytest -o addopts= --confcutdir=tests/core tests/core
           tests/test_engine.py::test_engine_stores_title_width_height_fullscreen
@@ -89,7 +117,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          # A pull request checks its head; a push to main checks the merge.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - uses: actions/checkout@v4
         with:
@@ -132,8 +161,18 @@ jobs:
         run: |
           # Git Bash needs a POSIX temporary directory on Windows.
           export TMPDIR=/tmp
+          set +e
           uv run --no-project --python "$CHECK_PYTHON" python \
             scripts/gates/native-desktop-wheel.py "$CHECK_PYTHON" dist
+          status=$?
+          set -e
+          if [ "$status" -eq 2 ]; then
+            # The gate's own contract: this host has no window, adapter or
+            # surface copy. The evidence stays pending, not passed.
+            echo "::warning::the host has no usable desktop; window evidence skipped"
+            exit 0
+          fi
+          exit "$status"
 
       - uses: actions/upload-artifact@v4
         if: always()
