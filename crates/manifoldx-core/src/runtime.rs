@@ -9,7 +9,7 @@ use crate::ecs::{
     ColumnData, ComponentPayload, ComponentReadout, EntityId, Scalar, Selection, World,
     MAX_COMPONENT_WIDTH,
 };
-use crate::vehicles::{Controls, Sim, DT};
+use crate::vehicles::{Controls, Motion, Sim, DT};
 
 /// Maximum owned input or selected readback bytes per operation.
 pub const MAX_COMMAND_BYTES: usize = 4 * 1024 * 1024;
@@ -849,7 +849,7 @@ impl Runtime {
         height.is_finite().then_some(height)
     }
 
-    pub fn vehicle_motion(&self) -> Option<([f64; 3], [f64; 4], [f64; 3], i32, f64, f64)> {
+    pub fn vehicle_motion(&self) -> Option<Motion> {
         self.vehicle.as_ref().map(|vehicle| vehicle.sim.motion())
     }
 
