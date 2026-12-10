@@ -157,8 +157,18 @@ jobs:
         run: |
           # Git Bash needs a POSIX temporary directory on Windows.
           export TMPDIR=/tmp
+          set +e
           uv run --no-project --python "$CHECK_PYTHON" python \
             scripts/gates/native-desktop-wheel.py "$CHECK_PYTHON" dist
+          status=$?
+          set -e
+          if [ "$status" -eq 2 ]; then
+            # The gate's own contract: this host has no window, adapter or
+            # surface copy. The evidence stays pending, not passed.
+            echo "::warning::the host has no usable desktop; window evidence skipped"
+            exit 0
+          fi
+          exit "$status"
 
       - uses: actions/upload-artifact@v4
         if: always()
