@@ -423,7 +423,7 @@ impl Scene {
                         "native recentering needs width 10 transforms".into(),
                     ));
                 }
-                for row in rows.chunks_exact_mut(10) {
+                for row in rows.as_chunks_mut::<10>().0.iter_mut() {
                     shift_xz(row, offset);
                 }
                 world

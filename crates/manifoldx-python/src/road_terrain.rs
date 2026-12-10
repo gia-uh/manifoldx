@@ -4,6 +4,8 @@ use manifoldx_core::road_terrain::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+type Shell = (Vec<Point>, Vec<[usize; 3]>, Vec<u16>);
+
 #[pyfunction]
 fn contour_prism_shell(
     py: Python<'_>,
@@ -12,7 +14,7 @@ fn contour_prism_shell(
     levels: usize,
     heights: Vec<f32>,
     occupancy: Vec<Option<[u16; 3]>>,
-) -> PyResult<(Vec<Point>, Vec<[usize; 3]>, Vec<u16>)> {
+) -> PyResult<Shell> {
     let count = triangles.len();
     py.detach(move || {
         let mesh = ContourPrisms::new(plan, triangles, levels, heights)?;

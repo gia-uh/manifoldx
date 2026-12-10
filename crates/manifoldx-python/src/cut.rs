@@ -227,6 +227,7 @@ impl PyCutSelector {
     /// by level in `exists_offsets` (`levels + 2` offsets, the last equal to the
     /// array's length). `error` holds one non-negative finite error per level.
     #[new]
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (levels, cell, origin_x, origin_z, exists_keys, exists_offsets, error, move_distance))]
     fn new(
         levels: u32,
@@ -288,6 +289,7 @@ impl PyCutSelector {
     /// nodes and then stops once the budget is spent, carrying the rest of the
     /// queue to the next call. The first call is always unbudgeted, and `None`
     /// refines every pass to a fixed point, as the Python streamer does.
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (x, z, height, fov, far, viewport, tau, merge, budget_ms=None))]
     fn select(
         &self,

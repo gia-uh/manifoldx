@@ -178,7 +178,7 @@ impl StreamCells {
                     ColumnData::F32(mut values)
                         if instance_mesh.is_some() && name == "Transform" =>
                     {
-                        for row in values.chunks_exact_mut(10) {
+                        for row in values.as_chunks_mut::<10>().0.iter_mut() {
                             for (value, offset) in row.iter_mut().zip(p) {
                                 *value += offset;
                             }

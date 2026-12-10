@@ -65,7 +65,7 @@ type Registration = (String, Option<f64>, Vec<usize>, Vec<usize>, Py<PyAny>);
 type Prepared = (String, Option<f64>, Vec<usize>, Vec<usize>, Participant);
 
 enum CpuProgram {
-    Rigid(manifoldx_core::rigid::scene::RigidScene),
+    Rigid(Box<manifoldx_core::rigid::scene::RigidScene>),
     Entity(usize, Arc<Program>),
     Selection(Arc<manifoldx_core::selection::Program>),
 }
@@ -113,7 +113,7 @@ fn prepare(py: Python<'_>, registration: Registration) -> PyResult<Prepared> {
             program.dt,
         )
         .map_err(PyValueError::new_err)?;
-        Participant::Kernel(CpuProgram::Rigid(scene))
+        Participant::Kernel(CpuProgram::Rigid(Box::new(scene)))
     } else if let Ok(program) = callback
         .bind(py)
         .extract::<PyRef<'_, kernel::SelectionProgram>>()
