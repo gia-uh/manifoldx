@@ -62,6 +62,10 @@ jobs:
 
       - name: Packaging and startup contracts with CPU Engine callers
         # Root conftest probes a GPU during configuration; these checks need none.
+        # They assert the Python reference contracts (set_material, commands,
+        # _running), which the web exporter pins.
+        env:
+          MANIFOLDX_CORE: python
         run: >-
           uv run --no-sync pytest -o addopts= --confcutdir=tests/core tests/core
           tests/test_engine.py::test_engine_stores_title_width_height_fullscreen
