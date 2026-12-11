@@ -99,6 +99,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
 
@@ -111,6 +112,25 @@ jobs:
         with:
           name: release-artifacts
           path: dist
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          path: policy
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the signed review of this tag and these exact packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: policy
+        run: |
+          artifact=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name=="release-artifacts" and (.expired|not)) | .id')
+          head=$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$head/comments?per_page=100" > "$RUNNER_TEMP/receipts.json"
+          python3 -I scripts/constitution/gate.py release --base "$(git rev-parse HEAD)" --head "$head" \
+            --tag "$GITHUB_REF_NAME" --run "$GITHUB_RUN_ID" --artifact "$artifact" --dist ../dist \
+            --comments "$RUNNER_TEMP/receipts.json" --maintainer .constitution/trust/maintainer.allowed_signers
 
       - name: Publish to PyPI
         # --check-url skips files PyPI already has, so a re-run does not fail on them.

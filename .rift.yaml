@@ -111,3 +111,11 @@ rules:
     require:
       in: "docs/chapters/*.md"
       as: word
+
+  - name: "the review guide maps every constitutional article to evidence"
+    extract:
+      file: "CONSTITUTION.md"
+      regex: '^\*\*([A-Z]+-[0-9]+)\.'
+    require:
+      in: "know-how/constitutional-review.md"
+      as: word
