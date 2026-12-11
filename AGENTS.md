@@ -11,6 +11,10 @@ Key concepts:
 - **Material = pipeline.** Each material type compiles its own WGSL shader and owns a per-batch uniform layout. The renderer batches entities by `(geometry_id, material_type[, subtype])` and issues one instanced draw call per batch.
 - **Three render paths:** mesh (3D geometry + transforms), sprite (camera-facing point sprites with sphere imposters), label (camera-facing billboards textured from a shared atlas). All three coexist in one render pass.
 
+## Constitutional review
+
+Read the candidate’s root `CONSTITUTION.md` before planning a change. Follow `know-how/constitutional-review.md` for ratification, independent review, mutations and publication. Use `make constitution-test` for review checks. An unknown required verdict holds the merge or publication.
+
 ## Quick Commands
 
 ```bash

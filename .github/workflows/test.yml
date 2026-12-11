@@ -16,6 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check constitutional verification
+        run: make constitution-test
+
       - name: Install Rust
         # maturin builds manifoldx._core_native during `uv sync`, and after the
         # move the Rust core is the engine these tests run against or the

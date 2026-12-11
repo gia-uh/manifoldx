@@ -1,9 +1,9 @@
 name: Release
 
-# A tag v<version> publishes manifold-gfx to PyPI and makes a GitHub release
-# with that version's CHANGELOG section. Nothing publishes unless the whole
-# test suite passes on lavapipe, the docs gate passes, every bench check
-# passes, and the tag matches pyproject.toml. Re-running it on the same tag is safe.
+# Build and test once. The trusted publisher on main consumes the attested artifact ID.
+permissions:
+  contents: read
+
 on:
   push:
     tags:
@@ -93,44 +93,3 @@ jobs:
 
   artifacts:
     uses: ./.github/workflows/release-artifacts.yml
-
-  publish:
-    needs: [test, docs, bench, artifacts]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
-        with:
-          python-version: '3.14t'
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-artifacts
-          path: dist
-
-      - name: Publish to PyPI
-        # --check-url skips files PyPI already has, so a re-run does not fail on them.
-        run: uv publish --token "${{ secrets.PYPI_TOKEN }}" --check-url https://pypi.org/simple/
-
-      - name: GitHub release with the CHANGELOG section
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 - <<'PY'
-          import os, pathlib, re
-          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
-          text = pathlib.Path("CHANGELOG.md").read_text()
-          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
-          pathlib.Path("notes.md").write_text(m.group(1).strip() + "\n" if m else "")
-          PY
-          if [ -s notes.md ]; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" "${notes[@]}"
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" "${notes[@]}" dist/*
-          fi
