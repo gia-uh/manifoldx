@@ -1,4 +1,4 @@
-# Introduction. What makes a toy into a game? {.unnumbered}
+# Introduction. What makes a toy into a game?
 
 Give someone a ball, a ramp and a block and watch what they do twice. That repeated action is the beginning of a toy. Mark a target and allow one move of the block before release: now there is a puzzle. Offer three releases and a choice of targets, and a player can spend an attempt learning a difficult shot or protect a lead. By the end of the introduction you will be able to describe the actions your own world offers, the constraints that give them stakes, and what the player must see to make a choice on screen.
 

@@ -121,8 +121,9 @@ make native-verify   # install the wheel in a fresh venv, smoke it, then the
 
 The [new book manuscript](book/) is being written alongside the current guide.
 It will replace the guide once complete. The [PDF prospectus](book/building-interactive-virtual-worlds.pdf)
-contains the table of contents, chapter promises and outlines, and a developer guide to the mathematics, modeling primitives, rendering pipeline, ECS, terrain streaming and GUI internals. From the repository
-root, run `scriptorium render book/scriptorium.yaml --only print` to rebuild it.
+opens with an introduction, followed by *Building Virtual Worlds* (chapters 2–13)
+and *Understanding Manifoldx* (chapters 14–18). The appendices cover mathematical
+foundations, notation and units. From the repository root, run `scriptorium render book/scriptorium.yaml --only print` to rebuild it.
 
 ## The guide
 

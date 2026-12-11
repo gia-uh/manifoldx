@@ -1,4 +1,4 @@
-# Appendix F. From a pointer event to a GUI update {#appendix-f .unnumbered}
+# From a pointer event to a GUI update {#gui-internals}
 
 Consider a slider placed over a selectable object. The application must know which control received the press, keep the same slider active as the pointer moves outside its bounds, and show the new value. The scene must also decide whether this press should select the object behind it.
 

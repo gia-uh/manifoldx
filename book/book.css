@@ -1,0 +1,5 @@
+/* Each part already starts on the page allocated to its manuscript file. */
+h1.part { break-before: auto; }
+.toc-entry[href="#part-building"] .toc-txt::before { content: "Part I · "; }
+.toc-entry[href="#part-understanding"] .toc-txt::before { content: "Part II · "; }
+h1#geometry-construction::before { font-size: 40pt; }

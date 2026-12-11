@@ -1,6 +1,8 @@
-# Appendix D. How the ManifoldX ECS works {#appendix-d .unnumbered}
+# Entity storage, queries and frame scheduling {#ecs-and-frame-scheduling}
 
-Watch one entity outlive a system call and then be destroyed. Its identity, its physical slot, the data occupying that slot and the set of queries that match it have distinct lifetimes. Those distinctions explain both the convenience of component queries and the rules for structural changes.
+Two fish reach the last piece of food in the same frame. Which one eats? To answer, you need to know who owns the food, when positions change and when the feeding system reads them. You will learn to follow an action through a ManifoldX world, describe its entities, components and systems, and use a state trace to distinguish a scheduling error from a drawing error.
+
+Run the aquarium with movement before feeding, then exchange the two systems. Record the first tick where the winner changes. That trace connects the frame schedule to the storage rules below.
 
 **Storage and membership.** The Python reference store allocates a NumPy array for each registered component and a Boolean array recording which slots have it. Liveness belongs to the entity store. A zero velocity can belong to a live entity with a velocity component; the numeric value alone tells us nothing about membership. In the native core, the world owns typed columns and component membership. Its entity allocator tracks a slot and generation so an old native identity can be rejected after the slot is reused.
 

@@ -1,4 +1,4 @@
-# Appendix E. Terrain residency and quadtree refinement {#appendix-e .unnumbered}
+# Terrain residency and quadtree refinement {#terrain-streaming}
 
 A camera can request more detail before the renderer has the meshes to draw it. The streaming implementation therefore has two questions to answer on every move: which cells should eventually cover this view, and which available cells can cover it now?
 
