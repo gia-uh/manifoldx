@@ -1,0 +1,31 @@
+name: Verify the founding admission
+on:
+  push:
+    branches: [constitution-bootstrap-check]
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: dedccde81da3d536416dacbaefed085b88cc43f8
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate the founding transition and live PR review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo 'e9e138d5d6774335e6113a0fb76e5e7531a4909b5be4faabbe4c04ab24edd432  .constitution/trust/maintainer.allowed_signers' | sha256sum -c -
+          gh api "repos/$GITHUB_REPOSITORY/pulls/434" > "$RUNNER_TEMP/pr.json"
+          head=$(git rev-parse HEAD)
+          base=$(git rev-parse refs/remotes/origin/main)
+          jq -e --arg head "$head" --arg base "$base" '.state=="open" and .base.ref=="main" and .head.sha==$head and .base.sha==$base' "$RUNNER_TEMP/pr.json" > /dev/null
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/434/comments?per_page=100" |
+            jq -e --arg head "$head" --arg base "$base" '[.[][] | .body | fromjson? | select(.attestation.subject.pull_request==434 and .attestation.subject.commit==$head and .attestation.subject.base==$base)] | last // error("missing exact founding receipt")' > "$RUNNER_TEMP/receipt.json"
+          python3 -I scripts/constitution/gate.py admit --pr 434 --base "$base" --head "$head" --envelope "$RUNNER_TEMP/receipt.json" --maintainer .constitution/trust/maintainer.allowed_signers
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$head" -f state=success -f context='aegis/constitution' -f description='Verified founding review' -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
