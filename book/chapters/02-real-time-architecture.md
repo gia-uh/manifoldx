@@ -5,3 +5,5 @@ Two fish reach the last piece of food in the same frame. Which one eats? To answ
 - Give objects identities, express state in components and operate on matching data through system queries. Compare composition with parent-child transforms.
 - Follow input, events, simulation updates and presentation through a frame. Inspect array layout and the dependencies between systems.
 - Exchange movement and feeding in the aquarium. Replay the same input at two display rates and locate the first divergent state.
+
+Inside ManifoldX: [How the ManifoldX ECS works](#appendix-d).

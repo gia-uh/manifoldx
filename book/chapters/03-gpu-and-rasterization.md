@@ -5,3 +5,5 @@ A triangle disappears when the camera moves, and a checkerboard floor shimmers i
 - Follow vertex and index buffers through vertex shading, model, view and projection transforms, clipping, perspective division and the viewport.
 - Derive triangle coverage and barycentric interpolation. Compare affine and perspective-correct texture coordinates on a receding floor.
 - Follow fragment shading, depth tests and blending. Vary winding, depth and filtering independently and inspect the resulting image.
+
+Inside ManifoldX: [Mathematical foundations](#appendix-a), [The rendering pipeline, end to end](#appendix-c).

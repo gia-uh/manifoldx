@@ -5,3 +5,5 @@ A height field describes a hillside compactly until someone asks for a tunnel. C
 - Inspect a cross section of the same hill as a height field and a signed distance field. Identify which representations admit overhangs and cavities.
 - Combine solids with Boolean operations and extract an isosurface. Vary resolution and measure where thin features disappear.
 - Build a family of related shapes through parameters and deformation. Expose useful controls and test their limits.
+
+Inside ManifoldX: [Catalog of modeling primitives](#appendix-b).
