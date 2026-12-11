@@ -1,6 +1,6 @@
-# Appendix B. Catalog of modeling primitives {#appendix-b .unnumbered}
+# How ManifoldX constructs geometry {#geometry-construction}
 
-The constructors below belong to `manifoldx.modeling`. A modeling mesh carries positions and indexed triangular faces. The catalog describes how those arrays are built, so an author can predict which vertices two faces share, where a seam can appear and how tessellation affects cost.
+A modeling mesh stores positions and indexed triangular faces. These constructors in `manifoldx.modeling` determine how faces share vertices and how tessellation affects cost.
 
 | Constructor | Construction and topology |
 | --- | --- |
@@ -14,6 +14,6 @@ The constructors below belong to `manifoldx.modeling`. A modeling mesh carries p
 | `torus(major, minor, …)` | Samples two periodic angles. Indices wrap in both directions. Each pair of angular segments contributes two triangles. |
 | `sweep_profile(path, profile, …)` | Transports a polygonal cross section between path stations, joins successive rings, and optionally triangulates the caps. |
 
-**Implicit primitives.** `SDF.sphere`, `SDF.ellipsoid` and `SDF.capsule` describe fields sampled at positions. Their shape parameters define the field before any triangles exist. Extracting a surface introduces a separate resolution choice through `SDF.surface(cell_size=…)`. This explains why changing the tessellation of an icosphere and changing the cell size of an implicit sphere produce different meshes.
+**Implicit primitives.** `SDF.sphere`, `SDF.ellipsoid` and `SDF.capsule` define fields. Triangles appear when `SDF.surface(cell_size=…)` samples the field. Its cell size sets the extraction resolution; an icosphere instead refines a fixed topology by subdivision.
 
-Source landmarks: `src/manifoldx/modeling/primitives.py`, `mesh.py` and `sdf.py` in the same directory.
+Source: `src/manifoldx/modeling/{primitives,mesh,sdf}.py`.

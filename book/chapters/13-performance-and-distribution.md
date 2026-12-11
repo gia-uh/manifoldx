@@ -6,4 +6,4 @@ Two worlds miss the same frame budget. One submits too many small draws; the oth
 - Use the coastal drive as a benchmark. Separate the cost of building terrain, uploading tiles and drawing vegetation, then test batching, instancing or culling against the measured bottleneck. Recheck difficult scenes after each change.
 - Package assets and test on the target machine. Watch a first-time user reach the outcome, then defend a visual decision and a simulation or interaction decision with evidence.
 
-Inside ManifoldX: [The rendering pipeline, end to end](#appendix-c), [How the ManifoldX ECS works](#appendix-d).
+Related reading: [The rendering pipeline, end to end](#rendering-pipeline), [Entity storage, queries and frame scheduling](#ecs-and-frame-scheduling).

@@ -1,4 +1,4 @@
-# Appendix C. The rendering pipeline, end to end {#appendix-c .unnumbered}
+# The rendering pipeline, end to end {#rendering-pipeline}
 
 A desktop frame crosses three boundaries: the world supplies renderable state, the renderer encodes GPU work, and the window presents the resulting image. Follow a lit mesh that casts a shadow through the native raster path. Optional passes depend on the scene and output target.
 
