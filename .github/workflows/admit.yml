@@ -1,0 +1,63 @@
+name: Admit constitutionally reviewed PR
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Reviewed pull request number
+        required: true
+      comment:
+        description: ID of the signed receipt comment on that PR
+        required: true
+      target:
+        description: Protected destination branch
+        type: choice
+        options: [main, constitution-pilot]
+        required: true
+  push:
+    branches: [constitution-operator]
+
+permissions: {}
+concurrency:
+  group: manifoldx-constitutional-admission
+  cancel-in-progress: false
+
+jobs:
+  admit:
+    if: github.ref == 'refs/heads/constitution-operator'
+    runs-on: ubuntu-latest
+    environment: constitutional-admission
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      REVIEW_PR: ${{ inputs.pr || vars.REVIEW_PR }}
+      RECEIPT_ID: ${{ inputs.comment || vars.RECEIPT_ID }}
+      TARGET_BRANCH: ${{ inputs.target || vars.TARGET_BRANCH }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the independently pinned founder and signed review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo 'e9e138d5d6774335e6113a0fb76e5e7531a4909b5be4faabbe4c04ab24edd432  .constitution/trust/maintainer.allowed_signers' | sha256sum -c -
+          python3 scripts/constitution/admit.py --pr "$REVIEW_PR" --comment "$RECEIPT_ID" \
+            --branch "$TARGET_BRANCH" --maintainer .constitution/trust/maintainer.allowed_signers
+      - name: Obtain the integrator's short-lived installation token
+        id: integrator
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: '6175159'
+          private-key: ${{ secrets.INTEGRATOR_PRIVATE_KEY }}
+          owner: gia-uh
+          repositories: manifoldx
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Revalidate at the point of admission and merge
+        env:
+          GH_TOKEN: ${{ steps.integrator.outputs.token }}
+        run: |
+          python3 scripts/constitution/admit.py --pr "$REVIEW_PR" --comment "$RECEIPT_ID" \
+            --branch "$TARGET_BRANCH" --maintainer .constitution/trust/maintainer.allowed_signers --merge
