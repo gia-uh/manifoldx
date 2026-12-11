@@ -5,5 +5,3 @@ A teapot body can be edited by moving a few points on its profile. Its handle ne
 - Read an indexed mesh through faces, adjacency, boundaries, normal discontinuities and UV seams.
 - Build a body by revolution and a handle by sweeping a cross section. Compare Bézier curves, splines, extrusion and subdivision.
 - Assemble pieces in local frames. Test an unanticipated change of proportion and inspect the joints, silhouette and shading.
-
-Further reading: [Appendix B. From drawings to reusable assets](#appendix-b).

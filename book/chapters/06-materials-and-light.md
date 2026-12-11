@@ -6,4 +6,4 @@ Two objects have the same silhouette but one reads as polished metal and the oth
 - Compare direct and indirect illumination in a room with a colored wall. Use a path-traced reference to examine shadows, reflections and transmission.
 - Follow linear color through exposure and tone mapping. Compare two lighting solutions under the same time budget.
 
-Further reading: [Appendix D. Rendering for screens, instruments and illustration](#appendix-d).
+[Appendix A. Units and conventions](#appendix-a).

@@ -5,7 +5,3 @@ Two simulated pendulums start together and slowly drift apart. The divergence co
 - Specify state, units, forces and a reference trajectory. Compare two integrators at two time steps and track energy as well as position.
 - Separate the simulation clock from presentation. Examine particles, rigid bodies, constraints and the limits of a fixed step.
 - Trace a contact through broad-phase detection, narrow-phase geometry and response. State what a user may infer from the simulation.
-
-Further reading: [Appendix A. Making a simulation measurable](#appendix-a).
-
-Further reading: [Appendix C. Vehicles as coupled simulations](#appendix-c).

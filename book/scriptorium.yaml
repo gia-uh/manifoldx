@@ -18,12 +18,9 @@ files:
   - chapters/10-content-generation.md
   - chapters/11-level-design.md
   - chapters/12-performance-and-distribution.md
-  - backmatter/a-scientific-visualization.md
-  - backmatter/b-asset-production.md
-  - backmatter/c-vehicle-dynamics.md
-  - backmatter/d-render-outputs.md
-  - backmatter/e-native-runtime.md
-  - backmatter/f-debugging-and-delivery.md
+  - backmatter/a-conventions.md
+  - backmatter/b-glossary.md
+  - backmatter/c-commands.md
 outputs:
   print:
     format: pdf
