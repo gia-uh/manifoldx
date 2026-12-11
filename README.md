@@ -117,6 +117,13 @@ make native-verify   # install the wheel in a fresh venv, smoke it, then the
                      # negative control: extension removed, smoke must fail
 ```
 
+## Building Interactive Virtual Worlds with Manifoldx
+
+The [new book manuscript](book/) is being written alongside the current guide.
+It will replace the guide once complete. The [PDF prospectus](book/building-interactive-virtual-worlds.pdf)
+contains the table of contents, chapter promises and outlines. From the repository
+root, run `scriptorium render book/scriptorium.yaml --only print` to rebuild it.
+
 ## The guide
 
 The [course and book outline](docs/chapters/course-and-book.md) sets the
