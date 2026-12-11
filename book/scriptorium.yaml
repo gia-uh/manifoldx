@@ -17,11 +17,14 @@ files:
   - chapters/09-behavior-and-navigation.md
   - chapters/10-content-generation.md
   - chapters/11-level-design.md
-  - chapters/12-performance-and-distribution.md
+  - chapters/12-large-worlds.md
+  - chapters/13-performance-and-distribution.md
   - backmatter/a-mathematical-foundations.md
   - backmatter/b-modeling-primitives.md
   - backmatter/c-rendering-pipeline.md
   - backmatter/d-ecs-internals.md
+  - backmatter/e-streaming.md
+  - backmatter/f-gui.md
 outputs:
   print:
     format: pdf
