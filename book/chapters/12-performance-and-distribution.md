@@ -5,3 +5,5 @@ Two worlds miss the same frame budget. One submits too many small draws; the oth
 - Separate CPU work, GPU work, presentation and input latency. Measure memory and frame-time distributions along a repeatable route.
 - Compare batching, instancing, culling, levels of detail and regional streaming against a measured bottleneck. Recheck difficult scenes after each change.
 - Package assets and test on the target machine. Watch a first-time user reach the outcome, then defend a visual decision and a simulation or interaction decision with evidence.
+
+Further reading: [Appendix F. Diagnosing and delivering a running world](#appendix-f).
