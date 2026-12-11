@@ -119,6 +119,10 @@ make native-verify   # install the wheel in a fresh venv, smoke it, then the
 
 ## The guide
 
+The [course and book outline](docs/chapters/course-and-book.md) sets the
+syllabus for teaching interactive 3D development with ManifoldX. It includes
+the opening chapter outline, independent class demos and the final project.
+
 The documentation is a book in [`docs/`](docs/) that follows one project, a
 small town plaza, from a first frame to a finished scene. Every code block in
 it runs against the library when the guide is built, so what it says is what
