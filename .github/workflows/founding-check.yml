@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: dedccde81da3d536416dacbaefed085b88cc43f8
+          ref: acfcc26a1eb1ac2eeed0e69e8ec4db823578e089
           fetch-depth: 0
           persist-credentials: false
       - name: Validate the founding transition and live PR review
