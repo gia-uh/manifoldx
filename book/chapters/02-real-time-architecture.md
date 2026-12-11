@@ -6,4 +6,4 @@ Two fish reach the last piece of food in the same frame. Which one eats? To answ
 - Follow input, events, simulation updates and presentation through a frame. Inspect array layout and the dependencies between systems.
 - Exchange movement and feeding in the aquarium. Replay the same input at two display rates and locate the first divergent state.
 
-[Appendix B. Glossary and abbreviations](#appendix-b).
+Inside ManifoldX: [How the ManifoldX ECS works](#appendix-d).

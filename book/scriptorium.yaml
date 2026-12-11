@@ -18,9 +18,10 @@ files:
   - chapters/10-content-generation.md
   - chapters/11-level-design.md
   - chapters/12-performance-and-distribution.md
-  - backmatter/a-conventions.md
-  - backmatter/b-glossary.md
-  - backmatter/c-commands.md
+  - backmatter/a-mathematical-foundations.md
+  - backmatter/b-modeling-primitives.md
+  - backmatter/c-rendering-pipeline.md
+  - backmatter/d-ecs-internals.md
 outputs:
   print:
     format: pdf

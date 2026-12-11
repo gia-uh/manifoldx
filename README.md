@@ -121,7 +121,7 @@ make native-verify   # install the wheel in a fresh venv, smoke it, then the
 
 The [new book manuscript](book/) is being written alongside the current guide.
 It will replace the guide once complete. The [PDF prospectus](book/building-interactive-virtual-worlds.pdf)
-contains the table of contents, chapter promises and outlines, and quick references for conventions, terminology and commands. From the repository
+contains the table of contents, chapter promises and outlines, and a developer guide to the mathematics, modeling primitives, rendering pipeline and ECS internals. From the repository
 root, run `scriptorium render book/scriptorium.yaml --only print` to rebuild it.
 
 ## The guide

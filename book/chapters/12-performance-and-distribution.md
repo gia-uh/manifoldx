@@ -6,4 +6,4 @@ Two worlds miss the same frame budget. One submits too many small draws; the oth
 - Compare batching, instancing, culling, levels of detail and regional streaming against a measured bottleneck. Recheck difficult scenes after each change.
 - Package assets and test on the target machine. Watch a first-time user reach the outcome, then defend a visual decision and a simulation or interaction decision with evidence.
 
-[Appendix C. Command quick reference](#appendix-c).
+Inside ManifoldX: [The rendering pipeline, end to end](#appendix-c), [How the ManifoldX ECS works](#appendix-d).
