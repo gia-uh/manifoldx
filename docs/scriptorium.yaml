@@ -12,6 +12,7 @@ vars:
 
 files:
   - chapters/00-index.md
+  - chapters/course-and-book.md
   - chapters/01-a-first-frame.md
   - chapters/02-people-who-walk.md
   - chapters/03-reacting-to-the-visitor.md
