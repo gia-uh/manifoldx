@@ -2,6 +2,8 @@
 
 import threading
 import time
+import sys
+import types
 
 import numpy as np
 import pytest
@@ -149,6 +151,92 @@ def test_native_selection_resumes_through_camera_reversals(monkeypatch):
         # Hysteresis can keep a different cut after a reversal. It must still
         # settle with no remaining splits or merges at the final camera.
         assert settled(s, *low) and not s._pass_started
+    finally:
+        s.close()
+
+
+def _fake_native(monkeypatch, selector):
+    """Make the streamer's lazy import see a fake `_core_native` with this class."""
+    module = types.ModuleType("manifoldx._core_native")
+    module._CutSelector = selector
+    monkeypatch.setitem(sys.modules, "manifoldx._core_native", module)
+
+
+def test_native_selection_falls_back_when_the_key_source_fails(monkeypatch):
+    class Selector:
+        budget_exhausted = True
+
+    _fake_native(monkeypatch, Selector)
+
+    def keys():
+        raise RuntimeError("no packed tree")
+
+    engine = mx.Engine("quad", width=64, height=600)
+    engine.camera.far = 15000.0
+    with pytest.warns(RuntimeWarning, match="native cut selection disabled"):
+        s = QuadStreamer(engine, CELL, (0, 0), 4, full(4), tri, lambda L: CELL * 2**L / 16,
+                         native_cut_keys=keys)
+    try:
+        assert s.cut_backend == "python"
+        assert "RuntimeError" in s.cut_fallback
+        assert s._select(100.0, 100.0, 1.0)
+        assert s._cut
+    finally:
+        s.close()
+
+
+def test_native_selection_falls_back_for_an_extension_without_a_budget(monkeypatch):
+    class Selector:
+        pass  # an older _CutSelector, without budget_exhausted
+
+    _fake_native(monkeypatch, Selector)
+    engine = mx.Engine("quad", width=64, height=600)
+    engine.camera.far = 15000.0
+    with pytest.warns(RuntimeWarning, match="native cut selection disabled"):
+        s = QuadStreamer(engine, CELL, (0, 0), 4, full(4), tri, lambda L: CELL * 2**L / 16,
+                         native_cut_keys=lambda: (np.zeros(0, np.uint64), [0, 0, 0, 0, 0]))
+    try:
+        assert s.cut_backend == "python"
+        assert "per-call budget" in s.cut_fallback
+    finally:
+        s.close()
+
+
+def test_native_selection_falls_back_for_a_tree_beyond_31_levels():
+    selector, why = QuadStreamer._build_cut_selector(
+        32, 1.0, (0, 0), 1.0, lambda level: 1.0,
+        lambda: (np.zeros(0, np.uint64), [0]))
+    assert selector is None
+    assert "31" in why
+
+
+def test_native_selection_falls_back_mid_run():
+    s = streamer(4)
+
+    class Refusing:
+        budget_exhausted = False
+        pass_started = False
+
+        def select(self, *args, **kwargs):
+            raise ValueError("outside the native domain")
+
+    s._cut_selector = Refusing()
+    try:
+        with pytest.warns(RuntimeWarning, match="native cut selection stopped"):
+            s._select(100.0, 100.0, 1.0)
+        assert s.cut_backend == "python"
+        assert "ValueError" in s.cut_fallback
+        assert s._select(100.0, 100.0, 1.0)
+        assert tiles(s, 4)
+    finally:
+        s.close()
+
+
+def test_python_selection_is_the_default_with_no_fallback_note():
+    s = streamer(4)
+    try:
+        assert s.cut_backend == "python"
+        assert s.cut_fallback is None
     finally:
         s.close()
 

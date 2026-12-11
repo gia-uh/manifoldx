@@ -41,6 +41,7 @@ import os
 import time
 import itertools
 import threading
+import warnings
 import weakref
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -892,8 +893,9 @@ class QuadStreamer(_Uploads):
 
     To opt into native cut selection for a source with immutable existence and errors, pass
     `native_cut_keys`, a callback returning the flat uint64 keys `(a << 32) | b` grouped by level
-    and the `levels + 2` offsets delimiting them. Without a budget-capable native extension, the
-    Python selector is used and the callback is skipped.
+    and the `levels + 2` offsets delimiting them. Without a budget-capable native extension, or when
+    the callback or the tree is unsupported, the Python selector is used and `cut_fallback` says why.
+    `cut_backend` is `"native"` or `"python"`.
 
         streamer = QuadStreamer(engine, cell=200.0, origin=(-2048, -1024), levels=13,
                                 exists=tree.exists, build=build_node, error=lambda L: 200.0 * 2**L / 16)
@@ -932,18 +934,16 @@ class QuadStreamer(_Uploads):
         if crossfade and not getattr(material, "faded", False):
             raise ValueError("crossfade needs a StandardMaterial made with faded=True")
         # A caller opts in by supplying the immutable tree's packed keys and level offsets.
+        self.cut_backend, self.cut_fallback = "python", None
+        self._cut_selector = None
         if native_cut_keys is not None:
-            try:
-                from manifoldx._core_native import _CutSelector
-            except ImportError:
-                pass
+            selector, self.cut_fallback = self._build_cut_selector(
+                levels, cell, origin, cell / 8 if move is None else move, error, native_cut_keys)
+            if selector is None:
+                warnings.warn(f"native cut selection disabled: {self.cut_fallback}; selecting in Python",
+                              RuntimeWarning, stacklevel=2)
             else:
-                if hasattr(_CutSelector, "budget_exhausted"):
-                    keys, offsets = native_cut_keys()
-                    self._cut_selector = _CutSelector(
-                        levels, cell, *origin, keys, offsets, [error(L) for L in range(levels + 1)],
-                        cell / 8 if move is None else move,
-                    )
+                self._cut_selector, self.cut_backend = selector, "native"
         self._start(engine, build, None, upload_bytes_per_frame, workers, material, builders, warm,
                     request=request, seed=seed, materials=materials, convert=convert)
         self.in_flight, self.cache = 2 * self.builders, int(cache)
@@ -1021,6 +1021,25 @@ class QuadStreamer(_Uploads):
         far = camera.far if include_far else None
         return camera.fov, far, (getattr(self.engine, "w", height), height), None
 
+    @staticmethod
+    def _build_cut_selector(levels, cell, origin, move, error, keys_of):
+        """The native selector for a key callback, or `None` and why selection stays in Python."""
+        if levels > 31:
+            return None, f"a native cut tree supports at most 31 levels, not {levels}"
+        try:
+            from manifoldx._core_native import _CutSelector
+        except ImportError:
+            return None, "the installed manifoldx._core_native has no _CutSelector"
+        if not hasattr(_CutSelector, "budget_exhausted"):
+            return None, "the installed _CutSelector has no per-call budget"
+        try:
+            keys, offsets = keys_of()
+            selector = _CutSelector(levels, cell, *origin, keys, offsets,
+                                    [error(level) for level in range(levels + 1)], move)
+        except Exception as exc:  # a malformed or unsupported source is a fallback, not a frame error
+            return None, f"{type(exc).__name__}: {exc}"
+        return selector, None
+
     def _select(self, x, z, height) -> list:
         """The nodes to draw this frame, nearest first: the kept cut, refined within `refine_ms`.
 
@@ -1043,10 +1062,13 @@ class QuadStreamer(_Uploads):
                 else:
                     cut = selector.select(*here, self.merge, budget_ms=self.refine_ms)
                     pass_started = selector.pass_started
-            except ValueError:  # Python also accepts parameters outside the native selector's domain.
+            except ValueError as exc:  # Python also accepts parameters outside the native selector's domain.
                 self._cut_selector = None
+                self.cut_backend, self.cut_fallback = "python", f"{type(exc).__name__}: {exc}"
                 self._pass_started = False
                 self._native_cut_bytes = None
+                warnings.warn(f"native cut selection stopped: {self.cut_fallback}; selecting in Python",
+                              RuntimeWarning, stacklevel=2)
             else:
                 self._pass_started = pass_started
                 if cut != getattr(self, "_native_cut_bytes", None):
