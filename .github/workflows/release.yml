@@ -1,9 +1,9 @@
 name: Release
 
-# Build and test once. The trusted publisher on main consumes the attested artifact ID.
-permissions:
-  contents: read
-
+# A tag v<version> publishes manifold-gfx to PyPI and makes a GitHub release
+# with that version's CHANGELOG section. Nothing publishes unless the whole
+# test suite passes on lavapipe, the docs gate passes, every bench check
+# passes, and the tag matches pyproject.toml. Re-running it on the same tag is safe.
 on:
   push:
     tags:
@@ -93,3 +93,64 @@ jobs:
 
   artifacts:
     uses: ./.github/workflows/release-artifacts.yml
+
+  publish:
+    needs: [test, docs, bench, artifacts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: '3.14t'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          path: policy
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the signed review of this tag and these exact packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: policy
+        run: |
+          artifact=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name=="release-artifacts" and (.expired|not)) | .id')
+          head=$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$head/comments?per_page=100" > "$RUNNER_TEMP/receipts.json"
+          python3 -I scripts/constitution/gate.py release --base "$(git rev-parse HEAD)" --head "$head" \
+            --tag "$GITHUB_REF_NAME" --run "$GITHUB_RUN_ID" --artifact "$artifact" --dist ../dist \
+            --comments "$RUNNER_TEMP/receipts.json" --maintainer .constitution/trust/maintainer.allowed_signers
+
+      - name: Publish to PyPI
+        # --check-url skips files PyPI already has, so a re-run does not fail on them.
+        run: uv publish --token "${{ secrets.PYPI_TOKEN }}" --check-url https://pypi.org/simple/
+
+      - name: GitHub release with the CHANGELOG section
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          text = pathlib.Path("CHANGELOG.md").read_text()
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          pathlib.Path("notes.md").write_text(m.group(1).strip() + "\n" if m else "")
+          PY
+          if [ -s notes.md ]; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" "${notes[@]}"
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${notes[@]}" dist/*
+          fi

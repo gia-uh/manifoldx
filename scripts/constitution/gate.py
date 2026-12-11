@@ -125,6 +125,27 @@ def receipt(envelope, signers, expected, alias):
     return reason
 
 
+def release_envelope(pages, signers, tag, head):
+    # Commit comments are untrusted transport. Only the server can sign a verdict.
+    eligible = []
+    for page in pages:
+        for comment in page:
+            try:
+                envelope = json.loads(comment["body"])
+                doc = envelope["attestation"]
+                if (doc["claim"] != "manifoldx-publication" or doc["subject"].get("tag") != tag
+                        or doc["subject"].get("commit") != head or doc["subject"].get("repository") != REPOSITORY):
+                    continue
+                verify_ssh(signers, signers.split()[0].decode(), "aegis-attestation",
+                           envelope["signature"].encode(), canonical(doc))
+                issued = datetime.fromisoformat(doc["issued_at"].replace("Z", "+00:00")).timestamp()
+                eligible.append((issued, comment["id"], envelope))
+            except (KeyError, ValueError, TypeError, AttributeError):
+                continue
+    require(eligible, "missing signed release review")
+    return max(eligible, key=lambda item: item[:2])[2]
+
+
 def manifest(directory):
     entries = []
     for path in sorted(directory.iterdir()):
@@ -151,8 +172,12 @@ def main():
         for arg in ("base", "head"):
             sub.add_argument("--" + arg, required=True)
         sub.add_argument("--maintainer", required=True, type=Path)
-        if name != "authority":
+        if name == "admit":
             sub.add_argument("--envelope", required=True, type=Path)
+        elif name == "release":
+            source = sub.add_mutually_exclusive_group(required=True)
+            source.add_argument("--envelope", type=Path)
+            source.add_argument("--comments", type=Path)
         if name == "admit":
             sub.add_argument("--pr", type=int, required=True)
         elif name == "release":
@@ -171,7 +196,8 @@ def main():
     if args.action == "authority":
         return
     subject = {"repository": REPOSITORY, "commit": args.head, "tree": git("rev-parse", args.head + "^{tree}").decode().strip()}
-    envelope = json.loads(args.envelope.read_bytes())
+    envelope = (json.loads(args.envelope.read_bytes()) if args.envelope else
+                release_envelope(json.loads(args.comments.read_bytes()), enrolled, args.tag, args.head))
     if args.action == "admit":
         subprocess.run(["git", "merge-base", "--is-ancestor", args.base, args.head], check=True)
         receipt(envelope, enrolled, {**subject, "kind": "pull-request", "base": args.base, "pull_request": args.pr},

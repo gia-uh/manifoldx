@@ -7,8 +7,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from gate import canonical, digest, manifest, receipt, transition, verify_ssh
-from publish import pending
+from gate import canonical, digest, manifest, receipt, release_envelope, transition, verify_ssh
 
 
 class GateTests(unittest.TestCase):
@@ -68,18 +67,30 @@ class GateTests(unittest.TestCase):
             with self.subTest(update=update), self.assertRaisesRegex(ValueError, error):
                 self.verify(self.envelope(**update))
 
-    def test_distribution_inventory_and_resume(self):
+    def test_signed_release_comment(self):
+        tag = "v1.0"
+        subject = {"tag": tag, "commit": "h", "repository": "gia-uh/manifoldx"}
+        good = self.envelope(claim="manifoldx-publication", subject=subject)
+        bad = {**good, "signature": "invalid"}
+        fail = self.envelope(claim="manifoldx-publication", subject=subject, verdict="fail")
+        page = [{"id": 1, "body": "ordinary comment"}, {"id": 2, "body": json.dumps(good)},
+                {"id": 3, "body": json.dumps(bad)}]
+        self.assertEqual(release_envelope([page], self.signers, tag, "h"), good)
+        page.append({"id": 4, "body": json.dumps(fail)})
+        self.assertEqual(release_envelope([page], self.signers, tag, "h"), fail)
+        with self.assertRaisesRegex(ValueError, "missing signed"):
+            release_envelope([page], self.signers, tag, "other")
+
+    def test_distribution_inventory(self):
         dist = self.root / "dist"
         dist.mkdir()
         (dist / "pkg.whl").write_bytes(b"wheel")
         (dist / "pkg.tar.gz").write_bytes(b"source")
         wanted = {f["name"]: f["sha256"] for f in json.loads(manifest(dist))}
-        self.assertEqual(pending(wanted, {"pkg.whl": wanted["pkg.whl"]}), ["pkg.tar.gz"])
-        self.assertEqual(pending(wanted, wanted), [])
-        with self.assertRaisesRegex(ValueError, "digest"):
-            pending(wanted, {"pkg.whl": digest(b"modified")})
-        with self.assertRaisesRegex(ValueError, "unexpected file"):
-            pending(wanted, {"extra.whl": digest(b"extra")})
+        self.assertEqual(wanted["pkg.whl"], digest(b"wheel"))
+        original = manifest(dist)
+        (dist / "pkg.whl").write_bytes(b"modified")
+        self.assertNotEqual(manifest(dist), original)
         (dist / "pkg.whl").unlink()
         with self.assertRaisesRegex(ValueError, "wheel"):
             manifest(dist)

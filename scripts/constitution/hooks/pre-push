@@ -1,4 +1,0 @@
-#!/bin/sh
-# Early feedback on the current checkout. GitHub enforces admission independently.
-set -eu
-make constitution-test

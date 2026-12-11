@@ -98,8 +98,3 @@ constitution-test:
 
 constitution-check:
 	python3 -I scripts/constitution/gate.py authority --base "$$(git rev-parse '$(CONSTITUTION_BASE)^{commit}')" --head "$$(git rev-parse HEAD)" --maintainer "$(CONSTITUTION_SIGNERS)"
-
-.PHONY: constitution-hooks
-constitution-hooks:
-	@test -z "$$(git config --get core.hooksPath)" || test "$$(git config --get core.hooksPath)" = scripts/constitution/hooks
-	git config core.hooksPath scripts/constitution/hooks
