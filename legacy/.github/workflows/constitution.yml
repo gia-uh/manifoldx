@@ -1,0 +1,45 @@
+name: Constitutional review
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+jobs:
+  verify:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '{"attestation"')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the signed review and report on its exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pr=$(jq -r .issue.number "$GITHUB_EVENT_PATH")
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" > "$RUNNER_TEMP/pr.json"
+          test "$(jq -r .state "$RUNNER_TEMP/pr.json")" = open
+          test "$(jq -r .base.ref "$RUNNER_TEMP/pr.json")" = main
+          head=$(jq -r .head.sha "$RUNNER_TEMP/pr.json")
+          base=$(jq -r .base.sha "$RUNNER_TEMP/pr.json")
+          git fetch --no-tags origin "refs/pull/$pr/head"
+          test "$(git rev-parse FETCH_HEAD)" = "$head"
+          test "$(git rev-parse HEAD)" = "$base"
+          jq -r .comment.body "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/receipt.json"
+          jq -e --arg head "$head" --arg base "$base" --argjson pr "$pr" \
+            '.attestation.subject | .commit==$head and .base==$base and .pull_request==$pr' "$RUNNER_TEMP/receipt.json" >/dev/null
+          state=failure
+          if python3 -I scripts/constitution/gate.py admit --pr "$pr" --base "$base" --head "$head" \
+              --envelope "$RUNNER_TEMP/receipt.json" --maintainer .constitution/trust/maintainer.allowed_signers; then
+            state=success
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$head" -f state="$state" \
+            -f context='aegis/constitution' -f description='Constitutional review' \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          test "$state" = success
