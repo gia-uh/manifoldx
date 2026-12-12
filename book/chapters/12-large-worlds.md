@@ -6,4 +6,4 @@ Follow a car from a dense stretch of road to an open coast, turn around and driv
 - Replace a uniform neighborhood with a quadtree. Compare a distant coastal tile with the finer tiles that replace it. Vary screen-space error and inspect silhouettes, boundaries and overlapping surfaces. Keep usable coverage while finer geometry is being built.
 - Replay the drive, a sharp turn and a jump to a new location. Track resident cells, outstanding builds, upload volume and frame-time spikes. Delay vegetation and terrain jobs independently. Check the image at each handover and the ground sampled by the vehicle.
 
-Inside ManifoldX: [Terrain residency and quadtree refinement](#appendix-e).
+Related reading: [Terrain residency and quadtree refinement](#terrain-streaming).

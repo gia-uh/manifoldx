@@ -182,3 +182,7 @@ docs/build/
 examples/models/*.asset/cost.csv
 bench/runs/
 bench/history.jsonl
+
+/book/site/
+/book/manifoldx.pdf
+/book/.scriptorium/

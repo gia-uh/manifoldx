@@ -1,13 +1,14 @@
 theme: book
+css: book.css
 vars:
   title: "Building Interactive Virtual Worlds with Manifoldx"
   subtitle: "Chapter prospectus"
 files:
   - title.md
   - contents.md
-  - chapters/00-what-makes-a-game.md
-  - chapters/01-game-systems-and-interaction.md
-  - chapters/02-real-time-architecture.md
+  - chapters/01-introduction.md
+  - parts/building.md
+  - chapters/02-game-systems-and-interaction.md
   - chapters/03-gpu-and-rasterization.md
   - chapters/04-surface-modeling.md
   - chapters/05-solid-and-procedural-modeling.md
@@ -19,13 +20,18 @@ files:
   - chapters/11-level-design.md
   - chapters/12-large-worlds.md
   - chapters/13-performance-and-distribution.md
+  - parts/understanding.md
+  - chapters/14-ecs-and-frame-scheduling.md
+  - chapters/15-geometry-construction.md
+  - chapters/16-rendering-pipeline.md
+  - chapters/17-terrain-streaming.md
+  - chapters/18-gui-internals.md
   - backmatter/a-mathematical-foundations.md
-  - backmatter/b-modeling-primitives.md
-  - backmatter/c-rendering-pipeline.md
-  - backmatter/d-ecs-internals.md
-  - backmatter/e-streaming.md
-  - backmatter/f-gui.md
+  - backmatter/b-notation.md
 outputs:
   print:
     format: pdf
     file: building-interactive-virtual-worlds.pdf
+  site:
+    format: docs
+    dir: site

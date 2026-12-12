@@ -6,4 +6,4 @@ A height field describes a hillside compactly until someone asks for a tunnel. C
 - Combine solids with Boolean operations and extract an isosurface. Vary resolution and measure where thin features disappear.
 - Build a family of related shapes through parameters and deformation. Expose useful controls and test their limits.
 
-Inside ManifoldX: [Catalog of modeling primitives](#appendix-b).
+Related reading: [How ManifoldX constructs geometry](#geometry-construction).
