@@ -82,7 +82,13 @@ impl Runtime {
                         for (command, reply) in requests {
                             let outcome = command(scheduler);
                             latest.store(scheduler.state.clone());
+                            // A failed command may leave a partially drained group.
+                            // Disconnect queued and future callers instead of reusing it.
+                            let failed = outcome.is_err();
                             reply.send(outcome)?;
+                            if failed {
+                                break;
+                            }
                         }
                         Ok(())
                     },

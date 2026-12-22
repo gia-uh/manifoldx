@@ -29,11 +29,11 @@ struct Invocation {
     id: usize,
     input: Arc<Input>,
     started: bool,
-    result: Option<Batch>,
+    result: Option<Result<Batch>>,
 }
 
-// Invocations with coincident deadlines share a commit point. Different
-// deadlines have independent queues, including while a worker is occupied.
+// Ready invocations scheduled together share a commit point. A busy clock
+// retains its backlog and cannot reserve a place in a future group.
 struct Group(VecDeque<Invocation>);
 
 pub struct Scheduler<'a> {
@@ -41,7 +41,7 @@ pub struct Scheduler<'a> {
     reactions: &'a [Code],
     ports: Ports,
     jobs: Sender<Job>,
-    done: Receiver<(usize, Batch)>,
+    done: Receiver<(usize, Result<Batch>)>,
     clocks: Vec<Clock>,
     groups: Vec<Group>,
     held: Vec<u64>,
@@ -117,7 +117,7 @@ impl Scheduler<'_> {
             ensure!(count <= 65536, "event chain limit exceeded");
             for (decl, code) in self.plan.reactions.iter().zip(self.reactions) {
                 if decl.event == id {
-                    let batch = code.invoke(&self.state, input, &payload);
+                    let batch = code.invoke(&self.state, input, &payload)?;
                     self.apply(batch, &mut events);
                 }
             }
@@ -154,15 +154,6 @@ impl Scheduler<'_> {
         (0..self.clocks.len())
             .filter(|&i| !self.clocks[i].busy)
             .map(|i| self.deadline(i))
-            // A worker still on its previous tick cannot join its next
-            // shared snapshot yet. Unrelated deadlines remain eligible.
-            .filter(|&due| {
-                !self
-                    .clocks
-                    .iter()
-                    .enumerate()
-                    .any(|(i, clock)| clock.busy && self.deadline(i) == due)
-            })
             .fold(f64::INFINITY, f64::min)
     }
 
@@ -234,7 +225,7 @@ impl Scheduler<'_> {
         Ok(())
     }
 
-    fn complete(&mut self, (id, batch): (usize, Batch)) -> Result<()> {
+    fn complete(&mut self, (id, batch): (usize, Result<Batch>)) -> Result<()> {
         let Some(index) = self
             .groups
             .iter()
@@ -253,7 +244,7 @@ impl Scheduler<'_> {
         {
             let inv = self.groups[index].0.pop_front().unwrap();
             let mut events = VecDeque::new();
-            self.apply(inv.result.unwrap(), &mut events);
+            self.apply(inv.result.unwrap()?, &mut events);
             self.react(events, &inv.input)?;
             self.clocks[inv.id].busy = false;
             self.dispatch()?;
@@ -337,6 +328,30 @@ mod tests {
             assert_eq!(s.state[0], 0);
             s.complete(first)?;
             assert_eq!(s.state[0], 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fast_clock_crosses_busy_deadline() -> Result<()> {
+        exercise([2, 1], |s| {
+            s.step(&[])?;
+            s.advance(1.)?;
+            let mut fast = s.done.recv_timeout(Duration::from_secs(2))?;
+            let mut slow = s.done.recv_timeout(Duration::from_secs(2))?;
+            if fast.0 != 0 {
+                std::mem::swap(&mut fast, &mut slow);
+            }
+            s.complete(fast)?;
+            for deadline in [1.5, 2., 2.5] {
+                s.advance(deadline)?;
+                assert!(s.clocks[0].busy);
+                s.complete(s.done.recv_timeout(Duration::from_secs(2))?)?;
+            }
+            assert_eq!(s.clocks[0].ticks, 5);
+            assert_eq!(s.clocks[1].ticks, 1);
+            s.complete(slow)?;
+            assert_eq!(s.next(), 2.);
             Ok(())
         })
     }

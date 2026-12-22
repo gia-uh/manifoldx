@@ -27,7 +27,7 @@ pub struct Input {
     pub pressed: Vec<u64>,
 }
 
-type Entry = unsafe extern "C" fn(*mut u64);
+type Entry = unsafe extern "C" fn(*mut u64) -> u64;
 pub struct Code {
     entry: Entry,
     words: usize,
@@ -38,7 +38,7 @@ pub struct Code {
 }
 
 impl Code {
-    pub fn invoke(&self, state: &[u64], input: &Input, event: &[u64]) -> Batch {
+    pub fn invoke(&self, state: &[u64], input: &Input, event: &[u64]) -> Result<Batch> {
         // State, dirty flags, dt, held, pressed, incoming event, then scratch
         // (locals and one presence flag + payload per potential emission).
         let n = self.lanes;
@@ -52,8 +52,9 @@ impl Code {
         frame[start..start + self.payload].copy_from_slice(event);
         // SAFETY: module outlives the scoped workers. Codegen checks every
         // offset against words. Only this call can access this allocation.
-        unsafe { (self.entry)(frame.as_mut_ptr()) };
-        Batch {
+        let status = unsafe { (self.entry)(frame.as_mut_ptr()) };
+        ensure!(status == 0, "expected lower <= upper");
+        Ok(Batch {
             writes: (0..n)
                 .filter(|i| frame[n + i] != 0)
                 .map(|i| (i, frame[i]))
@@ -64,7 +65,17 @@ impl Code {
                 .filter(|(pos, _, _)| frame[*pos] != 0)
                 .map(|&(pos, id, len)| (id, frame[pos + 1..pos + 1 + len].to_vec()))
                 .collect(),
-        }
+        })
+    }
+}
+
+// Literal bounds can include signed constants and int-to-float promotions.
+fn literal(e: &Expr) -> Option<f64> {
+    match e.op.as_str() {
+        "const" => e.value.as_f64(),
+        "float" => literal(e.arg.as_deref()?),
+        "neg" => Some(-literal(e.arg.as_deref()?)?),
+        _ => None,
     }
 }
 
@@ -159,6 +170,23 @@ impl Builder<'_, '_> {
                     return Ok(args);
                 }
                 ensure!(op == "clamp" && t == Float, "wrong result type");
+                if let (Some(lo), Some(hi)) = (literal(&e.args[1]), literal(&e.args[2])) {
+                    ensure!(lo <= hi, "expected lower <= upper");
+                } else {
+                    // Ordered comparison rejects NaNs too. Fail before publishing
+                    // any writes or events from this private invocation frame.
+                    let valid = self
+                        .b
+                        .ins()
+                        .fcmp(FloatCC::LessThanOrEqual, args[1], args[2]);
+                    let resume = self.b.create_block();
+                    let fail = self.b.create_block();
+                    self.b.ins().brif(valid, resume, &[], fail, &[]);
+                    self.b.switch_to_block(fail);
+                    let status = self.b.ins().iconst(I64, 1);
+                    self.b.ins().return_(&[status]);
+                    self.b.switch_to_block(resume);
+                }
                 let lower = self.b.ins().fmax(args[0], args[1]);
                 Ok(vec![self.b.ins().fmin(lower, args[2])])
             }
@@ -284,7 +312,8 @@ impl Builder<'_, '_> {
                     false
                 }
                 Statement::Return => {
-                    self.b.ins().return_(&[]);
+                    let ok = self.b.ins().iconst(I64, 0);
+                    self.b.ins().return_(&[ok]);
                     true
                 }
                 Statement::If {
@@ -338,6 +367,7 @@ fn compile(
     let mut ctx = module.make_context();
     let pointer = module.target_config().pointer_type();
     ctx.func.signature.params.push(AbiParam::new(pointer));
+    ctx.func.signature.returns.push(AbiParam::new(I64));
     let id = module.declare_anonymous_function(&ctx.func.signature)?;
     let mut context = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut context);
@@ -359,7 +389,8 @@ fn compile(
         assigned: HashSet::new(),
     };
     if !gen_fn.block(body)? {
-        gen_fn.b.ins().return_(&[]);
+        let ok = gen_fn.b.ins().iconst(I64, 0);
+        gen_fn.b.ins().return_(&[ok]);
     }
     gen_fn.b.seal_all_blocks();
     let Builder {
@@ -369,7 +400,7 @@ fn compile(
     module.define_function(id, &mut ctx)?;
     module.finalize_definitions()?;
     // SAFETY: the module's native calling convention, one pointer argument,
-    // void result. No pointer is published before successful finalization.
+    // u64 status result. No pointer is published before successful finalization.
     let entry =
         unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
     Ok(Code {

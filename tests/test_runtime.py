@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 from queue import Queue
-from threading import Event
+from threading import Event, Thread
 
 import manifoldx as mx
 from manifoldx import _native
@@ -227,6 +227,60 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "unsupported"):
             self.step()
         self.assertEqual(c.x, 0)
+
+    def test_error_stops_runtime_without_blocking_next_step(self):
+        @self.scene.system(frequency=10)
+        def start(ctx: mx.Context):
+            if ctx.input.held("A"):
+                ctx.emit(Update(mx.Vector3(0, 0, 0), 1))
+
+        @self.scene.reaction
+        def repeat(event: Update, ctx: mx.Context):
+            ctx.emit(Update(event.point, event.amount))
+
+        with self.assertRaisesRegex(RuntimeError, "event chain limit"):
+            self.step("A")
+        errors = Queue()
+
+        def retry():
+            try:
+                self.step()
+            except RuntimeError as error:
+                errors.put(error)
+
+        worker = Thread(target=retry, daemon=True)
+        worker.start()
+        worker.join(timeout=2)
+        self.assertFalse(worker.is_alive(), "step waited for a nonexistent job")
+        self.assertIsInstance(errors.get_nowait(), RuntimeError)
+
+    def test_invalid_constant_clamp_rejected_before_start(self):
+        c = self.c
+
+        @self.scene.system(frequency=1)
+        def update(ctx: mx.Context):
+            if ctx.input.held("A"):
+                c.elapsed = mx.clamp(0, 1, -1)
+
+        with self.assertRaisesRegex(ValueError, "lower <= upper"):
+            self.step()
+        self.assertIsNone(self.scene._runtime)
+
+    def test_dynamic_clamp_discards_entire_invocation(self):
+        c = self.c
+
+        @self.scene.system(frequency=1)
+        def update(ctx: mx.Context):
+            c.x += 1
+            c.elapsed = mx.clamp(0, c.x, 1)
+
+        self.step()
+        runtime = self.scene._runtime
+        before = runtime.snapshot()
+        self.assertEqual((c.x, c.elapsed), (1, 1))
+        with self.assertRaisesRegex(RuntimeError, "lower <= upper"):
+            self.step()
+        self.assertEqual(runtime.snapshot(), before)
 
     def test_native_validation(self):
         c = self.c
