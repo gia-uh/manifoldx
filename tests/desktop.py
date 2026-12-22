@@ -1,5 +1,6 @@
 """Linux GPU check: run with the installed wheel, python-xlib, Pillow and Xvfb.
 
+Pass the command after desktop.py to test an extracted candidate.
 Use a private display even when the caller has an active desktop. The parent
 may trace its own child's system worker to stop it independently of rendering.
 """
@@ -134,6 +135,7 @@ def exercise(d, game):
     key("space", True)
     key("Right", True)
     until(lambda: paddle()[0] > 565)
+    print("Right moved paddle to", paddle())
     key("Right", False)
     until(lambda: ball()[1] > 455)
     until(lambda: ball()[1] < 375)
@@ -141,9 +143,27 @@ def exercise(d, game):
     key("Left", True)
     until(lambda: paddle()[0] < 455)
     key("Left", False)
-    until(lambda: ball()[1] > 460)
+    print("Left moved paddle to", paddle())
+    # Track the projected ball to the right wall, then back toward the court.
+    peak = frame()
+
+    def track():
+        nonlocal peak
+        current = frame()
+        bounds = cyan(current)
+        if bounds[0] > cyan(peak)[0]:
+            peak = current
+        return bounds[1] > 460
+
+    until(track)
     time.sleep(0.35)
-    assert ball()[1] > 460
+    final = frame()
+    wall_x = cyan(peak)[0]
+    end_x, end_y, *_ = cyan(final)
+    print("Ball left edge at wall and after reflection", wall_x, end_x)
+    assert wall_x > 910 and end_x < wall_x - 8 and end_y > 460
+    peak.save("wall.png")
+    final.save("miss.png")
     key("space", False)
     w.configure(width=800, height=600)
     d.sync()
@@ -180,7 +200,7 @@ def main():
             env.pop("WAYLAND_SOCKET", None)
             d = display.Display(env["DISPLAY"])
             with subprocess.Popen(
-                [sys.executable, "-I", "-u", str(EXAMPLE)],
+                sys.argv[1:] or [sys.executable, "-I", "-u", str(EXAMPLE)],
                 env=env,
                 stdout=subprocess.PIPE,
                 text=True,

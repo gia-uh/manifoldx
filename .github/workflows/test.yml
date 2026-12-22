@@ -1,14 +1,16 @@
 name: Test
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
@@ -20,13 +22,28 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --release --locked
       - run: uv build --python 3.14
+      - run: uv build --wheel --python 3.14t
       - name: Exercise the installed wheel outside the checkout
         run: |
-          uv venv --python 3.14 "$RUNNER_TEMP/smoke"
-          uv pip install --python "$RUNNER_TEMP/smoke/bin/python" dist/*.whl
           cd "$RUNNER_TEMP"
-          smoke/bin/python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
+          for abi in 3.14 3.14t; do
+            uv venv --python "$abi" "smoke-$abi"
+            python="smoke-$abi/bin/python"
+            uv pip install --python "$python" --no-index --find-links "$GITHUB_WORKSPACE/dist" "manifold-gfx==1.0.0rc1"
+            PATH=/nonexistent "$python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
+          done
       - name: Check application types against the installed wheel
         run: |
           cd "$RUNNER_TEMP"
-          uvx pyright@1.1.414 --pythonpath smoke/bin/python "$GITHUB_WORKSPACE/examples/keep_it_up.py" "$GITHUB_WORKSPACE/tests/check_types.py"
+          uvx pyright@1.1.414 --pythonpath smoke-3.14/bin/python "$GITHUB_WORKSPACE/examples/keep_it_up.py" "$GITHUB_WORKSPACE/tests/check_types.py"
+      - name: Play the example on a private X11 display (T3)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
+        env:
+          WGPU_BACKEND: vulkan
+          MANIFOLDX_LOG_ADAPTER: '1'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb mesa-vulkan-drivers
+          cd "$RUNNER_TEMP"
+          uv pip install --python smoke-3.14/bin/python Pillow python-xlib
+          timeout 60 smoke-3.14/bin/python -I "$GITHUB_WORKSPACE/tests/desktop.py"

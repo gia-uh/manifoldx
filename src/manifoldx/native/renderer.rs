@@ -123,6 +123,9 @@ impl Renderer {
             })
             .await
             .context("no compatible graphics adapter")?;
+        if std::env::var_os("MANIFOLDX_LOG_ADAPTER").is_some() {
+            eprintln!("ManifoldX adapter: {:?}", adapter.get_info());
+        }
         let (device, queue) = adapter.request_device(&Default::default()).await?;
         let size = window.inner_size();
         let mut config = surface
