@@ -101,6 +101,12 @@ class Update(mx.Event):
     amount: int
 
 
+class Bounds(mx.Component):
+    low: float = 2.0
+    high: float = 1.0
+    ok: bool = False
+
+
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.engine = mx.Engine("CPU")
@@ -265,6 +271,64 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lower <= upper"):
             self.step()
         self.assertIsNone(self.scene._runtime)
+
+    def test_short_circuit_and(self):
+        d = Bounds()
+        self.scene.spawn(d)
+
+        @self.scene.system(frequency=1)
+        def update(ctx: mx.Context):
+            if ctx.input.held("A"):
+                d.low = 1
+            d.ok = d.low <= d.high and mx.clamp(0, d.low, d.high) == 1
+
+        for _ in range(2):
+            self.step()
+            self.assertFalse(d.ok)
+        self.step("A")
+        self.assertTrue(d.ok)
+
+    def test_short_circuit_or(self):
+        d = Bounds()
+        self.scene.spawn(d)
+
+        @self.scene.system(frequency=1)
+        def update(ctx: mx.Context):
+            if ctx.input.held("A"):
+                d.low = 0
+            d.ok = d.low > d.high or mx.clamp(0, d.low, d.high) == 1
+
+        for _ in range(2):
+            self.step()
+            self.assertTrue(d.ok)
+        self.step("A")
+        self.assertFalse(d.ok)
+
+    def test_short_circuit_required_invalid_rhs(self):
+        d = Bounds()
+        self.scene.spawn(d)
+
+        @self.scene.system(frequency=1)
+        def update(ctx: mx.Context):
+            d.ok = ctx.input.held("A") and (
+                ctx.input.held("B") or mx.clamp(0, d.low, d.high) == 1
+            )
+
+        self.step("A", "B")
+        self.assertTrue(d.ok)
+        with self.assertRaisesRegex(RuntimeError, "lower <= upper"):
+            self.step("A")
+
+    def test_short_circuit_still_validates_rhs(self):
+        d = Bounds()
+        self.scene.spawn(d)
+
+        @self.scene.system(frequency=1)
+        def update(ctx: mx.Context):
+            d.ok = d.low > d.high or mx.clamp(0, 2, 1) == 1
+
+        with self.assertRaisesRegex(ValueError, "lower <= upper"):
+            self.step()
 
     def test_dynamic_clamp_discards_entire_invocation(self):
         c = self.c

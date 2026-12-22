@@ -210,6 +210,24 @@ impl Builder<'_, '_> {
             _ => {
                 let a = e.left.as_deref().context("missing left operand")?;
                 let b = e.right.as_deref().context("missing right operand")?;
+                if matches!(op, "and" | "or") {
+                    ensure!(t == Bool, "expected boolean result");
+                    let left = self.typed(a, Bool)?[0];
+                    let rhs = self.b.create_block();
+                    let join = self.b.create_block();
+                    let result = self.b.append_block_param(join, I64);
+                    if op == "and" {
+                        self.b.ins().brif(left, rhs, &[], join, &[left.into()]);
+                    } else {
+                        self.b.ins().brif(left, join, &[left.into()], rhs, &[]);
+                    }
+                    // Compile and validate the RHS even when execution skips it.
+                    self.b.switch_to_block(rhs);
+                    let right = self.typed(b, Bool)?[0];
+                    self.b.ins().jump(join, &[right.into()]);
+                    self.b.switch_to_block(join);
+                    return Ok(vec![result]);
+                }
                 let x = self.expr(a)?;
                 let y = self.expr(b)?;
                 if a.r#type == Vec3 && t == Vec3 {
@@ -246,8 +264,6 @@ impl Builder<'_, '_> {
             ("sub", Float, Float) => self.b.ins().fsub(x, y),
             ("mul", Float, Float) => self.b.ins().fmul(x, y),
             ("div", Float, Float) => self.b.ins().fdiv(x, y),
-            ("and", Bool, Bool) => self.b.ins().band(x, y),
-            ("or", Bool, Bool) => self.b.ins().bor(x, y),
             (_, Int | Float | Bool, Bool) => {
                 let (i, f) = match op {
                     "eq" => (IntCC::Equal, FloatCC::Equal),
