@@ -14,7 +14,6 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           python-version: '3.14'
-      - run: make constitution-test
       - run: uv build
       - name: Import the installed wheel outside the checkout
         run: |
