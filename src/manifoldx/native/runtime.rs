@@ -1,19 +1,17 @@
 use crate::{
-    jit,
+    display, jit,
     plan::{Kind, Plan, Schema},
     scheduler::{Event, Ports, Scheduler},
 };
 use anyhow::Result;
+use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use pyo3::{
     IntoPyObjectExt,
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
 };
-use std::{
-    sync::{Arc, Mutex},
-    thread,
-};
+use std::{sync::Arc, thread};
 
 type Command = Box<dyn FnOnce(&mut Scheduler) -> Result<()> + Send>;
 type Values = Vec<Py<PyAny>>;
@@ -25,7 +23,8 @@ pub struct Runtime {
     owner: Option<thread::JoinHandle<()>>,
     pending: Sender<Event>,
     deferred: Receiver<Event>,
-    state: Arc<Mutex<Arc<Vec<u64>>>>,
+    state: Arc<ArcSwap<Vec<u64>>>,
+    scene: display::Scene,
 }
 
 fn decode(py: Python<'_>, kinds: &[Kind], lanes: &[u64]) -> PyResult<Values> {
@@ -67,7 +66,8 @@ impl Runtime {
         let (deferred, outgoing) = unbounded();
         let (started, ready) = bounded(1);
         let layout = schema.clone();
-        let snapshot = Arc::new(Mutex::new(Arc::new(state.clone())));
+        let scene = display::Scene::new(&plan);
+        let snapshot = Arc::new(ArcSwap::from_pointee(state.clone()));
         let latest = snapshot.clone();
         let owner = thread::Builder::new()
             .name("simulation".into())
@@ -81,7 +81,7 @@ impl Runtime {
                         started.send(Ok(()))?;
                         for (command, reply) in requests {
                             let outcome = command(scheduler);
-                            *latest.lock().unwrap() = scheduler.state.clone();
+                            latest.store(scheduler.state.clone());
                             reply.send(outcome)?;
                         }
                         Ok(())
@@ -99,6 +99,7 @@ impl Runtime {
             deferred: outgoing,
             schema,
             state: snapshot,
+            scene,
         })
     }
 
@@ -123,6 +124,20 @@ impl Runtime {
         })
     }
 
+    fn run(&self, py: Python<'_>, title: String, width: u32, height: u32) -> PyResult<()> {
+        py.detach(|| {
+            let (tx, rx) = unbounded();
+            let state = self.state.clone();
+            let reply = self.submit(Box::new(move |s| display::simulate(s, rx, state)))?;
+            // Returning from the window loop drops the sole input sender, even on error.
+            let result = self
+                .scene
+                .run(title, width, height, tx, &reply, &self.state);
+            let stopped_result = reply.recv().map_err(stopped)?;
+            result.and(stopped_result).map_err(stopped)
+        })
+    }
+
     fn step(&self, py: Python<'_>, held: Vec<String>) -> PyResult<()> {
         py.detach(|| {
             self.submit(Box::new(move |s| s.step(&held)))?
@@ -133,7 +148,7 @@ impl Runtime {
     }
 
     fn snapshot(&self, py: Python<'_>) -> PyResult<Values> {
-        let state = self.state.lock().unwrap().clone();
+        let state = self.state.load_full();
         decode(py, &self.schema.state.lanes, &state)
     }
 

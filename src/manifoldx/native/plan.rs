@@ -32,8 +32,33 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Deserialize)]
+pub struct Camera {
+    pub position: [f32; 3],
+    pub target: [f32; 3],
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shape {
+    Box,
+    Sphere,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Mesh {
+    entity: usize,
+    pub position: usize,
+    pub shape: Shape,
+    pub size: Vec<f32>,
+    pub color: [f32; 3],
+}
+
 #[derive(Deserialize)]
 pub struct Plan {
+    pub camera: Option<Camera>,
+    #[serde(default)]
+    pub meshes: Vec<Mesh>,
     version: u32,
     entities: Vec<Entity>,
     pub keys: Vec<String>,
@@ -153,23 +178,51 @@ impl Plan {
         }
         let mut state = Layout::default();
         let mut values = vec![];
-        for f in self
-            .entities
-            .iter()
-            .flat_map(|e| &e.components)
-            .flat_map(|c| &c.fields)
-        {
-            let t = f.r#type;
-            state.append(t);
-            if t == Kind::Vec3 {
-                let lanes = f.value.as_array().context("expected vector")?;
-                ensure!(lanes.len() == 3, "invalid vector width");
-                for v in lanes {
-                    values.push(Kind::Float.bits(v)?);
+        let mut ranges = Vec::new();
+        for entity in &self.entities {
+            let start = values.len();
+            for f in entity.components.iter().flat_map(|c| &c.fields) {
+                let t = f.r#type;
+                state.append(t);
+                if t == Kind::Vec3 {
+                    let lanes = f.value.as_array().context("expected vector")?;
+                    ensure!(lanes.len() == 3, "invalid vector width");
+                    for v in lanes {
+                        values.push(Kind::Float.bits(v)?);
+                    }
+                } else {
+                    values.push(t.bits(&f.value)?);
                 }
-            } else {
-                values.push(t.bits(&f.value)?);
             }
+            ranges.push(start..values.len());
+        }
+        for mesh in &self.meshes {
+            state.check(mesh.position, Kind::Vec3)?;
+            ensure!(
+                ranges
+                    .get(mesh.entity)
+                    .is_some_and(|r| r.contains(&mesh.position)),
+                "mesh position belongs to another entity"
+            );
+            let dimensions = match mesh.shape {
+                Shape::Box => 3,
+                Shape::Sphere => 1,
+            };
+            ensure!(
+                mesh.size.len() == dimensions && mesh.size.iter().all(|v| v.is_finite() && *v > 0.),
+                "invalid mesh size"
+            );
+            ensure!(
+                mesh.color.iter().all(|v| (0.0..=1.0).contains(v)),
+                "invalid mesh color"
+            );
+        }
+        if let Some(camera) = &self.camera {
+            let direction = glam::Vec3::from(camera.target) - glam::Vec3::from(camera.position);
+            ensure!(
+                direction.try_normalize().is_some(),
+                "invalid camera direction"
+            );
         }
         let events = self
             .events

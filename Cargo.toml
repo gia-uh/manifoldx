@@ -20,3 +20,9 @@ cranelift-module = "0.125"
 crossbeam-channel = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+arc-swap = "1"
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
+pollster = "0.4"
+wgpu = "29"
+winit = { version = "0.30", features = ["serde"] }

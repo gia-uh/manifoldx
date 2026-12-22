@@ -63,14 +63,16 @@ pub fn with_workers<T>(
         for _ in 0..count {
             let work = work.clone();
             let results = results.clone();
-            thread::Builder::new().spawn_scoped(scope, move || {
-                for job in work {
-                    let batch = systems[job.id].invoke(&job.state, &job.input, &[]);
-                    if results.send((job.id, batch)).is_err() {
-                        break;
+            thread::Builder::new()
+                .name("system-worker".into())
+                .spawn_scoped(scope, move || {
+                    for job in work {
+                        let batch = systems[job.id].invoke(&job.state, &job.input, &[]);
+                        if results.send((job.id, batch)).is_err() {
+                            break;
+                        }
                     }
-                }
-            })?;
+                })?;
         }
         drop((work, results));
         let held = vec![0; plan.keys.len()];
@@ -122,6 +124,17 @@ impl Scheduler<'_> {
             self.ports.deferred.send((id, payload))?;
         }
         Ok(())
+    }
+
+    pub fn key_count(&self) -> usize {
+        self.held.len()
+    }
+
+    pub fn clear_input(&mut self) {
+        self.held.fill(0);
+        for clock in &mut self.clocks {
+            clock.pressed.fill(0);
+        }
     }
 
     pub fn input(&mut self, held: Vec<u64>, edges: &[u64]) {

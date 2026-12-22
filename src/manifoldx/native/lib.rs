@@ -1,5 +1,7 @@
+mod display;
 mod jit;
 mod plan;
+mod renderer;
 mod runtime;
 mod scheduler;
 use pyo3::exceptions::PyValueError;
