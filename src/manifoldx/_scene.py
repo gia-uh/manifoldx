@@ -2,10 +2,15 @@
 
 import inspect
 import json
+import threading
+import traceback
+import weakref
 from collections.abc import Callable
 from dataclasses import fields
+from functools import wraps
 from math import isfinite
-from typing import get_type_hints, overload
+from queue import SimpleQueue
+from typing import Concatenate, get_type_hints, overload
 
 from . import _native
 from ._model import (
@@ -69,6 +74,66 @@ def signature(fn, count):
     return [hints.get(p.name) for p in params], location
 
 
+def _declaration[**P, T](
+    fn: Callable[Concatenate[Scene, P], T],
+) -> Callable[Concatenate[Scene, P], T]:
+    @wraps(fn)
+    def declare(scene: Scene, /, *args: P.args, **kwargs: P.kwargs) -> T:
+        with scene._lock:
+            if scene._runtime is not None:
+                raise RuntimeError("scene declarations are frozen")
+            return fn(scene, *args, **kwargs)
+
+    return declare
+
+
+def _consume(queue):
+    while (item := queue.get()) is not None:
+        handler, cls, values = item
+        try:
+            lanes = iter(values)
+            args = [
+                Vector3(next(lanes), next(lanes), next(lanes))
+                if field["type"] == "vec3"
+                else next(lanes)
+                for field in schema(cls)
+            ]
+            handler(cls(*args))
+        except Exception:  # noqa: BLE001 - keep dispatching after a user callback fails
+            traceback.print_exc()
+        finally:
+            del handler, cls, values, item
+
+
+def _dispatch(reference, runtime, stop):
+    # A slow listener only holds up its own FIFO. Do not retain an idle scene
+    # through its callbacks, or join arbitrary user code at shutdown.
+    queues = {}
+    try:
+        while True:
+            stopping = stop.wait(0.002)
+            scene = reference()
+            if scene is None:
+                break
+            for event, values in runtime.drain():
+                cls = scene._events[event]
+                for index, handler in enumerate(scene._handlers.get(cls, ())):
+                    key = (event, index)
+                    if key not in queues:
+                        queue = queues[key] = SimpleQueue()
+                        threading.Thread(
+                            target=_consume, args=(queue,), daemon=True
+                        ).start()
+                    queues[key].put((handler, cls, values))
+                    del handler
+            del scene
+            if stopping:
+                break
+    finally:
+        for queue in queues.values():
+            queue.put(None)
+
+
 class Scene:
     def __init__(self, name: str):
         self.name = name
@@ -79,6 +144,8 @@ class Scene:
         self._events = []
         self._handlers = {}
         self._pending = []
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
         self._runtime: _native.Runtime | None = None
 
     @overload
@@ -86,6 +153,7 @@ class Scene:
     @overload
     def spawn(self, first: Component, /, *others: Component) -> Entity: ...
 
+    @_declaration
     def spawn(self, first: Entity | Component, /, *others: Component) -> Entity:
         if isinstance(first, Entity) and not others:
             entity = first
@@ -114,26 +182,32 @@ class Scene:
 
     def system(self, *, frequency: float, after: tuple[Callable, ...] = ()):
         def register[F: Callable](fn: F) -> F:
-            hints, loc = signature(fn, 1)
-            if hints != [Context]:
-                raise TypeError(f"{loc}: expected a Context parameter")
-            if (
-                type(frequency) not in (float, int)
-                or not isfinite(frequency)
-                or frequency <= 0
-            ):
-                raise ValueError(f"{loc}: expected positive finite frequency")
-            known = [s[0] for s in self._systems]
-            if (
-                fn in known
-                or len(set(after)) != len(after)
-                or any(dep not in known for dep in after)
-            ):
-                raise ValueError(f"{loc}: duplicate system or invalid dependencies")
-            self._systems.append((fn, frequency, [known.index(dep) for dep in after]))
-            return fn
+            return self._register(fn, frequency, after)
 
         return register
+
+    @_declaration
+    def _register[F: Callable](
+        self, fn: F, frequency: float, after: tuple[Callable, ...]
+    ) -> F:
+        hints, loc = signature(fn, 1)
+        if hints != [Context]:
+            raise TypeError(f"{loc}: expected a Context parameter")
+        if (
+            type(frequency) not in (float, int)
+            or not isfinite(frequency)
+            or frequency <= 0
+        ):
+            raise ValueError(f"{loc}: expected positive finite frequency")
+        known = [s[0] for s in self._systems]
+        if (
+            fn in known
+            or len(set(after)) != len(after)
+            or any(dep not in known for dep in after)
+        ):
+            raise ValueError(f"{loc}: duplicate system or invalid dependencies")
+        self._systems.append((fn, frequency, [known.index(dep) for dep in after]))
+        return fn
 
     def _event_id(self, cls):
         if cls not in self._events:
@@ -151,10 +225,12 @@ class Scene:
         self._event_id(cls)
         return cls
 
+    @_declaration
     def reaction[F: Callable](self, fn: F) -> F:
         self._reactions.append((self._listener(fn, 2), fn))
         return fn
 
+    @_declaration
     def on[F: Callable](self, fn: F) -> F:
         self._handlers.setdefault(self._listener(fn, 1), []).append(fn)
         return fn
@@ -163,11 +239,43 @@ class Scene:
         if not isinstance(event, Event):
             raise TypeError("expected an Event")
         values = payload(event)
-        if self._runtime is None:
-            self._pending.append((self._event_id(type(event)), values))
-        else:
-            self._runtime.emit(self._events.index(type(event)), values)
+        with self._lock:
+            if self._runtime is None:
+                self._pending.append((self._event_id(type(event)), values))
+            else:
+                self._runtime.emit(self._events.index(type(event)), values)
 
+    def _prepare(self) -> _native.Runtime:
+        with self._lock:
+            if self._runtime is None:
+                runtime = _native.Runtime(json.dumps(self._plan(), allow_nan=False))
+                for event, values in self._pending:
+                    runtime.emit(event, values)
+                self._pending.clear()
+                self._runtime = runtime
+                self._stop = threading.Event()
+                threading.Thread(
+                    target=_dispatch,
+                    args=(weakref.ref(self), runtime, self._stop),
+                    daemon=True,
+                ).start()
+            return self._runtime
+
+    def _observe(self, runtime: _native.Runtime) -> None:
+        lanes = iter(runtime.snapshot())
+        for obj, name, kind in self._mirrors:
+            if kind == "vec3":
+                vector = getattr(obj, name) if name else obj
+                vector.x, vector.y, vector.z = next(lanes), next(lanes), next(lanes)
+            else:
+                setattr(obj, name, next(lanes))
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop.set()
+            self._runtime = None
+
+    @_declaration
     def _plan(self) -> dict:
         from ._compiler import Compiler
 
@@ -270,11 +378,16 @@ class Engine:
     def scene(self, name: str) -> Scene:
         return Scene(name)
 
+    def step(self, scene: Scene, held: tuple[str, ...] = ()) -> None:
+        """Advance to the next system deadline and observe committed state."""
+        runtime = scene._prepare()
+        runtime.step(list(held))
+        scene._observe(runtime)
+
     def run(self, scene: Scene) -> None:
-        plan = json.dumps(scene._plan(), allow_nan=False)
-        runtime = _native.Runtime(plan)
-        scene._runtime = runtime
-        for event, values in scene._pending:
-            runtime.emit(event, values)
-        scene._pending.clear()
-        runtime.run(self.title, self.width, self.height)
+        runtime = scene._prepare()
+        try:
+            runtime.run(self.title, self.width, self.height)
+        finally:
+            scene._observe(runtime)
+            scene.close()

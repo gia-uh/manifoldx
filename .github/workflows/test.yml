@@ -17,6 +17,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Check the agreed example
         run: echo "5e2e8d43382433d50f3072d9473b628f31a6ded5f992c29c9ec1010b9cc57af0  examples/keep_it_up.py" | sha256sum --check
+      - run: cargo fmt --check
+      - run: cargo test --release --locked
       - run: uv build --python 3.14
       - name: Exercise the installed wheel outside the checkout
         run: |

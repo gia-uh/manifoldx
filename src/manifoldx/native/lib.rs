@@ -1,3 +1,7 @@
+mod jit;
+mod plan;
+mod runtime;
+mod scheduler;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -12,5 +16,6 @@ fn clamp(value: f64, lower: f64, upper: f64) -> PyResult<f64> {
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<runtime::Runtime>()?;
     module.add_function(wrap_pyfunction!(clamp, module)?)
 }
