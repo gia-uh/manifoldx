@@ -14,10 +14,13 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           python-version: '3.14'
-      - run: uv build
-      - name: Import the installed wheel outside the checkout
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the agreed example
+        run: echo "5e2e8d43382433d50f3072d9473b628f31a6ded5f992c29c9ec1010b9cc57af0  examples/keep_it_up.py" | sha256sum --check
+      - run: uv build --python 3.14
+      - name: Exercise the installed wheel outside the checkout
         run: |
           uv venv --python 3.14 "$RUNNER_TEMP/smoke"
           uv pip install --python "$RUNNER_TEMP/smoke/bin/python" dist/*.whl
           cd "$RUNNER_TEMP"
-          smoke/bin/python -I -c 'import manifoldx'
+          smoke/bin/python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
