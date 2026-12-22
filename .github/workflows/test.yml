@@ -24,3 +24,7 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/smoke/bin/python" dist/*.whl
           cd "$RUNNER_TEMP"
           smoke/bin/python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
+      - name: Check application types against the installed wheel
+        run: |
+          cd "$RUNNER_TEMP"
+          uvx pyright@1.1.414 --pythonpath smoke/bin/python "$GITHUB_WORKSPACE/examples/keep_it_up.py" "$GITHUB_WORKSPACE/tests/check_types.py"
