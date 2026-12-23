@@ -40,9 +40,11 @@ def path(node):
 
 
 class Compiler:
-    def __init__(self, fn, refs, keys, event_id, event_type):
+    def __init__(self, fn, layout, keys, event_id, event_type):
         self.fn = fn
-        self.refs = refs
+        self.refs = layout.refs
+        self.layout = layout
+        self.iterations = 0
         self.keys = keys
         self.event_id = event_id
         self.code = fn.__code__
@@ -181,6 +183,19 @@ class Compiler:
                 return expr("neg", arg["type"], arg=arg)
             if isinstance(node.op, ast.Not) and arg["type"] == "bool":
                 return expr("not", "bool", arg=arg)
+        if isinstance(node, ast.IfExp):
+            test = self.convert(node.test, self.read(node.test), "bool")
+            left, right = self.read(node.body), self.read(node.orelse)
+            t = left["type"]
+            if t != right["type"] and t in _NUMBERS and right["type"] in _NUMBERS:
+                t = "float"
+            return expr(
+                "choose",
+                t,
+                arg=test,
+                left=self.convert(node, left, t),
+                right=self.convert(node, right, t),
+            )
         if isinstance(node, ast.BoolOp):
             values = [self.convert(n, self.read(n), "bool") for n in node.values]
             result = values[0]
@@ -217,6 +232,10 @@ class Compiler:
                 return self.key(args[0], "held" if names[2] == "held" else "pressed")
             self.fail(node, "invalid input call")
         fn = self.capture(node.func)
+        if fn is max and len(args) == 2:
+            a, b = map(self.read, args)
+            if a["type"] == b["type"] and a["type"] in _NUMBERS:
+                return expr("max", a["type"], left=a, right=b)
         if fn is abs and len(args) == 1:
             arg = self.read(args[0])
             if arg["type"] in _NUMBERS:
@@ -277,10 +296,80 @@ class Compiler:
             return {"op": "store", "slot": slot, "value": self.convert(node, value, t)}
         self.fail(node, "expected a local or a writable component field")
 
+    def spawn(self, node):
+        if (
+            len(node.args) != 1
+            or len(node.keywords) != 1
+            or node.keywords[0].arg != "position"
+        ):
+            self.fail(node, "expected spawn(T(), position=vector)")
+        call = node.args[0]
+        if not isinstance(call, ast.Call) or call.args or call.keywords:
+            self.fail(node, "expected a default entity constructor")
+        cls = self.capture(call.func)
+        try:
+            kind = self.layout.template(cls)
+        except TypeError as exc:
+            self.fail(call, str(exc))
+        value = node.keywords[0].value
+        return {
+            "op": "spawn",
+            "kind": kind,
+            "position": self.convert(value, self.read(value), "vec3"),
+        }
+
+    def loop(self, node):
+        call = node.iter
+        if (
+            node.orelse
+            or not isinstance(node.target, ast.Name)
+            or not isinstance(call, ast.Call)
+            or call.keywords
+            or len(call.args) != 1
+        ):
+            self.fail(node, "expected a single-argument range or query")
+        name = node.target.id
+        if name in (self.ctx, self.event):
+            self.fail(node, "cannot reassign a parameter")
+        arg = call.args[0]
+        if path(call.func) == (self.ctx, "query"):
+            # This subset consumes handles entirely within the selection.
+            first = node.body[0]
+            if (
+                len(node.body) != 1
+                or not isinstance(first, ast.Expr)
+                or not isinstance(first.value, ast.Call)
+                or path(first.value.func) != (self.ctx, "destroy")
+                or first.value.keywords
+                or len(first.value.args) != 1
+                or path(first.value.args[0]) != (name,)
+            ):
+                self.fail(node, "query requires destroy of its loop variable")
+            self.assigned.discard(name)
+            return [{"op": "destroy", "kind": self.layout.type_id(self.capture(arg))}]
+        if self.capture(call.func) is not range:
+            self.fail(node, "unsupported loop")
+        count = arg.value if isinstance(arg, ast.Constant) else self.capture(arg)
+        if type(count) is not int or count < 1:
+            self.fail(node, "expected a positive constant range")
+        self.iterations += count
+        if self.iterations > 1024:
+            self.fail(node, "unrolled iteration limit exceeded")
+        body = []
+        for i in range(count):
+            assignment = ast.Assign(targets=[node.target], value=ast.Constant(i))
+            body.append(self.write(ast.copy_location(assignment, node)))
+            statements, _ = self.block(node.body)
+            body.extend(statements)
+        return body
+
     def block(self, nodes):
         body = []
         exits = False
         for node in nodes:
+            if isinstance(node, ast.For):
+                body.extend(self.loop(node))
+                continue
             if isinstance(node, (ast.Assign, ast.AugAssign)):
                 stmt = self.write(node)
             elif isinstance(node, ast.If):
@@ -305,6 +394,12 @@ class Compiler:
                 and path(node.value.func) == (self.ctx, "emit")
             ):
                 stmt = self.emit(node.value)
+            elif (
+                isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Call)
+                and path(node.value.func) == (self.ctx, "spawn")
+            ):
+                stmt = self.spawn(node.value)
             elif isinstance(node, ast.Pass):
                 continue
             else:

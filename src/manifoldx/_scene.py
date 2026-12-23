@@ -134,6 +134,16 @@ def _dispatch(reference, runtime, stop):
             queue.put(None)
 
 
+def components_of(entity):
+    components = {}
+    for f in fields(entity):
+        obj = getattr(entity, f.name)
+        if not isinstance(obj, Component) or type(obj) is not entity._types[f.name]:
+            raise TypeError(f"expected declared component for {f.name}")
+        components[f.name] = obj
+    return components
+
+
 class Scene:
     def __init__(self, name: str):
         self.name = name
@@ -157,15 +167,7 @@ class Scene:
     def spawn(self, first: Entity | Component, /, *others: Component) -> Entity:
         if isinstance(first, Entity) and not others:
             entity = first
-            components = {}
-            for f in fields(entity):
-                obj = getattr(entity, f.name)
-                if (
-                    not isinstance(obj, Component)
-                    or type(obj) is not entity._types[f.name]
-                ):
-                    raise TypeError(f"expected declared component for {f.name}")
-                components[f.name] = obj
+            components = components_of(entity)
         else:
             entity = Entity()
             components = {}
@@ -285,7 +287,7 @@ class Scene:
         keys = []
 
         def body(fn, event_type=None):
-            return Compiler(fn, layout.refs, keys, self._event_id, event_type).compile()
+            return Compiler(fn, layout, keys, self._event_id, event_type).compile()
 
         systems = [
             {"frequency": freq, "after": deps, "body": body(fn)}
@@ -299,6 +301,8 @@ class Scene:
         return {
             "version": 1,
             "entities": entities,
+            "templates": list(layout.templates.values()),
+            "type_count": len(layout.types),
             "keys": keys,
             "systems": systems,
             "reactions": reactions,
@@ -316,6 +320,30 @@ class Layout:
         self.refs = {}
         self.meshes = []
         self.slot = 0
+        self.types = {}
+        self.templates = {}
+
+    def type_id(self, cls):
+        if not isinstance(cls, type) or not issubclass(cls, Entity) or cls is Entity:
+            raise TypeError("expected an Entity subclass")
+        return self.types.setdefault(cls, len(self.types))
+
+    def template(self, cls):
+        kind = self.type_id(cls)
+        if kind not in self.templates:
+            if not cls._generated_init:
+                raise TypeError("runtime spawn requires a generated constructor")
+            instance = cls()
+            local = Layout([])
+            local.types = self.types
+            record = local.entity(0, instance, components_of(instance))
+            if record["position"] is None:
+                raise TypeError("position requires a Transform")
+            self.templates[kind] = {
+                "entity": record,
+                "mesh": local.meshes[0] if local.meshes else None,
+            }
+        return kind
 
     def register(self, obj, paths):
         if id(obj) in self.refs:
@@ -325,7 +353,7 @@ class Layout:
     def entity(self, index, entity, components):
         paths = {}
         self.register(entity, paths)
-        mesh = position = None
+        mesh = position = velocity = None
         records = []
         for name, obj in components.items():
             if getattr(entity, name) is not obj:
@@ -340,6 +368,10 @@ class Layout:
                     raise ValueError("multiple transforms on one entity")
                 position = self.slot
             vector = isinstance(obj, Velocity)
+            if vector:
+                if velocity is not None:
+                    raise ValueError("multiple velocities on one entity")
+                velocity = self.slot
             specs: list[dict] = (
                 [{"name": "value", "type": "vec3"}] if vector else schema(type(obj))
             )
@@ -368,7 +400,12 @@ class Layout:
                     "color": list(mesh.color),
                 }
             )
-        return {"components": records}
+        return {
+            "components": records,
+            "kind": self.type_id(type(entity)) if type(entity) is not Entity else None,
+            "position": position,
+            "velocity": velocity,
+        }
 
 
 class Engine:

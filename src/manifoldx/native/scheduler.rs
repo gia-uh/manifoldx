@@ -1,8 +1,8 @@
 use crate::{
     jit::{Batch, Code, Input},
-    plan::Plan,
+    plan::{Frame, Plan, Schema},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::{collections::VecDeque, sync::Arc, thread};
 
@@ -15,7 +15,7 @@ pub struct Ports {
 
 struct Job {
     id: usize,
-    state: Arc<Vec<u64>>,
+    state: Arc<Frame>,
     input: Arc<Input>,
 }
 
@@ -38,6 +38,7 @@ struct Group(VecDeque<Invocation>);
 
 pub struct Scheduler<'a> {
     plan: &'a Plan,
+    schema: &'a Schema,
     reactions: &'a [Code],
     ports: Ports,
     jobs: Sender<Job>,
@@ -45,14 +46,15 @@ pub struct Scheduler<'a> {
     clocks: Vec<Clock>,
     groups: Vec<Group>,
     held: Vec<u64>,
-    pub state: Arc<Vec<u64>>,
+    pub state: Arc<Frame>,
 }
 
 pub fn with_workers<T>(
     plan: &Plan,
+    schema: &Schema,
     systems: &[Code],
     reactions: &[Code],
-    state: Vec<u64>,
+    state: Frame,
     ports: Ports,
     run: impl FnOnce(&mut Scheduler) -> Result<T>,
 ) -> Result<T> {
@@ -86,6 +88,7 @@ pub fn with_workers<T>(
             .collect();
         run(&mut Scheduler {
             plan,
+            schema,
             reactions,
             ports,
             jobs,
@@ -99,14 +102,58 @@ pub fn with_workers<T>(
 }
 
 impl Scheduler<'_> {
-    fn apply(&mut self, batch: Batch, events: &mut VecDeque<Event>) {
-        if !batch.writes.is_empty() {
+    fn apply(&mut self, batch: Batch, events: &mut VecDeque<Event>) -> Result<()> {
+        // Validate the entire batch before touching the committed frame.
+        let mut next = self.state.next_id;
+        let mut added = Vec::with_capacity(batch.spawns.len());
+        for (kind, position) in batch.spawns {
+            let mut body = self
+                .schema
+                .templates
+                .get(&kind)
+                .context("invalid template")?
+                .clone();
+            body.id = next;
+            next = next.checked_add(1).context("entity id exhausted")?;
+            let start = body.position.context("missing transform")?;
+            body.values.as_mut().context("missing defaults")?[start..start + 3]
+                .copy_from_slice(&position);
+            added.push(body);
+        }
+        ensure!(
+            batch.destroyed.iter().all(|&id| id < self.state.next_id),
+            "invalid entity id"
+        );
+        for &(slot, _) in &batch.writes {
+            let owner = self
+                .schema
+                .state
+                .owners
+                .get(slot)
+                .context("invalid write")?;
+            ensure!(
+                self.state
+                    .live
+                    .binary_search_by_key(owner, |b| b.id)
+                    .is_ok(),
+                "destroyed write target"
+            );
+        }
+        if !batch.writes.is_empty() || !batch.destroyed.is_empty() || !added.is_empty() {
             let state = Arc::make_mut(&mut self.state);
             for (slot, value) in batch.writes {
-                state[slot] = value;
+                state.lanes[slot] = value;
+            }
+            // Duplicate or already retired IDs cannot alias a newer spawn.
+            if !batch.destroyed.is_empty() || !added.is_empty() {
+                let live = Arc::make_mut(&mut state.live);
+                live.retain(|b| !batch.destroyed.contains(&b.id));
+                live.extend(added);
+                state.next_id = next;
             }
         }
         events.extend(batch.events);
+        Ok(())
     }
 
     fn react(&mut self, mut events: VecDeque<Event>, input: &Input) -> Result<()> {
@@ -118,7 +165,7 @@ impl Scheduler<'_> {
             for (decl, code) in self.plan.reactions.iter().zip(self.reactions) {
                 if decl.event == id {
                     let batch = code.invoke(&self.state, input, &payload)?;
-                    self.apply(batch, &mut events);
+                    self.apply(batch, &mut events)?;
                 }
             }
             self.ports.deferred.send((id, payload))?;
@@ -244,7 +291,7 @@ impl Scheduler<'_> {
         {
             let inv = self.groups[index].0.pop_front().unwrap();
             let mut events = VecDeque::new();
-            self.apply(inv.result.unwrap()?, &mut events);
+            self.apply(inv.result.unwrap()?, &mut events)?;
             self.react(events, &inv.input)?;
             self.clocks[inv.id].busy = false;
             self.dispatch()?;
@@ -300,13 +347,19 @@ mod tests {
             .map(|(i, f)| {
                 json!({
                     "frequency":f,"after":[],"body":[{"op":"store","slot":0,
-                        "value":{"type":"int","op":"const","value":i+1}}]
+                        "value":{"type":"int","op":"const","value":i+1}},
+                        {"op":"spawn","kind":0,"position":{"op":"load","type":"vec3","slot":1}},
+                        {"op":"destroy","kind":0}]
                 })
             })
             .collect();
         let plan: Plan = serde_json::from_value(json!({
             "version":1,"keys":[],"events":[],"reactions":[],"systems":systems,
-            "entities":[{"components":[{"fields":[{"type":"int","value":0}]}]}]
+            "type_count":1,
+            "templates":[{"entity":{"kind":0,"position":0,
+                "components":[{"fields":[{"type":"vec3","value":[0,0,0]}]}]}}],
+            "entities":[{"components":[{"fields":[{"type":"int","value":0},
+                {"type":"vec3","value":[1,2,3]}]}]}, {"kind":0,"components":[]}]
         }))?;
         let (schema, state) = plan.validate()?;
         let (_, pending) = unbounded();
@@ -324,10 +377,35 @@ mod tests {
             if first.0 != 0 {
                 std::mem::swap(&mut first, &mut second);
             }
+            let initial = s.state.clone();
             s.complete(second)?;
-            assert_eq!(s.state[0], 0);
+            assert!(Arc::ptr_eq(&initial, &s.state));
             s.complete(first)?;
-            assert_eq!(s.state[0], 2);
+            assert_eq!(s.state.lanes[0], 2);
+            assert_eq!(initial.live.len(), 2);
+            assert_eq!(
+                s.state.live.iter().map(|b| b.id).collect::<Vec<_>>(),
+                [0, 2, 3]
+            );
+            assert_eq!(s.state.live[2].location(&s.state), Some([1., 2., 3.]));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn invalid_handle_rejects_all_commands() -> Result<()> {
+        exercise([1, 1], |s| {
+            let initial = s.state.clone();
+            let batch = Batch {
+                writes: vec![(0, 7)],
+                destroyed: [1, initial.next_id].into(),
+                spawns: vec![(0, [0; 3])],
+                events: vec![(0, vec![])],
+            };
+            let mut events = VecDeque::new();
+            assert!(s.apply(batch, &mut events).is_err());
+            assert!(Arc::ptr_eq(&initial, &s.state));
+            assert!(events.is_empty());
             Ok(())
         })
     }
@@ -370,7 +448,7 @@ mod tests {
             assert_eq!(s.clocks[1].ticks, 2);
             assert!(s.clocks[0].busy);
             s.complete(held)?;
-            assert_eq!(s.state[0], 1);
+            assert_eq!(s.state.lanes[0], 1);
             Ok(())
         })
     }

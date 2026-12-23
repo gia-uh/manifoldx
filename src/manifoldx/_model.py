@@ -1,5 +1,6 @@
 """Scene data and the signatures available inside compiled functions."""
 
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from math import isfinite
@@ -15,6 +16,9 @@ class _Record:
             if name in vars(cls):
                 value = vars(cls)[name]
                 setattr(cls, name, field(default_factory=lambda v=value: deepcopy(v)))
+        cls._generated_init = "__init__" not in vars(cls) and not hasattr(
+            cls, "__post_init__"
+        )
         dataclass(cls, eq=False)
         cls._types = get_type_hints(cls)
 
@@ -130,3 +134,6 @@ class Context(Protocol):
     @property
     def input(self) -> Input: ...
     def emit(self, event: Event) -> None: ...
+    def query[T: Entity](self, cls: type[T]) -> Iterable[T]: ...
+    def destroy(self, entity: Entity) -> None: ...
+    def spawn(self, entity: Entity, *, position: Vector3) -> None: ...

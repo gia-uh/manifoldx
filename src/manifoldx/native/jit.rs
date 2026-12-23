@@ -1,7 +1,7 @@
 //! One native function per system/reaction. All addresses are constant offsets
 //! into an invocation-private array. No host calls or embedded object pointers.
 use crate::plan::{
-    Expr,
+    Expr, Frame,
     Kind::{self, *},
     Schema, Statement,
 };
@@ -16,7 +16,16 @@ use cranelift_jit::JITModule;
 use cranelift_module::Module;
 use std::collections::{HashMap, HashSet};
 
+enum Effect {
+    Spawn(usize),
+    Destroy(usize),
+    Access(usize),
+}
+
+#[derive(Default)]
 pub struct Batch {
+    pub spawns: Vec<(usize, [u64; 3])>,
+    pub destroyed: HashSet<usize>,
     pub writes: Vec<(usize, u64)>,
     pub events: Vec<(usize, Vec<u64>)>,
 }
@@ -35,15 +44,16 @@ pub struct Code {
     keys: usize,
     payload: usize,
     outputs: Vec<(usize, usize, usize)>,
+    effects: Vec<(usize, Effect)>,
 }
 
 impl Code {
-    pub fn invoke(&self, state: &[u64], input: &Input, event: &[u64]) -> Result<Batch> {
+    pub fn invoke(&self, state: &Frame, input: &Input, event: &[u64]) -> Result<Batch> {
         // State, dirty flags, dt, held, pressed, incoming event, then scratch
         // (locals and one presence flag + payload per potential emission).
         let n = self.lanes;
         let mut frame = vec![0; self.words];
-        frame[..n].copy_from_slice(state);
+        frame[..n].copy_from_slice(&state.lanes);
         frame[n * 2] = input.dt.to_bits();
         let k = n * 2 + 1;
         frame[k..k + self.keys].copy_from_slice(&input.held);
@@ -54,6 +64,30 @@ impl Code {
         // offset against words. Only this call can access this allocation.
         let status = unsafe { (self.entry)(frame.as_mut_ptr()) };
         ensure!(status == 0, "expected lower <= upper");
+        let mut batch = Batch::default();
+        for (pos, effect) in &self.effects {
+            if frame[*pos] == 0 {
+                continue;
+            }
+            match *effect {
+                Effect::Access(id) => {
+                    ensure!(
+                        state.live.binary_search_by_key(&id, |b| b.id).is_ok(),
+                        "destroyed entity reference"
+                    );
+                }
+                Effect::Spawn(kind) => batch
+                    .spawns
+                    .push((kind, std::array::from_fn(|i| frame[pos + 1 + i]))),
+                Effect::Destroy(kind) => batch.destroyed.extend(
+                    state
+                        .live
+                        .iter()
+                        .filter(|b| b.kind == Some(kind))
+                        .map(|b| b.id),
+                ),
+            }
+        }
         Ok(Batch {
             writes: (0..n)
                 .filter(|i| frame[n + i] != 0)
@@ -65,6 +99,7 @@ impl Code {
                 .filter(|(pos, _, _)| frame[*pos] != 0)
                 .map(|&(pos, id, len)| (id, frame[pos + 1..pos + 1 + len].to_vec()))
                 .collect(),
+            ..batch
         })
     }
 }
@@ -86,6 +121,7 @@ struct Builder<'a, 'b> {
     event: Option<usize>,
     words: usize,
     outputs: Vec<(usize, usize, usize)>,
+    effects: Vec<(usize, Effect)>,
     locals: HashMap<usize, (usize, Kind)>,
     assigned: HashSet<usize>,
 }
@@ -115,6 +151,13 @@ impl Builder<'_, '_> {
         let one = self.b.ins().iconst(I64, 1);
         self.store(pos, &[one])
     }
+    fn effect(&mut self, effect: Effect, width: usize) -> Result<usize> {
+        let pos = self.words;
+        self.words += 1 + width;
+        self.effects.push((pos, effect));
+        self.flag(pos)?;
+        Ok(pos + 1)
+    }
     fn typed(&mut self, e: &Expr, t: Kind) -> Result<Vec<Value>> {
         ensure!(e.r#type == t, "expected {t:?}");
         self.expr(e)
@@ -136,6 +179,24 @@ impl Builder<'_, '_> {
             "load" => {
                 let pos = e.slot.context("missing slot")?;
                 self.schema.state.check(pos, t)?;
+                self.effect(Effect::Access(self.schema.state.owners[pos]), 0)?;
+                self.load(pos, t)
+            }
+            "choose" => {
+                let test = self.typed(e.arg.as_deref().context("missing test")?, Bool)?[0];
+                let yes = self.b.create_block();
+                let no = self.b.create_block();
+                let join = self.b.create_block();
+                let pos = self.words;
+                self.words += t.width();
+                self.b.ins().brif(test, yes, &[], no, &[]);
+                for (block, arm) in [(yes, &e.left), (no, &e.right)] {
+                    self.b.switch_to_block(block);
+                    let value = self.typed(arm.as_deref().context("missing branch")?, t)?;
+                    self.store(pos, &value)?;
+                    self.b.ins().jump(join, &[]);
+                }
+                self.b.switch_to_block(join);
                 self.load(pos, t)
             }
             "local" => {
@@ -257,6 +318,11 @@ impl Builder<'_, '_> {
         y: Value,
     ) -> Result<Value> {
         Ok(match (op, operand, result) {
+            ("max", Int, Int) => self.b.ins().smax(x, y),
+            ("max", Float, Float) => {
+                let larger = self.b.ins().fcmp(FloatCC::GreaterThan, y, x);
+                self.b.ins().select(larger, y, x)
+            }
             ("add", Int, Int) => self.b.ins().iadd(x, y),
             ("sub", Int, Int) => self.b.ins().isub(x, y),
             ("mul", Int, Int) => self.b.ins().imul(x, y),
@@ -306,11 +372,27 @@ impl Builder<'_, '_> {
                 }
                 Statement::Store { slot, value } => {
                     self.schema.state.check(*slot, value.r#type)?;
+                    self.effect(Effect::Access(self.schema.state.owners[*slot]), 0)?;
                     let v = self.expr(value)?;
                     self.store(*slot, &v)?;
                     for j in 0..v.len() {
                         self.flag(self.schema.state.lanes.len() + slot + j)?;
                     }
+                    false
+                }
+                Statement::Spawn { kind, position } => {
+                    ensure!(
+                        self.schema.templates.contains_key(kind),
+                        "unknown spawn template"
+                    );
+                    let value = self.typed(position, Vec3)?;
+                    let pos = self.effect(Effect::Spawn(*kind), 3)?;
+                    self.store(pos, &value)?;
+                    false
+                }
+                Statement::Destroy { kind } => {
+                    ensure!(*kind < self.schema.type_count, "unknown query type");
+                    self.effect(Effect::Destroy(*kind), 0)?;
                     false
                 }
                 Statement::Emit { event, args } => {
@@ -401,6 +483,7 @@ fn compile(
         event,
         words: 2 * lanes + 1 + 2 * keys + payload,
         outputs: vec![],
+        effects: vec![],
         locals: HashMap::new(),
         assigned: HashSet::new(),
     };
@@ -410,7 +493,11 @@ fn compile(
     }
     gen_fn.b.seal_all_blocks();
     let Builder {
-        b, words, outputs, ..
+        b,
+        words,
+        outputs,
+        effects,
+        ..
     } = gen_fn;
     b.finalize();
     module.define_function(id, &mut ctx)?;
@@ -426,6 +513,7 @@ fn compile(
         payload,
         words,
         outputs,
+        effects,
     })
 }
 
@@ -434,7 +522,7 @@ fn compile(
 pub fn execute<T>(
     plan: &crate::plan::Plan,
     schema: &Schema,
-    state: Vec<u64>,
+    state: Frame,
     ports: crate::scheduler::Ports,
     run: impl FnOnce(&mut crate::scheduler::Scheduler) -> Result<T>,
 ) -> Result<T> {
@@ -452,7 +540,7 @@ pub fn execute<T>(
             .iter()
             .map(|r| compile(&mut module, schema, Some(r.event), &r.body))
             .collect::<Result<Vec<_>>>()?;
-        crate::scheduler::with_workers(plan, &systems, &reactions, state, ports, run)
+        crate::scheduler::with_workers(plan, schema, &systems, &reactions, state, ports, run)
     })();
     // SAFETY: all Code instances are private to the closure above and gone.
     unsafe { module.free_memory() };

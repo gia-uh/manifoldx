@@ -1,5 +1,5 @@
 use crate::{
-    plan::{Camera, Mesh, Plan},
+    plan::{Camera, Frame, Plan},
     renderer::Renderer,
     scheduler::Scheduler,
 };
@@ -21,7 +21,6 @@ use winit::{
 
 pub struct Scene {
     pub camera: Camera,
-    pub meshes: Vec<Mesh>,
     keys: Vec<String>,
 }
 
@@ -33,11 +32,7 @@ pub enum Input {
 
 // Only the simulation owner touches scheduler clocks. A tap can begin and
 // end between two deadlines, so individual transitions must reach input().
-pub fn simulate(
-    s: &mut Scheduler,
-    rx: Receiver<Input>,
-    latest: Arc<ArcSwap<Vec<u64>>>,
-) -> Result<()> {
+pub fn simulate(s: &mut Scheduler, rx: Receiver<Input>, latest: Arc<ArcSwap<Frame>>) -> Result<()> {
     if rx.recv().is_err() {
         return Ok(());
     }
@@ -87,7 +82,6 @@ impl Scene {
                 position: [0., 0., 10.],
                 target: [0.; 3],
             }),
-            meshes: plan.meshes.clone(),
             keys: plan.keys.clone(),
         }
     }
@@ -99,7 +93,7 @@ impl Scene {
         height: u32,
         tx: Sender<Input>,
         reply: &Receiver<Result<()>>,
-        latest: &ArcSwap<Vec<u64>>,
+        latest: &ArcSwap<Frame>,
     ) -> Result<()> {
         ensure!(
             width > 0 && height > 0,
@@ -133,7 +127,7 @@ struct Desktop<'a> {
     attributes: WindowAttributes,
     keys: Vec<KeyCode>,
     scene: &'a Scene,
-    latest: &'a ArcSwap<Vec<u64>>,
+    latest: &'a ArcSwap<Frame>,
     tx: Sender<Input>,
     reply: &'a Receiver<Result<()>>,
     renderer: Option<Renderer>,
@@ -147,7 +141,7 @@ impl ApplicationHandler for Desktop<'_> {
         }
         let open = || -> Result<Renderer> {
             let window = Arc::new(events.create_window(self.attributes.clone())?);
-            pollster::block_on(Renderer::new(window, self.scene))
+            pollster::block_on(Renderer::new(window))
         };
         match open() {
             Ok(renderer) => {

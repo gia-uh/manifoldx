@@ -1,6 +1,6 @@
 use crate::{
     display, jit,
-    plan::{Kind, Plan, Schema},
+    plan::{Frame, Kind, Plan, Schema},
     scheduler::{Event, Ports, Scheduler},
 };
 use anyhow::Result;
@@ -23,7 +23,7 @@ pub struct Runtime {
     owner: Option<thread::JoinHandle<()>>,
     pending: Sender<Event>,
     deferred: Receiver<Event>,
-    state: Arc<ArcSwap<Vec<u64>>>,
+    state: Arc<ArcSwap<Frame>>,
     scene: display::Scene,
 }
 
@@ -155,7 +155,16 @@ impl Runtime {
 
     fn snapshot(&self, py: Python<'_>) -> PyResult<Values> {
         let state = self.state.load_full();
-        decode(py, &self.schema.state.lanes, &state)
+        decode(py, &self.schema.state.lanes, &state.lanes)
+    }
+
+    fn instances(&self) -> Vec<(usize, Option<usize>, Option<[f64; 3]>)> {
+        let frame = self.state.load_full();
+        frame
+            .live
+            .iter()
+            .map(|b| (b.id, b.kind, b.location(&frame)))
+            .collect()
     }
 
     fn emit(&self, py: Python<'_>, event_id: usize, values: Values) -> PyResult<()> {

@@ -1,6 +1,6 @@
 use crate::{
     display::Scene,
-    plan::{Camera, Shape},
+    plan::{Camera, Frame, Shape},
 };
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat4, Vec3};
@@ -110,8 +110,23 @@ pub struct Renderer {
     data: Vec<Instance>,
 }
 
+fn instance_buffer(device: &gpu::Device, len: usize) -> Result<gpu::Buffer> {
+    let bytes = (len * size_of::<Instance>()) as u64;
+    ensure!(
+        bytes <= device.limits().max_buffer_size,
+        "too many instances"
+    );
+    let instances = device.create_buffer(&gpu::BufferDescriptor {
+        label: None,
+        size: bytes,
+        mapped_at_creation: false,
+        usage: gpu::BufferUsages::VERTEX | gpu::BufferUsages::COPY_DST,
+    });
+    Ok(instances)
+}
+
 impl Renderer {
-    pub async fn new(window: Arc<Window>, scene: &Scene) -> Result<Self> {
+    pub async fn new(window: Arc<Window>) -> Result<Self> {
         let gpu =
             gpu::Instance::new(gpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = gpu.create_surface(window.clone())?;
@@ -191,29 +206,8 @@ impl Renderer {
                 resource: camera.as_entire_binding(),
             }],
         });
-        let data = scene
-            .meshes
-            .iter()
-            .map(|mesh| Instance {
-                scale: match mesh.shape {
-                    Shape::Box => [mesh.size[0], mesh.size[1], mesh.size[2]],
-                    Shape::Sphere => [mesh.size[0]; 3],
-                },
-                position: [0.; 3],
-                color: mesh.color,
-            })
-            .collect::<Vec<_>>();
-        let bytes = (data.len().max(1) * size_of::<Instance>()) as u64;
-        ensure!(
-            bytes <= device.limits().max_buffer_size,
-            "too many instances"
-        );
-        let instances = device.create_buffer(&gpu::BufferDescriptor {
-            label: None,
-            size: bytes,
-            mapped_at_creation: false,
-            usage: gpu::BufferUsages::VERTEX | gpu::BufferUsages::COPY_DST,
-        });
+        let data = Vec::new();
+        let instances = instance_buffer(&device, 1)?;
         let mut renderer = Self {
             window,
             gpu,
@@ -271,7 +265,7 @@ impl Renderer {
         );
     }
 
-    pub fn draw(&mut self, scene: &Scene, state: &[u64]) -> Result<()> {
+    pub fn draw(&mut self, scene: &Scene, state: &Frame) -> Result<()> {
         let Some(depth) = self.depth.as_ref() else {
             return Ok(());
         };
@@ -295,12 +289,33 @@ impl Renderer {
         let matrix = projection(&scene.camera, aspect).to_cols_array();
         self.queue
             .write_buffer(&self.camera, 0, bytemuck::cast_slice(&matrix));
-        for (instance, mesh) in self.data.iter_mut().zip(&scene.meshes) {
-            instance.position =
-                std::array::from_fn(|i| f64::from_bits(state[mesh.position + i]) as f32);
+        self.data.clear();
+        let drawable = || {
+            state
+                .live
+                .iter()
+                .filter_map(|body| Some((body, body.mesh.as_ref()?)))
+        };
+        for (body, mesh) in drawable() {
+            self.data.push(Instance {
+                scale: match mesh.shape {
+                    Shape::Box => [mesh.size[0], mesh.size[1], mesh.size[2]],
+                    Shape::Sphere => [mesh.size[0]; 3],
+                },
+                position: body
+                    .location(state)
+                    .context("missing transform")?
+                    .map(|v| v as f32),
+                color: mesh.color,
+            });
         }
-        self.queue
-            .write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.data));
+        let bytes = bytemuck::cast_slice(&self.data);
+        if bytes.len() as u64 > self.instances.size() {
+            self.instances = instance_buffer(&self.device, self.data.len())?;
+        }
+        if !bytes.is_empty() {
+            self.queue.write_buffer(&self.instances, 0, bytes);
+        }
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -334,7 +349,7 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_vertex_buffer(1, self.instances.slice(..));
             pass.set_index_buffer(self.indices.slice(..), gpu::IndexFormat::Uint32);
-            for (i, mesh) in scene.meshes.iter().enumerate() {
+            for (i, (_, mesh)) in drawable().enumerate() {
                 let range = match mesh.shape {
                     Shape::Box => 0..self.split,
                     Shape::Sphere => self.split..self.count,
