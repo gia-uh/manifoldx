@@ -60,3 +60,18 @@ X11 or Vulkan, exercise live publishing or change external settings.
 Before tagging, follow the [release procedure](../../know-how/releasing.md)
 for tag and environment protection, Trusted Publishing, a separate
 TestPyPI rehearsal and independent review of the actual release files.
+
+## Independent addendum for 355cc13
+
+I approve the final PR diff from `5995f57` through `355cc13`. Only
+`know-how/releasing.md` changed since `9b30186`. I compared the trees
+and confirmed that the implementation matches `cc3a2b3`. All five offline
+release tests passed. The constitutional findings and release evidence
+gaps above still apply.
+
+I verified that active GitHub ruleset `30284970` restricts creation,
+updates and deletion of `v*` tags to repository admins. The `pypi`
+environment accepts only `v*` tags and has no required reviewers.
+The maintainer authorizes the release before an admin pushes the tag.
+That push starts `release.yml` automatically. Preparation checks the
+exact version, release branch tip and approved review before publication.
