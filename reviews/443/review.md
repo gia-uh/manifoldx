@@ -51,3 +51,19 @@ through `Engine.run`. I verified those runs from artifacts, without
 repeating the GPU session. They cover Linux X11 and Vulkan only.
 The [candidate review](../v1.0.0rc1/review.md) identifies the binaries
 and details the platform and API limits.
+
+## Independent chapter review of 606c408
+
+I approve chapter 1. The first return connects the player's input to
+the 120 Hz native system, the same-step reaction and the queued Python
+report. The PDF and web listings follow that sequence. The explanation
+of independent rendering agrees with RC1. The engine is unchanged and
+I found no constitutional violation.
+
+The chapter passed `scriptorium tangle book/chapters/01-introduction.md -d examples --test`.
+The example matches the RC1 archive byte for byte. Six RC1 `Engine.step`
+replays of the web listings confirmed the table, the landing on motion
+step 103 and the minimum taps of 12 steps originally and 18 in the exercise.
+
+This closes the chapter deferral. I relied on the author's desktop run
+for GPU evidence. Manual laptop play remains unconfirmed.
