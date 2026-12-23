@@ -3,3 +3,12 @@ h1.part { break-before: auto; }
 .toc-entry[href="#part-building"] .toc-txt::before { content: "Part I · "; }
 .toc-entry[href="#part-understanding"] .toc-txt::before { content: "Part II · "; }
 h1#geometry-construction::before { font-size: 40pt; }
+@media print {
+  .toc-l1 { margin-top: 2.5mm; }
+  h2 { break-after: avoid; color: #113f53; font-size: 18pt; margin: 1.15em 0 .45em; }
+  h3 { break-after: avoid; color: #155365; font-size: 14pt; margin: 1em 0 .45em; }
+  h1 { color: #113f53; }
+  .codeblock { break-inside: avoid; }
+  strong { color: #104f61; }
+  p { orphans: 2; widows: 2; }
+}

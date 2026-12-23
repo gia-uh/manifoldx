@@ -2,7 +2,7 @@ theme: book
 css: book.css
 vars:
   title: "Building Interactive Virtual Worlds with ManifoldX"
-  subtitle: "Chapter 1 and book outline"
+  subtitle: "Chapter 1 · Chime Court and book outline"
 files:
   - title.md
   - contents.md
