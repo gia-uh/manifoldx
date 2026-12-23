@@ -33,8 +33,9 @@ jobs:
           echo "5e2e8d43382433d50f3072d9473b628f31a6ded5f992c29c9ec1010b9cc57af0  examples/keep_it_up.py" | sha256sum --check
           version=$(python3 .github/release.py version)
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          uv build --sdist --python 3.14
-          mkdir source
+          uv build --sdist --python 3.14 --out-dir sdist
+          mkdir source dist
+          mv sdist/*.tar.gz dist/
           tar -xzf dist/*.tar.gz -C source --strip-components=1
       - name: Build both x86-64 wheels from the sdist
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
