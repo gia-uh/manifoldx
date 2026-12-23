@@ -16,6 +16,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -p test_release.py -v
+      - run: bash tests/mirror.sh
       - run: cargo fmt --check
       - run: cargo test --release --locked
 
@@ -81,6 +82,8 @@ jobs:
             python="smoke-$abi/bin/python"
             uv pip install --python "$python" Pillow python-xlib
             timeout 60 "$python" -I "$GITHUB_WORKSPACE/tests/desktop.py" "$python" -I -u extracted/keep_it_up.py
+            mkdir -p "$GITHUB_WORKSPACE/screenshots/$abi"
+            mv initial.png bounce.png wall.png miss.png "$GITHUB_WORKSPACE/screenshots/$abi/"
           done
       - name: Dry run and review evidence
         run: |
@@ -95,5 +98,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: evidence-${{ github.run_attempt }}
-          path: candidate.json
+          path: |
+            candidate.json
+            screenshots/
           if-no-files-found: error

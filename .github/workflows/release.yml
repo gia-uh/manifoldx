@@ -97,6 +97,7 @@ jobs:
             fi
             PATH=/nonexistent "$python" -I -c 'import sys; from manifoldx import Engine, Entity, _native; assert sys._is_gil_enabled() == (sys.argv[1] == "3.14")' "$abi"
             PATH=/nonexistent "$python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_package.py -v
+            PATH=/nonexistent "$python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_runtime.py -k GameTests -v
           done
 
   mirror:
@@ -122,17 +123,22 @@ jobs:
           if ! gh release view "$tag" >/dev/null; then
             gh release create "$tag" --verify-tag --draft --generate-notes
           fi
-          assets=$(gh release view "$tag" --json assets)
-          for file in dist/*; do
-            name="${file##*/}"
-            existing=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<< "$assets")
-            if [[ -z "$existing" ]]; then
-              gh release upload "$tag" "$file"
-            else
+          release_assets() {
+            gh release view "$tag" --json assets | jq -c '[.assets[] | {name, digest}] | sort_by(.name)'
+          }
+          approved=$(
+            for file in dist/*; do
               sha=$(sha256sum "$file")
-              test "$existing" = "sha256:${sha%% *}"
-            fi
+              jq -n --arg name "${file##*/}" --arg digest "sha256:${sha%% *}" '{name:$name, digest:$digest}'
+            done | jq -sc 'sort_by(.name)'
+          )
+          existing=$(release_assets)
+          jq -e --argjson approved "$approved" '(. - $approved) == []' <<< "$existing"
+          pending=$(jq -r --argjson existing "$existing" '(. - $existing)[].name' <<< "$approved")
+          for name in $pending; do
+            gh release upload "$tag" "dist/$name"
           done
+          test "$(release_assets)" = "$approved"
           if [[ "$tag" == *rc* ]]; then
             gh release edit "$tag" --draft=false --prerelease --latest=false
           else
