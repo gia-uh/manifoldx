@@ -4,8 +4,8 @@ when: preparing, reviewing or resuming a Python release
 
 ## Before the first tag
 
-Protect creation, updates and deletion of version tags. Restrict the GitHub
-`pypi` environment to version tags and require maintainer approval. Verify
+Restrict creation, updates and deletion of `v*` tags to repository admins.
+Allow only those tags to deploy to the GitHub `pypi` environment. Verify
 the project's [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
 for this repository, workflow `release.yml`, environment `pypi`. Rehearse OIDC
 separately on TestPyPI with its own registration and environment. The workflow
@@ -28,10 +28,9 @@ uses have been checked and retirement is authorized.
    record, changing `approved` to `true` only on approval. The previous desktop
    archive review does not cover new wheels.
 4. Commit just that review directly on the tested commit. Push and wait for
-   green checks. The review identifies the parent build. After maintainer
-   authorization, push the exact `v<version>` tag at this branch tip.
-   Only this tag push starts publication. Check the environment request
-   against the reviewed commit before approval.
+   green checks. The review identifies the parent build. Once the maintainer
+   approves the release, a repository admin pushes the exact `v<version>` tag
+   at this branch tip. That push starts publication automatically.
 5. Confirm the PyPI hashes, both installed ABIs and the GitHub Release assets.
    Bring release changes back to main by PR.
 
