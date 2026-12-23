@@ -1,12 +1,14 @@
 # Hello, World! Keep It Up {#keep-it-up}
 
-Press **Space** and take your hands off the keyboard. A cyan ball falls to the right of an orange paddle. Less than a second later the game is over. Now serve again, tap the right arrow and let go. How little can you move and still save the ball?
+A computer game is a simulation of a world in which the player can intervene. The world may be a city inhabited by thousands of people or a court occupied by a ball and a paddle. In either case, the computer has to remember the state of the world, determine how it changes over time, and produce an image of it.
 
-You have one way to intervene, moving the paddle, and one goal, keeping the ball in play. Each return earns a point.
+In *Keep It Up*, the world consists of a ball, a paddle, and two walls. The player moves the paddle left and right to keep the ball in the air. Each return earns a point. A miss ends the rally.
 
-![The first return. The ball is already climbing and the paddle is still where it caught the ball.](keep-it-up.png)
+![A return in Keep It Up. The cyan ball is rising to the right of the orange paddle.](keep-it-up.png)
 
-For this first game, use the ManifoldX 1.0.0rc1 archive on Linux x86-64 with glibc 2.39 or later, X11 and a Vulkan driver. Open a terminal in the extracted folder containing `wheels/` and `keep_it_up.py`. With `uv` installed, run the following commands. The first command may download Python 3.14.
+The picture shows the ball just after a return. We will follow that point through the entire program, from the keystroke that moved the paddle to the line that printed the score.
+
+The six Python listings in this chapter form a single program, `keep_it_up.py`. The ManifoldX 1.0.0rc1 archive includes the program and the Python package for Linux x86-64 with glibc 2.39 or later. The game has been tested with X11 and Vulkan. With `uv` installed, these commands run in the extracted directory. They create a Python 3.14 environment, install the package, and start the game. The first command may download Python.
 
 ```bash
 uv venv --python 3.14 .venv
@@ -15,11 +17,15 @@ uv pip install --python .venv/bin/python --no-index \
 .venv/bin/python -I keep_it_up.py
 ```
 
-Keep the terminal visible for the score. Use the left and right arrows to move, press Space after a miss to play again, and close the window to quit. If you type along, put all six Python listings in one file, in order.
+Space serves the ball. The arrow keys move the paddle for as long as they are held down. After a miss, another press of Space starts a new rally. The score appears in the terminal.
 
-## Give the ball a memory
+## Representing a virtual world
 
-Freeze the game just after a return. A photograph tells you where the ball is. Can you tell whether it is rising or falling? Can you tell whether you have scored one point or ten? To resume the game we need to remember more than we can see.
+A photograph of a ball in flight records its position but tells us little about its velocity. Two balls at the same position, traveling in opposite directions, may be several meters apart a second later. To predict where either ball will be, a simulator must retain information that the photograph leaves out.
+
+The **state** of a simulation consists of the information needed to determine its future behavior given the rules of the simulation and the inputs it will receive. In our game, position and velocity suffice to describe the flight of the ball. To resume an interrupted game we must also know the position of the paddle, whether a rally is in progress, and the score.
+
+ManifoldX organizes this information by entity and component. An **entity** is an individual object in the simulated world. A **component** groups related properties of that object. The following declarations specify the components of a paddle and a ball.
 
 ```python {name=players}
 import manifoldx as mx
@@ -45,15 +51,15 @@ class Ball(mx.Entity):
     rally: Rally = Rally()
 ```
 
-An **entity** is one thing in our world. A **component** holds a piece of its state. Systems change that state. These three ideas give the *entity component system* (ECS) its name. In ManifoldX an entity starts empty. Both `Paddle` and `Ball` give their instances a `Transform` for position and a `Mesh` for shape and color. The paddle needs no stored velocity because the player chooses its motion afresh on every step.
+An entity in ManifoldX starts with no components. The declarations give both objects a `Transform`, which locates the object in space, and a `Mesh`, which describes its geometry and color. The ball also has a velocity. The paddle needs no memory of its previous motion because the keys held down at any given instant determine its speed and direction.
 
-The ball carries a velocity and a component of our own, `Rally`. Its two fields answer “Are we playing?” and “How many returns have we made?” We keep them on the ball because there is exactly one ball in this game. If two balls shared a score, where would you put it?
+ManifoldX supplies `Transform`, `Mesh`, and `Velocity`. The definition of `Rally` belongs to the game. The engine needs to know only that `playing` is a Boolean and `score` is an integer. The same type annotations that supply this information to the engine allow a Python editor to complete an expression such as `ball.rally.score`.
 
-The type annotations serve two readers. Your editor can tell you what follows `ball.rally.` and the engine can reserve space for a Boolean and an integer before play begins.
+There is only one ball, so it is convenient to keep the score on the ball. In a game with several balls in play at once, a separate entity could hold the score shared by all of them. Such an entity would have no need for a position or a shape.
 
-## Build the court
+## Scenes, geometry, and cameras
 
-Imagine standing behind the camera. Positive x points right, positive y points up, and the camera looks back toward the court from positive z. All the action takes place at z = 0. The scene is three-dimensional, but one horizontal distance will decide each point.
+A **scene** contains the objects that inhabit a world and the rules that govern them. A camera specifies a view of that world. The distinction allows a spectator in the stands and a player on the court to see the same game from different positions.
 
 ```python {name=court}
 # 2. Set up the court.
@@ -70,13 +76,17 @@ for side in (-1, 1):
     )
 ```
 
-`Engine` manages the window and runs the simulation. A **scene** groups the objects and rules of one world. Calling `spawn` adds an instance to that world. We keep references to the paddle and ball because we will move them. The walls can stay where we put them.
+The calls to `spawn` create four entities. We keep references to the paddle and the ball because the program will move them. The two walls remain in place throughout the game. Each wall needs only a position and a mesh, which we can supply directly to `spawn`.
 
-Look at the right wall. Its center is at x = 5.05 and its thickness is 0.1, so its inner face is at x = 5. The ball has radius 0.25. Its center must turn around at 4.75. The paddle is wider, so its center can only reach 4. These limits come from the shapes we chose. Drawing a wall alone would let the ball fly straight through it.
+The camera looks from (0, 3, 10) toward (0, 2, 0), a point slightly below it. From this vantage point, increasing x moves an object to the right and increasing y moves it up. The ball and the paddle have volume, but their centers remain in the plane z = 0. This observation reduces the problem of catching a ball in a three-dimensional scene to comparing two horizontal positions at the right instant.
 
-## Play one step at a time
+The walls illustrate a second distinction, between geometry and behavior. The right wall is a box of thickness 0.1 centered at x = 5.05. Its inner face lies at x = 5. A ball of radius 0.25 reaches that face when its center is at 4.75. The mesh supplies enough information to draw the wall. A rule for reversing the velocity of the ball will give the wall its familiar property of being solid.
 
-A **system** is a rule that runs on a schedule. Our only system, `play`, runs 120 times per simulated second. The engine supplies a context with the keyboard state and the length of this step, `ctx.dt`. At our chosen frequency that is 1/120 of a second.
+## Simulating motion
+
+The simulator calculates the position of the ball at successive instants. The interval between them is the **time step**, 1/120 of a second in this game.
+
+A **system** is a procedure that updates the world. The combination of entities, components, and systems gives this design its name, the *entity component system* (ECS). Our periodic system, `play`, receives the time step in `ctx.dt` and the keyboard state in `ctx.input`.
 
 ```python {name=serve}
 # 3. Read input and move the ball 120 times per second.
@@ -97,9 +107,9 @@ def play(ctx: mx.Context):
         return
 ```
 
-Notice where the `return` sits. While the game is idle, each step either waits or sets up a serve. Even the step that accepts Space ends here. The ball starts falling on the following step. Holding Space through a miss cannot start another game because `just_pressed` needs a fresh press.
+A serve depends on the instant Space goes down. Holding it through a miss cannot start another rally. The `return` ends the serve step with the ball still at its initial height.
 
-The next lines continue inside `play`. While the rally is live, holding an arrow moves the paddle. The axis gives −1 for left, 1 for right and 0 when neither is held. Multiplying by `ctx.dt` converts five units per second into the distance to move now.
+The paddle responds to the duration of a keystroke. In the rest of `play`, the axis gives −1 for Left, 1 for Right, and 0 for neither. At five units per second the paddle moves 5/120 of a unit per step. The function `clamp` keeps it inside the court.
 
 ```python {name=move}
     dx = ctx.input.axis("Left", "Right")
@@ -121,13 +131,13 @@ The next lines continue inside `play`. While the rally is live, holding an arrow
         ctx.emit(Landing(hit=abs(offset) <= HALF_WIDTH + RADIUS))
 ```
 
-First we update the vertical velocity, then we use that new velocity to move the ball. A system can read its own changes immediately. At a wall we keep the center inside the court with `clamp` and reverse the horizontal velocity.
+Gravity changes the vertical velocity by −9.81 times the length of the step. The next line uses the updated velocity to calculate the displacement. This order of calculation is known as *semi-implicit Euler integration*. It relies on a property of ManifoldX systems that we will use again when keeping score. A system sees its own changes as soon as it makes them.
 
-The paddle is 0.3 units thick and centered at y = 0. Its top is at 0.15, so the bottom of the ball reaches it when the center falls to 0.40. We check only on the way down. At that height we give the player the benefit of a graze. If the two shapes overlap horizontally, the return counts. This forgiving rule uses the sum of the half-width and the radius, 1.25, instead of computing the exact contact with a corner.
+The ball reverses its horizontal velocity at a wall. Its vertical motion brings it back to the paddle. The top of the paddle is at y = 0.15, so the bottom of the ball reaches that height when its center descends to 0.40. At the first step that reaches or crosses this height, the game counts even a glancing blow as a return. The horizontal distance between centers may be as large as the half-width of the paddle plus the radius of the ball, or 1.25 units. This is a deliberately generous approximation to contact at a corner.
 
-**How short can that first tap be?** The first landing comes on motion step 103, about 0.86 seconds after the serve. By then the ball has traveled 2 × 103 / 120 ≈ 1.717 units to the right. To save it, the paddle must move at least 1.717 − 1.25 ≈ 0.467 units. Each step to the right buys 5 / 120 units. Eleven steps fall just short. Twelve are enough.
+The first descent lasts 103 steps, about 0.86 seconds. By then the ball has traveled 2 × 103 / 120 ≈ 1.717 units to the right. The paddle must therefore travel at least 1.717 − 1.25 ≈ 0.467 units. Eleven steps of motion fall just short. Twelve suffice.
 
-Here is one actual return, with Right held for the first 17 motion steps. The paddle stops at x = 0.708. Watch what happens to the vertical velocity between the last two rows.
+The following measurements come from a game in which the right arrow was held for the first 17 steps of motion. The paddle came to rest at x = 0.708. Between the last two rows the ball reverses direction and the player earns a point.
 
 | Step | Ball x | Ball y | Vertical velocity | Score |
 | --- | --- | --- | --- | --- |
@@ -135,11 +145,13 @@ Here is one actual return, with Right held for the first 17 motion steps. The pa
 | 102 | 1.700 | 0.421 | −8.339 | 0 |
 | 103 | 1.717 | 0.400 | +8.000 | 1 |
 
-## Turn a landing into a point
+At step 102 the ball is moving down at more than eight units per second. In the next 1/120 of a second it should fall about 0.07 units, taking its center well below 0.40. Yet the table puts it exactly at 0.40 and moving up. The table records the state at the end of each step. Two calculations took place in the last one.
 
-Where did the upward velocity of 8 come from? There is no instruction in `play` that launches the ball. Look at its last line.
+## Events and interaction
 
-An **event** records something that happened. Every time the ball reaches paddle height, `play` sends a `Landing` with a single answer, hit or miss. The annotation on the first argument of `resolve` tells ManifoldX which event should wake it up.
+The last line of `play` announces that the ball has reached the height of the paddle and records whether the two overlap. A statement about something that has happened in the simulated world is called an **event**. In this case the event is a `Landing`, and a single bit of information distinguishes a hit from a miss.
+
+The first calculation, in `play`, puts the center at about 0.35 and detects the overlap. The second determines the consequences of the landing. In a different game a successful catch might bring the ball to rest. In ours it sends the ball back into the air. A **reaction** associates a rule with an event. The annotation `event: Landing` identifies the event that activates `resolve`.
 
 ```python {name=resolve}
 # 4. Handle each landing and report the score.
@@ -158,7 +170,7 @@ def resolve(event: Landing, ctx: mx.Context):
     ctx.emit(Result(score=ball.rally.score, hit=event.hit))
 ```
 
-A **reaction** runs in the same simulation step as the event that triggered it. The engine applies the movement from `play` first. On a hit, `resolve` puts the ball exactly at contact height, launches it upward and adds a point. On a miss, `playing` becomes false and the next step waits for Space. Either way, the outgoing `Result` carries the score as it stands after that decision.
+The engine applies the changes made by `play` before it runs `resolve` in the same step. A hit places the ball at contact height, gives it an upward velocity of eight units per second, and adds a point. A miss leaves `playing` false. In either case the reaction emits a `Result` containing the score after the decision. A third function reports that result to the player.
 
 ```python {name=report}
 # Python gets a copy of the result later. The simulation keeps running.
@@ -173,23 +185,25 @@ print("Space to serve. Left and right arrows to move.")
 engine.run(scene)
 ```
 
-**Who runs the loop?** Look at the last line, `engine.run(scene)`. Until then Python has been building the scene and registering functions. At startup ManifoldX checks the instructions in `play` and `resolve`. A compiler called Cranelift translates them into machine code for your CPU. This is called just-in-time compilation because it happens when you start the game. These functions use a supported subset of Python. The Rust engine schedules them without calling the Python interpreter on each step.
+**The division of labor.** A simulation and a report about it have different demands on time. The direction of the ball on the next step depends on the outcome of the collision. It is of no consequence to the flight of the ball whether the terminal has finished printing the score.
 
-Follow the first point. The engine runs `play`, applies its changes, runs `resolve` for the landing and makes the completed state available to the renderer. The renderer draws the latest complete state whenever it can present another frame. A screen refreshing 60 times a second can show a game that advances 120 times a second.
+ManifoldX exploits this difference. Python builds the scene and registers the three functions. When `engine.run(scene)` starts the game, ManifoldX analyzes the bodies of `play` and `resolve`. These functions use a subset of Python that the engine can translate into a sequence of typed operations. A compiler called Cranelift turns those operations into machine instructions for the CPU. This is *just-in-time compilation*. The programmer writes the rules in Python, and the engine, written in Rust, schedules and executes the compiled rules.
 
-Meanwhile, `report` runs in ordinary Python. It receives a copy of the result through a queue. The ball can already be in the air by the time the terminal prints `Score: 1`. A slow terminal cannot hold the ball down.
+The renderer works independently. It takes the latest complete state of the world and uses the graphics processor to draw the view from the camera. A display refreshing 60 times a second can show a simulation that advances 120 times a second. If a calculation takes longer than usual, the renderer can draw the previous state again.
 
-You can now read the three decorators as a description of the loop.
+The function `report` runs in the Python interpreter. It receives a copy of each result through a queue. By the time the terminal prints `Score: 1`, the ball may already be well on its way back up.
 
-| Function | What starts it? | Where does it run? |
+| Function | What activates it | Where it runs |
 | --- | --- | --- |
 | `play` | Each 1/120 second of simulation | Native code on the CPU |
-| `resolve` | A `Landing` in this step | Native code on the CPU |
+| `resolve` | A `Landing` in the current step | Native code on the CPU |
 | `report` | A queued `Result` | Python interpreter |
 
-**Try changing one rule.** In a copy of the file, change the hit test from `abs(offset) <= HALF_WIDTH + RADIUS` to `abs(offset) <= HALF_WIDTH`. Leave the graphics alone. Predict how many steps to the right the first save now requires, then play. The court looks identical. Which rule feels fairer when the edge of the ball brushes the paddle?
+**A small experiment.** A stricter version of *Keep It Up* requires the center of the ball to be over the paddle. The only change to the program is the replacement of `abs(offset) <= HALF_WIDTH + RADIUS` by `abs(offset) <= HALF_WIDTH`.
 
-**Check your prediction.** With the stricter rule, the paddle has to cover about 0.717 units. It takes 18 steps. The very same 17-step tap that earned a point in our table now loses the game. Six extra steps amount to just 50 milliseconds of movement.
+The paddle must now cover about 0.717 units on the first descent. At five units per second, the shortest successful move takes 18 steps. The extra six steps amount to 50 milliseconds of movement. The court looks exactly as it did before, and the very same 17-step move recorded in the table now loses the game.
+
+The entire program occupies 98 lines of Python. Behind those lines are a compiler, a scheduler, and a graphics processor. Much of this book is devoted to understanding how they work together and what kinds of worlds we can build with them.
 
 ```python {export=keep_it_up.py echo=false}
 <<players>>
