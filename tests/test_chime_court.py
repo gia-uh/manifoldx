@@ -97,6 +97,34 @@ class CourtTests(unittest.TestCase):
         self.assertAlmostEqual(self.position.x, 5.8)
         self.assertEqual(tuple(self.velocity), (-5, 6, 0))
 
+    def test_simultaneous_rail_and_catch(self):
+        self.step("Enter")
+        for ticks, keys in [
+            (80, ("Right",)),
+            (40, ()),
+            (5, ("Right",)),
+            (155, ()),
+            (89, ("Left",)),
+            (311, ()),
+            (297, ("Right",)),
+        ]:
+            for _ in range(ticks):
+                self.step(*keys)
+        self.scene.drain_tones()
+        self.step("Right")  # Tick 978 enters both faces.
+        self.assertAlmostEqual(self.position.x, 5.8)
+        self.assertAlmostEqual(self.position.y, 0.35)
+        self.assertAlmostEqual(self.velocity.x, -4)
+        self.assertEqual(self.velocity.y, 6)
+        self.step("Right")
+        self.assertLess(self.position.x, 5.8)
+        self.assertEqual(self.scene.drain_tones(), [(220, 0.06)])
+        for _ in range(400):
+            self.step()
+            self.assertLessEqual(abs(self.position.x), 5.8 + 1e-10)
+            self.assertLessEqual(self.position.y, 7.8 + 1e-10)
+        self.assertTrue(self.game.score > 6 or self.game.lives < 3)
+
     def test_margin_misses_only_in_strict_mode(self):
         self.step("Tab")
         self.step("Space")

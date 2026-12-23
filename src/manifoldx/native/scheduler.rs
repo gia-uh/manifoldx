@@ -186,6 +186,7 @@ impl Scheduler<'_> {
         // Use the same movement for every selector, but run each reaction
         // against the committed prefix. A prior reaction may retire either ID.
         let after = self.state.clone();
+        let mut bounces = Vec::new();
         for (decl, code) in self.plan.reactions.iter().zip(self.reactions) {
             let Some([first, other]) = decl.contact else {
                 continue;
@@ -202,7 +203,25 @@ impl Scheduler<'_> {
                     if self.state.find(a.id).is_none() || self.state.find(b.id).is_none() {
                         continue;
                     }
-                    let batch = code.invoke(&self.state, input, &hit.payload())?;
+                    let mut batch = code.invoke(&self.state, input, &hit.payload())?;
+                    if batch.bounced {
+                        let velocity = a.velocity.context("bounce requires a velocity")?;
+                        for (axis, normal) in hit.normal.into_iter().enumerate() {
+                            if normal != 0. {
+                                bounces.push((velocity + axis, normal));
+                            }
+                        }
+                    }
+                    // A simultaneous contact can redirect motion into a face
+                    // already resolved this tick. Reflect only the incoming
+                    // component, without invoking either reaction twice.
+                    for (slot, value) in &mut batch.writes {
+                        for &(lane, normal) in &bounces {
+                            if *slot == lane && f64::from_bits(*value) * normal < 0. {
+                                *value = (-f64::from_bits(*value)).to_bits();
+                            }
+                        }
+                    }
                     self.apply(batch, events)?;
                 }
             }

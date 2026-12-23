@@ -94,6 +94,27 @@ class ContactTests(unittest.TestCase):
         self.assertEqual(state.count, 1)
         self.assertEqual(tuple(state.normal), (1, 0, 0))
 
+    def test_two_faces_preserve_bounce_during_redirection(self):
+        state = self.state
+        mover, _ = self.move((1.5, 1.5, 0), (-0.5, -0.5, 0))
+        self.scene.spawn(Target(mx.Transform((0, 1, 0))))
+        self.scene.spawn(Target(mx.Transform((1, 0, 0))))
+
+        @self.scene.reaction
+        def redirect(hit: mx.Contact[Mover, Target], ctx: mx.Context):
+            state.count += 1
+            if hit.normal.x > 0:
+                hit.bounce()
+            else:
+                mover.speed.x = -2
+                mover.speed.y = 3
+
+        self.step()
+        self.assertEqual(tuple(mover.speed), (2, 3, 0))
+        self.step()
+        self.assertEqual(tuple(mover.transform.position), (3, 4, 0))
+        self.assertEqual(state.count, 2)
+
     def test_tied_corner(self):
         state = self.state
         mover, _ = self.move((1.5, 1.5, 0), (-0.5, -0.5, 0))

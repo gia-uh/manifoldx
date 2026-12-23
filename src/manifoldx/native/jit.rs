@@ -24,6 +24,7 @@ enum Effect {
     Access(usize),
     Tone,
     DestroyOther,
+    Bounce,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,6 +35,7 @@ pub struct Tone {
 
 #[derive(Default)]
 pub struct Batch {
+    pub bounced: bool,
     pub widgets: Vec<crate::ui::Item>,
     pub consumed: Vec<usize>,
     pub tones: Vec<Tone>,
@@ -88,6 +90,7 @@ impl Code {
                     let values = &frame[pos + 1..pos + 1 + kinds.len()];
                     batch.widgets.push(widget.item(kinds, values, state));
                 }
+                Effect::Bounce => batch.bounced = true,
                 Effect::DestroyOther => {
                     batch.destroyed.insert(event[5] as usize);
                 }
@@ -505,6 +508,7 @@ impl Builder<'_, '_> {
                 }
                 Statement::Bounce => {
                     self.bounce()?;
+                    self.effect(Effect::Bounce, 0)?;
                     false
                 }
                 Statement::DestroyOther => {
