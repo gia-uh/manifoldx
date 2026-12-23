@@ -138,6 +138,7 @@ def exercise(d, game, replay):
 
 
 def main():
+    script = Path(sys.argv[1]) if len(sys.argv) > 1 else GAME
     with (
         TemporaryDirectory() as home,
         subprocess.Popen(
@@ -163,7 +164,7 @@ def main():
             d = display.Display(env["DISPLAY"])
             for replay in (False, True):
                 with subprocess.Popen(
-                    [sys.executable, "-I", str(GAME)], env=env
+                    [sys.executable, "-I", str(script)], env=env
                 ) as game:
                     try:
                         exercise(d, game, replay)

@@ -118,6 +118,45 @@ class CourtTests(unittest.TestCase):
         self.step()
         self.assertEqual(tuple(self.position), (1, 3.35, 0))
 
+    def test_aim_inside_paddle_in_both_modes(self):
+        for strict in (False, True):
+            if strict:
+                self.step("Tab")
+                self.step("Space")
+                self.step("Tab")
+            self.assertEqual(self.game.strict, strict)
+            self.step("Enter")
+            for held, speed in ((62, 4.5), (80, 0)):
+                self.served()
+                for tick in range(120):
+                    self.step(*(("Right",) if tick < held else ()))
+                self.assertAlmostEqual(self.paddle.x, held * 0.05)
+                self.assertAlmostEqual(self.velocity.x, speed)
+                self.assertEqual(self.velocity.y, 6)
+                self.assertEqual(self.scene.drain_tones(), [(220, 0.06)])
+                self.step("Escape")
+                self.step("Tab")
+                if held == 80:
+                    self.step()
+                    self.step("Tab")
+                self.step("Space")
+            self.assertEqual(self.focused(), ["Play"])
+
+    def test_first_brick_stays_gone_after_a_miss(self):
+        self.step("Enter")
+        for tick in range(120):
+            self.step(*(("Right",) if tick < 80 else ()))
+        for _ in range(220):
+            self.step("Left")
+            if self.game.phase == self.names["SERVING"]:
+                break
+        self.assertEqual(self.game.phase, self.names["SERVING"])
+        self.assertEqual(self.scene.drain_tones(), [(220, 0.06), (360, 0.12)])
+        self.step()
+        self.assertEqual(self.game.phase, self.names["PLAYING"])
+        self.assertEqual((self.game.lives, self.game.score), (2, 1))
+        self.assertEqual(tuple(self.position), (1, 3.35, 0))
+
     def test_no_input_loss_then_play_again(self):
         self.step("Enter")
         for lives in (2, 1, 0):
