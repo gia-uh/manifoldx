@@ -17,6 +17,14 @@ uv pip install --python .venv/bin/python --no-index \
 .venv/bin/python -I keep_it_up.py
 ```
 
+Once this candidate is published on PyPI, you can instead install it in a fresh Python 3.14 environment on Linux x86-64 with glibc 2.28 or later.
+
+```bash
+python -m pip install --only-binary=:all: "manifold-gfx==1.0.0rc1"
+```
+
+The package provides the engine. Download `examples/keep_it_up.py` separately from the matching source tag and run `python -I keep_it_up.py` in its directory.
+
 Space serves the ball. The arrow keys move the paddle for as long as they are held down. After a miss, another press of Space starts a new rally. The score appears in the terminal.
 
 ## Representing a virtual world
