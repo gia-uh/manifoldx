@@ -1,8 +1,8 @@
 theme: book
 css: book.css
 vars:
-  title: "Building Interactive Virtual Worlds with Manifoldx"
-  subtitle: "Chapter prospectus"
+  title: "Building Interactive Virtual Worlds with ManifoldX"
+  subtitle: "Chapter 1 and book outline"
 files:
   - title.md
   - contents.md
