@@ -81,6 +81,7 @@ struct Entity {
     kind: Option<usize>,
     position: Option<usize>,
     velocity: Option<usize>,
+    collider: Option<[f64; 3]>,
     components: Vec<Record>,
 }
 #[derive(Deserialize)]
@@ -102,7 +103,8 @@ pub struct System {
 }
 #[derive(Deserialize)]
 pub struct Reaction {
-    pub event: usize,
+    pub event: Option<usize>,
+    pub contact: Option<[usize; 2]>,
     pub body: Vec<Statement>,
 }
 
@@ -123,6 +125,12 @@ pub enum Statement {
     },
     Destroy {
         kind: usize,
+    },
+    Bounce,
+    DestroyOther,
+    Tone {
+        hz: Expr,
+        seconds: Expr,
     },
     Emit {
         event: usize,
@@ -178,6 +186,7 @@ impl Layout {
 }
 pub struct Schema {
     pub type_count: usize,
+    pub initial: Arc<Vec<Body>>,
     pub templates: HashMap<usize, Body>,
     pub state: Layout,
     pub events: Vec<Layout>,
@@ -245,11 +254,19 @@ impl Plan {
             })
             .collect();
         for r in &self.reactions {
-            ensure!(r.event < self.events.len(), "invalid reaction event");
+            match (r.event, r.contact) {
+                (Some(e), None) => ensure!(e < self.events.len(), "invalid reaction event"),
+                (None, Some(pair)) => ensure!(
+                    pair.iter().all(|&k| k < self.type_count),
+                    "invalid contact types"
+                ),
+                _ => bail!("expected one reaction selector"),
+            }
         }
         Ok((
             Schema {
                 type_count: self.type_count,
+                initial: frame.live.clone(),
                 templates,
                 state,
                 events,
@@ -294,6 +311,7 @@ pub struct Body {
     pub kind: Option<usize>,
     pub position: Option<usize>,
     pub velocity: Option<usize>,
+    pub collider: Option<[f64; 3]>,
     pub mesh: Option<Mesh>,
     pub values: Option<Vec<u64>>,
 }
@@ -350,7 +368,14 @@ impl Entity {
             ensure!(slot >= start, "component belongs to another entity");
             layout.check(slot, Kind::Vec3)?;
         }
+        if let Some(size) = self.collider {
+            ensure!(
+                self.position.is_some() && size.iter().all(|v| v.is_finite() && *v > 0.),
+                "invalid box collider"
+            );
+        }
         let body = Body {
+            collider: self.collider,
             id,
             kind: self.kind,
             position: self.position,

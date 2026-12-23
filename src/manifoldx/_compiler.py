@@ -4,9 +4,9 @@ import ast
 import inspect
 import textwrap
 from types import ModuleType
-from typing import NoReturn
+from typing import NoReturn, get_origin
 
-from ._model import Event, Vector3
+from ._model import Contact, Event, Vector3
 from ._native import clamp
 from ._scene import encode, schema
 
@@ -49,10 +49,11 @@ class Compiler:
         self.event_id = event_id
         self.code = fn.__code__
         self.ctx = self.code.co_varnames[self.code.co_argcount - 1]
+        self.contact = get_origin(event_type) is Contact
         self.event = None
         if event_type is not None:
             self.event = self.code.co_varnames[0]
-            self.fields = schema(event_type)
+            self.fields = [] if self.contact else schema(event_type)
         self.locals = {}
         self.assigned = set()
 
@@ -145,6 +146,8 @@ class Compiler:
             if names == (self.ctx, "dt"):
                 return expr("dt", "float")
             if self.event and len(names) == 2 and names[0] == self.event:
+                if self.contact and names[1] == "normal":
+                    return expr("normal", "vec3")
                 for i, field in enumerate(self.fields):
                     if names[1] == field["name"]:
                         return expr("event", field["type"], field=i)
@@ -363,6 +366,31 @@ class Compiler:
             body.extend(statements)
         return body
 
+    def command(self, call):
+        target = path(call.func)
+        if target == (self.ctx, "emit"):
+            return self.emit(call)
+        if target == (self.ctx, "spawn"):
+            return self.spawn(call)
+        if target == (self.ctx, "tone"):
+            args = {
+                kw.arg: self.convert(kw.value, self.read(kw.value), "float")
+                for kw in call.keywords
+            }
+            if call.args or args.keys() != {"hz", "seconds"}:
+                self.fail(call, "expected tone(hz=..., seconds=...)")
+            return {"op": "tone", **args}
+        if self.contact and not call.keywords:
+            if target == (self.event, "bounce") and not call.args:
+                return {"op": "bounce"}
+            if (
+                target == (self.ctx, "destroy")
+                and len(call.args) == 1
+                and path(call.args[0]) == (self.event, "other")
+            ):
+                return {"op": "destroyother"}
+        self.fail(call, "unsupported statement Expr")
+
     def block(self, nodes):
         body = []
         exits = False
@@ -388,18 +416,8 @@ class Compiler:
             elif isinstance(node, ast.Return) and not node.value:
                 exits = True
                 stmt = {"op": "return"}
-            elif (
-                isinstance(node, ast.Expr)
-                and isinstance(node.value, ast.Call)
-                and path(node.value.func) == (self.ctx, "emit")
-            ):
-                stmt = self.emit(node.value)
-            elif (
-                isinstance(node, ast.Expr)
-                and isinstance(node.value, ast.Call)
-                and path(node.value.func) == (self.ctx, "spawn")
-            ):
-                stmt = self.spawn(node.value)
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                stmt = self.command(node.value)
             elif isinstance(node, ast.Pass):
                 continue
             else:

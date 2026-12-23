@@ -1,3 +1,4 @@
+mod contact;
 mod display;
 mod jit;
 mod plan;

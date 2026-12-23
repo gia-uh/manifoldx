@@ -1,6 +1,8 @@
 from ._model import (
     Camera,
+    Collider,
     Component,
+    Contact,
     Context,
     Entity,
     Event,
@@ -17,7 +19,9 @@ from ._scene import Engine, Scene
 
 __all__ = [
     "Camera",
+    "Collider",
     "Component",
+    "Contact",
     "Context",
     "Engine",
     "Entity",

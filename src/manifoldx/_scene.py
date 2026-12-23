@@ -10,12 +10,14 @@ from dataclasses import fields
 from functools import wraps
 from math import isfinite
 from queue import SimpleQueue
-from typing import Concatenate, get_type_hints, overload
+from typing import Concatenate, get_args, get_origin, get_type_hints, overload
 
 from . import _native
 from ._model import (
     Camera,
+    Collider,
     Component,
+    Contact,
     Context,
     Entity,
     Event,
@@ -220,10 +222,20 @@ class Scene:
     def _listener(self, fn, count):
         hints, loc = signature(fn, count)
         cls = hints[0]
+        if count == 2:
+            if hints[1] is not Context:
+                raise TypeError(f"{loc}: expected a Context parameter")
+            if get_origin(cls) is Contact:
+                for t in get_args(cls):
+                    if (
+                        not isinstance(t, type)
+                        or not issubclass(t, Entity)
+                        or t is Entity
+                    ):
+                        raise TypeError(f"{loc}: expected two Entity subclasses")
+                return cls
         if not isinstance(cls, type) or not issubclass(cls, Event) or cls is Event:
             raise TypeError(f"{loc}: expected an Event subclass annotation")
-        if count == 2 and hints[1] is not Context:
-            raise TypeError(f"{loc}: expected a Context parameter")
         self._event_id(cls)
         return cls
 
@@ -272,6 +284,11 @@ class Scene:
             else:
                 setattr(obj, name, next(lanes))
 
+    def drain_tones(self) -> list[tuple[float, float]]:
+        """Consume pending (Hz, seconds) pairs in commit order during stepping."""
+        with self._lock:
+            return self._runtime.drain_tones() if self._runtime else []
+
     def close(self) -> None:
         with self._lock:
             self._stop.set()
@@ -293,10 +310,13 @@ class Scene:
             {"frequency": freq, "after": deps, "body": body(fn)}
             for fn, freq, deps in self._systems
         ]
-        reactions = [
-            {"event": self._event_id(cls), "body": body(fn, cls)}
-            for cls, fn in self._reactions
-        ]
+        reactions = []
+        for cls, fn in self._reactions:
+            if get_origin(cls) is Contact:
+                selector = {"contact": [layout.type_id(t) for t in get_args(cls)]}
+            else:
+                selector = {"event": self._event_id(cls)}
+            reactions.append({**selector, "body": body(fn, cls)})
         camera = self.camera
         return {
             "version": 1,
@@ -353,11 +373,16 @@ class Layout:
     def entity(self, index, entity, components):
         paths = {}
         self.register(entity, paths)
-        mesh = position = velocity = None
+        mesh = position = velocity = collider = None
         records = []
         for name, obj in components.items():
             if getattr(entity, name) is not obj:
                 raise ValueError(f"replaced component {name} after spawn")
+            if isinstance(obj, Collider):
+                if collider is not None:
+                    raise ValueError("multiple colliders on one entity")
+                collider = obj
+                continue
             if isinstance(obj, Mesh):
                 if mesh is not None:
                     raise ValueError("multiple meshes on one entity")
@@ -400,7 +425,20 @@ class Layout:
                     "color": list(mesh.color),
                 }
             )
+        size = None
+        if collider is not None:
+            if position is None:
+                raise ValueError("collider requires a transform")
+            shape = collider.shape
+            if shape is None:
+                if mesh is None:
+                    raise ValueError("Collider.from_mesh requires a mesh")
+                shape = mesh.shape
+            if shape.kind != "box":
+                raise ValueError("expected a box collider")
+            size = shape.size
         return {
+            "collider": size,
             "components": records,
             "kind": self.type_id(type(entity)) if type(entity) is not Entity else None,
             "position": position,

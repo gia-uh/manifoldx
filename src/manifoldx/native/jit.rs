@@ -20,10 +20,19 @@ enum Effect {
     Spawn(usize),
     Destroy(usize),
     Access(usize),
+    Tone,
+    DestroyOther,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tone {
+    pub hz: f64,
+    pub seconds: f64,
 }
 
 #[derive(Default)]
 pub struct Batch {
+    pub tones: Vec<Tone>,
     pub spawns: Vec<(usize, [u64; 3])>,
     pub destroyed: HashSet<usize>,
     pub writes: Vec<(usize, u64)>,
@@ -70,6 +79,18 @@ impl Code {
                 continue;
             }
             match *effect {
+                Effect::DestroyOther => {
+                    batch.destroyed.insert(event[5] as usize);
+                }
+                Effect::Tone => {
+                    let hz = f64::from_bits(frame[pos + 1]);
+                    let seconds = f64::from_bits(frame[pos + 2]);
+                    ensure!(
+                        hz.is_finite() && hz > 0. && seconds.is_finite() && seconds > 0.,
+                        "invalid tone"
+                    );
+                    batch.tones.push(Tone { hz, seconds });
+                }
                 Effect::Access(id) => {
                     ensure!(
                         state.live.binary_search_by_key(&id, |b| b.id).is_ok(),
@@ -119,6 +140,7 @@ struct Builder<'a, 'b> {
     base: Value,
     schema: &'b Schema,
     event: Option<usize>,
+    contact: Option<[usize; 2]>,
     words: usize,
     outputs: Vec<(usize, usize, usize)>,
     effects: Vec<(usize, Effect)>,
@@ -206,6 +228,7 @@ impl Builder<'_, '_> {
                 ensure!(kind == t, "wrong local type");
                 self.load(pos, t)
             }
+            "normal" if t == Vec3 && self.contact.is_some() => self.load(dt + 1 + 2 * keys, Vec3),
             "event" => {
                 let layout = &self.schema.events[self.event.context("no incoming event")?];
                 let &(pos, kind) = layout
@@ -354,6 +377,52 @@ impl Builder<'_, '_> {
             _ => bail!("unsupported binary operation {op}"),
         })
     }
+    // Keep every address constant, including for a type with several
+    // instances. Only the matching ID writes to its private state lanes.
+    fn bounce(&mut self) -> Result<()> {
+        let [kind, _] = self.contact.context("bounce requires a contact")?;
+        ensure!(
+            !self.schema.templates.contains_key(&kind),
+            "bounce requires a setup entity"
+        );
+        let lanes = self.schema.state.lanes.len();
+        let payload = 2 * lanes + 1 + 2 * self.schema.keys;
+        let normal = self.load(payload, Vec3)?;
+        let face = self.load(payload + 3, Float)?;
+        let first = self.load(payload + 4, Int)?[0];
+        let zero = self.b.ins().f64const(0.);
+        for body in self
+            .schema
+            .initial
+            .iter()
+            .filter(|b| b.kind == Some(kind) && b.collider.is_some())
+        {
+            let position = body.position.context("bounce requires a transform")?;
+            let velocity = body.velocity.context("bounce requires a velocity")?;
+            let matches = self.b.ins().icmp_imm(IntCC::Equal, first, body.id as i64);
+            for (i, &n) in normal.iter().enumerate() {
+                let active = self.b.ins().fcmp(FloatCC::NotEqual, n, zero);
+                let selected = self.b.ins().band(matches, active);
+                let update = self.b.create_block();
+                let next = self.b.create_block();
+                self.b.ins().brif(selected, update, &[], next, &[]);
+                self.b.switch_to_block(update);
+                self.store(position + i, &face)?;
+                self.flag(lanes + position + i)?;
+                let v = self.load(velocity + i, Float)?[0];
+                let speed = self.b.ins().fmul(v, n);
+                let incoming = self.b.ins().fcmp(FloatCC::LessThan, speed, zero);
+                let reflected = self.b.ins().fneg(v);
+                let result = self.b.ins().select(incoming, reflected, v);
+                self.store(velocity + i, &[result])?;
+                self.flag(lanes + velocity + i)?;
+                self.b.ins().jump(next, &[]);
+                self.b.switch_to_block(next);
+            }
+        }
+        Ok(())
+    }
+
     // True if every path returned. Only definitely assigned locals survive a join.
     fn block(&mut self, body: &[Statement]) -> Result<bool> {
         for (i, s) in body.iter().enumerate() {
@@ -393,6 +462,22 @@ impl Builder<'_, '_> {
                 Statement::Destroy { kind } => {
                     ensure!(*kind < self.schema.type_count, "unknown query type");
                     self.effect(Effect::Destroy(*kind), 0)?;
+                    false
+                }
+                Statement::Bounce => {
+                    self.bounce()?;
+                    false
+                }
+                Statement::DestroyOther => {
+                    ensure!(self.contact.is_some(), "destroy other requires a contact");
+                    self.effect(Effect::DestroyOther, 0)?;
+                    false
+                }
+                Statement::Tone { hz, seconds } => {
+                    let hz = self.typed(hz, Float)?[0];
+                    let seconds = self.typed(seconds, Float)?[0];
+                    let pos = self.effect(Effect::Tone, 2)?;
+                    self.store(pos, &[hz, seconds])?;
                     false
                 }
                 Statement::Emit { event, args } => {
@@ -460,6 +545,7 @@ fn compile(
     module: &mut JITModule,
     schema: &Schema,
     event: Option<usize>,
+    contact: Option<[usize; 2]>,
     body: &[Statement],
 ) -> Result<Code> {
     let mut ctx = module.make_context();
@@ -475,12 +561,15 @@ fn compile(
     let base = b.block_params(entry)[0];
     let lanes = schema.state.lanes.len();
     let keys = schema.keys;
-    let payload = event.map_or(0, |i| schema.events[i].lanes.len());
+    let payload = event.map_or(if contact.is_some() { 6 } else { 0 }, |i| {
+        schema.events[i].lanes.len()
+    });
     let mut gen_fn = Builder {
         b,
         base,
         schema,
         event,
+        contact,
         words: 2 * lanes + 1 + 2 * keys + payload,
         outputs: vec![],
         effects: vec![],
@@ -533,12 +622,12 @@ pub fn execute<T>(
         let systems = plan
             .systems
             .iter()
-            .map(|s| compile(&mut module, schema, None, &s.body))
+            .map(|s| compile(&mut module, schema, None, None, &s.body))
             .collect::<Result<Vec<_>>>()?;
         let reactions = plan
             .reactions
             .iter()
-            .map(|r| compile(&mut module, schema, Some(r.event), &r.body))
+            .map(|r| compile(&mut module, schema, r.event, r.contact, &r.body))
             .collect::<Result<Vec<_>>>()?;
         crate::scheduler::with_workers(plan, schema, &systems, &reactions, state, ports, run)
     })();

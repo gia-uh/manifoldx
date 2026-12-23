@@ -1,5 +1,6 @@
 use crate::{
-    jit::{Batch, Code, Input},
+    contact,
+    jit::{Batch, Code, Input, Tone},
     plan::{Frame, Plan, Schema},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -9,6 +10,7 @@ use std::{collections::VecDeque, sync::Arc, thread};
 pub type Event = (usize, Vec<u64>);
 
 pub struct Ports {
+    pub tones: Sender<Tone>,
     pub pending: Receiver<Event>,
     pub deferred: Sender<Event>,
 }
@@ -152,7 +154,48 @@ impl Scheduler<'_> {
                 state.next_id = next;
             }
         }
+        // The device can disconnect without stopping the simulation.
+        for tone in batch.tones {
+            let _ = self.ports.tones.send(tone);
+        }
         events.extend(batch.events);
+        Ok(())
+    }
+
+    pub fn replace_audio(&mut self, tx: Sender<Tone>) -> Sender<Tone> {
+        std::mem::replace(&mut self.ports.tones, tx)
+    }
+
+    fn contacts(
+        &mut self,
+        before: &Frame,
+        input: &Input,
+        events: &mut VecDeque<Event>,
+    ) -> Result<()> {
+        // Use the same movement for every selector, but run each reaction
+        // against the committed prefix. A prior reaction may retire either ID.
+        let after = self.state.clone();
+        for (decl, code) in self.plan.reactions.iter().zip(self.reactions) {
+            let Some([first, other]) = decl.contact else {
+                continue;
+            };
+            for a in before.live.iter().filter(|b| b.kind == Some(first)) {
+                for b in before
+                    .live
+                    .iter()
+                    .filter(|b| b.kind == Some(other) && b.id != a.id)
+                {
+                    let Some(hit) = contact::entry(before, &after, a, b) else {
+                        continue;
+                    };
+                    if self.state.find(a.id).is_none() || self.state.find(b.id).is_none() {
+                        continue;
+                    }
+                    let batch = code.invoke(&self.state, input, &hit.payload())?;
+                    self.apply(batch, events)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -163,7 +206,7 @@ impl Scheduler<'_> {
             count += 1;
             ensure!(count <= 65536, "event chain limit exceeded");
             for (decl, code) in self.plan.reactions.iter().zip(self.reactions) {
-                if decl.event == id {
+                if decl.event == Some(id) {
                     let batch = code.invoke(&self.state, input, &payload)?;
                     self.apply(batch, &mut events)?;
                 }
@@ -291,7 +334,11 @@ impl Scheduler<'_> {
         {
             let inv = self.groups[index].0.pop_front().unwrap();
             let mut events = VecDeque::new();
+            let before = self.state.clone();
             self.apply(inv.result.unwrap()?, &mut events)?;
+            if !Arc::ptr_eq(&before, &self.state) {
+                self.contacts(&before, &inv.input, &mut events)?;
+            }
             self.react(events, &inv.input)?;
             self.clocks[inv.id].busy = false;
             self.dispatch()?;
@@ -364,7 +411,17 @@ mod tests {
         let (schema, state) = plan.validate()?;
         let (_, pending) = unbounded();
         let (deferred, _) = unbounded();
-        crate::jit::execute(&plan, &schema, state, Ports { pending, deferred }, run)
+        crate::jit::execute(
+            &plan,
+            &schema,
+            state,
+            Ports {
+                pending,
+                deferred,
+                tones: unbounded().0,
+            },
+            run,
+        )
     }
 
     #[test]
@@ -393,10 +450,37 @@ mod tests {
     }
 
     #[test]
+    fn audio_port_delivers_committed_commands_once() -> Result<()> {
+        exercise([1, 1], |s| {
+            let (tx, rx) = unbounded();
+            let consumer = thread::spawn(move || rx.into_iter().collect::<Vec<_>>());
+            let replay = s.replace_audio(tx);
+            let mut events = VecDeque::new();
+            for hz in [220., 360., 220.] {
+                s.apply(
+                    Batch {
+                        tones: vec![Tone { hz, seconds: 0.1 }],
+                        ..Batch::default()
+                    },
+                    &mut events,
+                )?;
+            }
+            s.replace_audio(replay);
+            let notes = consumer.join().unwrap();
+            assert_eq!(
+                notes.iter().map(|t| t.hz).collect::<Vec<_>>(),
+                [220., 360., 220.]
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn invalid_handle_rejects_all_commands() -> Result<()> {
         exercise([1, 1], |s| {
             let initial = s.state.clone();
             let batch = Batch {
+                tones: vec![],
                 writes: vec![(0, 7)],
                 destroyed: [1, initial.next_id].into(),
                 spawns: vec![(0, [0; 3])],
