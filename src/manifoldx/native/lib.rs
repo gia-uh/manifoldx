@@ -5,6 +5,7 @@ mod plan;
 mod renderer;
 mod runtime;
 mod scheduler;
+mod ui;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 

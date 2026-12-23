@@ -23,6 +23,7 @@ from ._model import (
     Event,
     Mesh,
     Transform,
+    UIContext,
     Vector3,
     Velocity,
 )
@@ -151,6 +152,7 @@ class Scene:
         self.name = name
         self.camera: Camera | None = None
         self._entities = []
+        self._ui = None
         self._systems = []
         self._reactions = []
         self._events = []
@@ -183,6 +185,27 @@ class Scene:
                 setattr(entity, name, obj)
         self._entities.append((entity, components))
         return entity
+
+    def ui(self, *, resolution: tuple[int, int]):
+        if len(resolution) != 2 or any(
+            type(n) is not int or n <= 0 for n in resolution
+        ):
+            raise ValueError("expected positive integer UI dimensions")
+
+        def register[F: Callable[[UIContext], None]](fn: F) -> F:
+            return self._register_ui(fn, resolution)
+
+        return register
+
+    @_declaration
+    def _register_ui[F: Callable](self, fn: F, resolution: tuple[int, int]) -> F:
+        hints, loc = signature(fn, 1)
+        if hints != [UIContext]:
+            raise TypeError(f"{loc}: expected a UIContext parameter")
+        if self._ui is not None:
+            raise ValueError(f"{loc}: duplicate UI declaration")
+        self._ui = (fn, resolution)
+        return fn
 
     def system(self, *, frequency: float, after: tuple[Callable, ...] = ()):
         def register[F: Callable](fn: F) -> F:
@@ -317,9 +340,17 @@ class Scene:
             else:
                 selector = {"event": self._event_id(cls)}
             reactions.append({**selector, "body": body(fn, cls)})
+        interface = None
+        if self._ui:
+            from ._ui_compiler import UICompiler
+
+            fn, resolution = self._ui
+            compiler = UICompiler(fn, layout, keys, self._event_id, None)
+            interface = {"resolution": resolution, "body": compiler.compile()}
         camera = self.camera
         return {
             "version": 1,
+            "ui": interface,
             "entities": entities,
             "templates": list(layout.templates.values()),
             "type_count": len(layout.types),

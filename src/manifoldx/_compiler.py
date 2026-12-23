@@ -391,10 +391,18 @@ class Compiler:
                 return {"op": "destroyother"}
         self.fail(call, "unsupported statement Expr")
 
+    def group(self, node) -> tuple[list, bool]:
+        self.fail(node, "unsupported statement With")
+
     def block(self, nodes):
         body = []
         exits = False
         for node in nodes:
+            if isinstance(node, ast.With):
+                statements, returned = self.group(node)
+                body.extend(statements)
+                exits |= returned
+                continue
             if isinstance(node, ast.For):
                 body.extend(self.loop(node))
                 continue

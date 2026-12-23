@@ -92,7 +92,7 @@ struct Instance {
 }
 
 pub struct Renderer {
-    window: Arc<Window>,
+    pub(super) window: Arc<Window>,
     gpu: gpu::Instance,
     device: gpu::Device,
     queue: gpu::Queue,

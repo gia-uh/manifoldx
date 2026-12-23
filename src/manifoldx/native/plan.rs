@@ -56,7 +56,14 @@ pub struct Mesh {
 }
 
 #[derive(Deserialize)]
+pub struct Interface {
+    pub resolution: [u32; 2],
+    pub body: Vec<Statement>,
+}
+
+#[derive(Deserialize)]
 pub struct Plan {
+    pub ui: Option<Interface>,
     pub camera: Option<Camera>,
     #[serde(default)]
     pub meshes: Vec<Mesh>,
@@ -111,6 +118,9 @@ pub struct Reaction {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Statement {
+    Widget {
+        value: Expr,
+    },
     Let {
         id: usize,
         value: Expr,
@@ -300,6 +310,7 @@ impl Mesh {
 /// slots so removing one never invalidates another body's addresses.
 #[derive(Clone, Default)]
 pub struct Frame {
+    pub ui: crate::ui::Layer,
     pub lanes: Vec<u64>,
     pub live: Arc<Vec<Body>>,
     pub next_id: usize,

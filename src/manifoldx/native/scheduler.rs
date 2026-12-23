@@ -2,6 +2,7 @@ use crate::{
     contact,
     jit::{Batch, Code, Input, Tone},
     plan::{Frame, Plan, Schema},
+    ui,
 };
 use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -48,6 +49,11 @@ pub struct Scheduler<'a> {
     clocks: Vec<Clock>,
     groups: Vec<Group>,
     held: Vec<u64>,
+    raw: Vec<u64>,
+    edges: Vec<u64>,
+    captured: Vec<bool>,
+    interface: Option<Code>,
+    interaction: ui::Interaction,
     pub state: Arc<Frame>,
 }
 
@@ -97,6 +103,11 @@ pub fn with_workers<T>(
             done,
             clocks,
             groups: vec![],
+            raw: held.clone(),
+            edges: held.clone(),
+            captured: vec![false; held.len()],
+            interface: None,
+            interaction: ui::Interaction::default(),
             held,
             state: Arc::new(state),
         })
@@ -220,20 +231,107 @@ impl Scheduler<'_> {
         self.held.len()
     }
 
-    pub fn clear_input(&mut self) {
+    pub fn install_ui(&mut self, interface: Option<Code>) -> Result<()> {
+        self.interface = interface;
+        self.redraw()
+    }
+
+    fn redraw(&mut self) -> Result<()> {
+        if let (Some(code), Some(spec)) = (&self.interface, &self.plan.ui) {
+            // The paint pass has no action or key edges. Discard all commands.
+            let input = Input {
+                dt: 0.,
+                held: self.raw.clone(),
+                pressed: vec![0; self.raw.len()],
+            };
+            let batch = code.invoke(&self.state, &input, &[0])?;
+            let layer = self.interaction.layout(spec.resolution, &batch.widgets);
+            if layer.modal().is_some() {
+                for i in 0..self.raw.len() {
+                    self.consume(i);
+                }
+            }
+            if self.state.ui != layer {
+                Arc::make_mut(&mut self.state).ui = layer;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pointer(&mut self, event: ui::Pointer) {
+        self.interaction.pointer(&self.state.ui, event);
+    }
+
+    pub fn clear_input(&mut self) -> Result<()> {
+        self.raw.fill(0);
         self.held.fill(0);
+        self.edges.fill(0);
+        self.captured.fill(false);
+        self.interaction.reset();
         for clock in &mut self.clocks {
             clock.pressed.fill(0);
         }
+        self.redraw()
     }
 
-    pub fn input(&mut self, held: Vec<u64>, edges: &[u64]) {
-        for clock in &mut self.clocks {
-            for (i, p) in clock.pressed.iter_mut().enumerate() {
-                *p |= edges[i] | (held[i] & !self.held[i]);
+    pub fn input(&mut self, held: Vec<u64>) {
+        for (i, &down) in held.iter().enumerate() {
+            if down == 0 {
+                self.captured[i] = false;
+            } else if self.raw[i] == 0 {
+                if self.interface.is_some()
+                    && self.interaction.key(&self.state.ui, &self.plan.keys[i])
+                {
+                    self.consume(i);
+                    self.captured[i] = true;
+                } else {
+                    self.edges[i] = 1;
+                }
             }
         }
-        self.held = held;
+        self.raw = held;
+    }
+
+    fn consume(&mut self, i: usize) {
+        self.captured[i] = self.raw[i] != 0;
+        self.held[i] = 0;
+        self.edges[i] = 0;
+        for clock in &mut self.clocks {
+            clock.pressed[i] = 0;
+        }
+    }
+
+    fn route_input(&mut self) -> Result<Batch> {
+        self.held.clone_from(&self.raw);
+        let mut batch = Batch::default();
+        if let Some(code) = &self.interface {
+            let action = self.interaction.action.take();
+            let input = Input {
+                dt: 0.,
+                held: self.raw.clone(),
+                pressed: self.edges.clone(),
+            };
+            batch = code.invoke(&self.state, &input, &[action.unwrap_or(0) as u64])?;
+            batch
+                .writes
+                .extend(batch.widgets.iter().filter_map(|item| item.edit(action)));
+            for &key in &batch.consumed {
+                self.consume(key);
+            }
+        }
+        let modal = self.state.ui.modal().is_some();
+        for i in 0..self.raw.len() {
+            if modal || self.captured[i] {
+                self.consume(i);
+            }
+        }
+        for clock in &mut self.clocks {
+            for (p, edge) in clock.pressed.iter_mut().zip(&self.edges) {
+                *p |= edge;
+            }
+        }
+        self.edges.fill(0);
+        Ok(batch)
     }
 
     fn deadline(&self, id: usize) -> f64 {
@@ -248,6 +346,7 @@ impl Scheduler<'_> {
     }
 
     fn schedule(&mut self, deadline: f64) -> Result<()> {
+        let batch = self.route_input()?;
         let mut group = VecDeque::new();
         for (id, system) in self.plan.systems.iter().enumerate() {
             if self.clocks[id].busy || self.deadline(id) != deadline {
@@ -268,16 +367,15 @@ impl Scheduler<'_> {
                 result: None,
             });
         }
-        let pending = self
+        let mut pending = self
             .ports
             .pending
             .try_iter()
             .take(self.ports.pending.len())
             .collect::<VecDeque<_>>();
+        self.apply(batch, &mut pending)?;
         if let Some(first) = group.front() {
             self.react(pending, &first.input)?;
-            self.groups.push(Group(group));
-            self.dispatch()?;
         } else {
             self.react(
                 pending,
@@ -287,6 +385,19 @@ impl Scheduler<'_> {
                     pressed: vec![0; self.held.len()],
                 },
             )?;
+        }
+        self.redraw()?;
+        if !group.is_empty() {
+            // A reaction can open a modal at this very deadline.
+            if self.state.ui.modal().is_some() {
+                for inv in &mut group {
+                    let input = Arc::get_mut(&mut inv.input).unwrap();
+                    input.held.fill(0);
+                    input.pressed.fill(0);
+                }
+            }
+            self.groups.push(Group(group));
+            self.dispatch()?;
         }
         Ok(())
     }
@@ -346,7 +457,7 @@ impl Scheduler<'_> {
         if self.groups[index].0.is_empty() {
             self.groups.remove(index);
         }
-        Ok(())
+        self.redraw()
     }
 
     // One deterministic replay step covers exactly one distinct deadline.
@@ -357,7 +468,7 @@ impl Scheduler<'_> {
             .iter()
             .map(|k| held.contains(k) as u64)
             .collect();
-        self.input(keys, &vec![0; self.held.len()]);
+        self.input(keys);
         self.schedule(self.next())?;
         while !self.groups.is_empty() {
             self.complete(self.done.recv()?)?;
@@ -485,6 +596,7 @@ mod tests {
                 destroyed: [1, initial.next_id].into(),
                 spawns: vec![(0, [0; 3])],
                 events: vec![(0, vec![])],
+                ..Default::default()
             };
             let mut events = VecDeque::new();
             assert!(s.apply(batch, &mut events).is_err());
@@ -535,5 +647,77 @@ mod tests {
             assert_eq!(s.state.lanes[0], 1);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use crate::ui::Pointer::*;
+    use serde_json::json;
+
+    #[test]
+    fn click_capture_resize_reset_and_short_tap() -> Result<()> {
+        let control = json!({"op":"widget","type":"bool","id":1,"value":{
+            "kind":"Button","parts":["Tap"],"group":0,"anchor":"center",
+            "gap":0,"padding":0,"modal":false,"autofocus":true
+        }});
+        let plan: Plan = serde_json::from_value(json!({
+            "version":1,"systems":[],"keys":["Enter"],"entities":[],"reactions":[],
+            "events":[{"fields":[]}],
+            "ui":{"resolution":[400,300],"body":[{"op":"if","test":control,
+                "then":[{"op":"emit","event":0,"args":[]}],"otherwise":[]}]}
+        }))?;
+        let (schema, state) = plan.validate()?;
+        let (deferred, events) = unbounded();
+        crate::jit::execute(
+            &plan,
+            &schema,
+            state,
+            Ports {
+                pending: unbounded().1,
+                deferred,
+                tones: unbounded().0,
+            },
+            |s| {
+                let center = Some([500., 300.]);
+                s.pointer(Resize([1000, 600]));
+                s.pointer(Move(center));
+                s.pointer(Button(true));
+                s.step(&[])?;
+                assert!(s.state.ui.draws[0].pressed);
+                s.step(&[])?;
+                assert!(events.is_empty());
+                s.pointer(Button(false));
+                s.step(&[])?;
+                s.step(&[])?;
+                assert_eq!(events.try_iter().count(), 1);
+
+                // The right edge is exclusive. Release elsewhere and focus loss cancel capture.
+                for x in [612., 0.] {
+                    s.pointer(Move(center));
+                    s.pointer(Button(true));
+                    s.pointer(Move(Some([x, 300.])));
+                    s.pointer(Button(false));
+                    s.step(&[])?;
+                }
+                s.pointer(Move(center));
+                s.pointer(Button(true));
+                s.clear_input()?;
+                s.pointer(Move(center));
+                s.pointer(Button(false));
+                s.step(&[])?;
+                assert!(events.is_empty());
+                s.input(vec![1]);
+                s.input(vec![0]);
+                s.step(&[])?;
+                assert_eq!(events.try_iter().count(), 1);
+                s.input(vec![1]);
+                s.clear_input()?;
+                s.step(&[])?;
+                assert!(events.is_empty());
+                Ok(())
+            },
+        )
     }
 }

@@ -17,6 +17,8 @@ use cranelift_module::Module;
 use std::collections::{HashMap, HashSet};
 
 enum Effect {
+    Widget(std::sync::Arc<crate::ui::Widget>, Vec<Kind>),
+    Consume(usize),
     Spawn(usize),
     Destroy(usize),
     Access(usize),
@@ -32,6 +34,8 @@ pub struct Tone {
 
 #[derive(Default)]
 pub struct Batch {
+    pub widgets: Vec<crate::ui::Item>,
+    pub consumed: Vec<usize>,
     pub tones: Vec<Tone>,
     pub spawns: Vec<(usize, [u64; 3])>,
     pub destroyed: HashSet<usize>,
@@ -79,6 +83,11 @@ impl Code {
                 continue;
             }
             match *effect {
+                Effect::Consume(key) => batch.consumed.push(key),
+                Effect::Widget(ref widget, ref kinds) => {
+                    let values = &frame[pos + 1..pos + 1 + kinds.len()];
+                    batch.widgets.push(widget.item(kinds, values, state));
+                }
                 Effect::DestroyOther => {
                     batch.destroyed.insert(event[5] as usize);
                 }
@@ -136,6 +145,7 @@ fn literal(e: &Expr) -> Option<f64> {
 }
 
 struct Builder<'a, 'b> {
+    ui: bool,
     b: FunctionBuilder<'a>,
     base: Value,
     schema: &'b Schema,
@@ -190,6 +200,27 @@ impl Builder<'_, '_> {
         let dt = self.schema.state.lanes.len() * 2;
         let keys = self.schema.keys;
         match op {
+            "widget" | "activated" if self.ui && t == Bool => {
+                let id = e.id.context("missing control id")?;
+                ensure!(id > 0, "invalid control id");
+                if op == "widget" {
+                    let spec = crate::ui::Widget::new(id, e, self.schema)?;
+                    if let Some(slot) = spec.binding {
+                        self.effect(Effect::Access(self.schema.state.owners[slot]), 0)?;
+                    }
+                    let mut values = vec![];
+                    for field in &e.args {
+                        ensure!(field.r#type != Vec3, "expected scalar label field");
+                        values.push(self.expr(field)?[0]);
+                    }
+                    let kinds = e.args.iter().map(|a| a.r#type).collect();
+                    let pos = self.effect(Effect::Widget(spec.into(), kinds), values.len())?;
+                    self.store(pos, &values)?;
+                }
+                let active = self.load(dt + 1 + 2 * keys, Int)?[0];
+                let hit = self.b.ins().icmp_imm(IntCC::Equal, active, id as i64);
+                Ok(vec![self.b.ins().uextend(I64, hit)])
+            }
             "const" => {
                 let bits = t.bits(&e.value)?;
                 Ok(vec![if t == Float {
@@ -242,6 +273,9 @@ impl Builder<'_, '_> {
             "held" | "pressed" if t == Bool => {
                 let key = e.key.context("missing key")?;
                 ensure!(key < keys, "invalid key");
+                if self.ui {
+                    self.effect(Effect::Consume(key), 0)?;
+                }
                 self.load(dt + 1 + if op == "pressed" { keys } else { 0 } + key, t)
             }
             "vec3" | "clamp" => {
@@ -427,6 +461,11 @@ impl Builder<'_, '_> {
     fn block(&mut self, body: &[Statement]) -> Result<bool> {
         for (i, s) in body.iter().enumerate() {
             let exits = match s {
+                Statement::Widget { value } => {
+                    ensure!(self.ui && value.op == "widget", "expected UI widget");
+                    self.typed(value, Bool)?;
+                    false
+                }
                 Statement::Let { id, value } => {
                     let v = self.expr(value)?;
                     let (pos, t) = *self.locals.entry(*id).or_insert_with(|| {
@@ -546,6 +585,7 @@ fn compile(
     schema: &Schema,
     event: Option<usize>,
     contact: Option<[usize; 2]>,
+    ui: bool,
     body: &[Statement],
 ) -> Result<Code> {
     let mut ctx = module.make_context();
@@ -561,10 +601,16 @@ fn compile(
     let base = b.block_params(entry)[0];
     let lanes = schema.state.lanes.len();
     let keys = schema.keys;
-    let payload = event.map_or(if contact.is_some() { 6 } else { 0 }, |i| {
-        schema.events[i].lanes.len()
-    });
+    let payload = event.map_or(
+        if contact.is_some() {
+            6
+        } else {
+            usize::from(ui)
+        },
+        |i| schema.events[i].lanes.len(),
+    );
     let mut gen_fn = Builder {
+        ui,
         b,
         base,
         schema,
@@ -622,14 +668,25 @@ pub fn execute<T>(
         let systems = plan
             .systems
             .iter()
-            .map(|s| compile(&mut module, schema, None, None, &s.body))
+            .map(|s| compile(&mut module, schema, None, None, false, &s.body))
             .collect::<Result<Vec<_>>>()?;
         let reactions = plan
             .reactions
             .iter()
-            .map(|r| compile(&mut module, schema, r.event, r.contact, &r.body))
+            .map(|r| compile(&mut module, schema, r.event, r.contact, false, &r.body))
             .collect::<Result<Vec<_>>>()?;
-        crate::scheduler::with_workers(plan, schema, &systems, &reactions, state, ports, run)
+        let interface = plan
+            .ui
+            .as_ref()
+            .map(|u| {
+                ensure!(!u.resolution.contains(&0), "invalid UI resolution");
+                compile(&mut module, schema, None, None, true, &u.body)
+            })
+            .transpose()?;
+        crate::scheduler::with_workers(plan, schema, &systems, &reactions, state, ports, |s| {
+            s.install_ui(interface)?;
+            run(s)
+        })
     })();
     // SAFETY: all Code instances are private to the closure above and gone.
     unsafe { module.free_memory() };

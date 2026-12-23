@@ -85,6 +85,7 @@ impl Runtime {
                         tones,
                     },
                     |scheduler| {
+                        latest.store(scheduler.state.clone());
                         started.send(Ok(()))?;
                         for (command, reply) in requests {
                             let outcome = command(scheduler);
@@ -174,6 +175,10 @@ impl Runtime {
                 .map_err(stopped)?
                 .map_err(stopped)
         })
+    }
+
+    fn ui_snapshot(&self) -> PyResult<String> {
+        serde_json::to_string(&self.state.load().ui).map_err(invalid)
     }
 
     fn drain_tones(&self) -> Vec<(f64, f64)> {
