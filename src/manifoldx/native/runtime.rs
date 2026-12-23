@@ -144,11 +144,12 @@ impl Runtime {
             let (tx, rx) = unbounded();
             let state = self.state.clone();
             let (audio, notes) = unbounded();
+            let (shutdown, stop) = bounded(0);
             // The desktop sink owns this receiver until the simulation
             // restores the replay port. In silent mode, drain without playback.
             let consumer = thread::Builder::new()
                 .name("audio".into())
-                .spawn(move || for _tone in notes {})
+                .spawn(move || crate::audio::play(notes, stop))
                 .map_err(stopped)?;
             let reply = self.submit(Box::new(move |s| {
                 let replay = s.replace_audio(audio);
@@ -161,6 +162,7 @@ impl Runtime {
                 .scene
                 .run(title, width, height, tx, &reply, &self.state);
             let stopped_result = reply.recv().map_err(stopped)?;
+            drop(shutdown);
             consumer
                 .join()
                 .map_err(|_| stopped("audio consumer failed"))?;

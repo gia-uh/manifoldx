@@ -26,3 +26,7 @@ glam = "0.30"
 pollster = "0.4"
 wgpu = "29"
 winit = { version = "0.30", features = ["serde"] }
+egui = { version = "0.34", default-features = false }
+egui-wgpu = { version = "0.34", default-features = false }
+epaint_default_fonts = "0.34"
+miniaudio = { package = "om-fork-miniaudio", version = "0.12.2", default-features = false }

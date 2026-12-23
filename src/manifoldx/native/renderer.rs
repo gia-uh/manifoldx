@@ -108,6 +108,7 @@ pub struct Renderer {
     count: u32,
     instances: gpu::Buffer,
     data: Vec<Instance>,
+    overlay: crate::overlay::Overlay,
 }
 
 fn instance_buffer(device: &gpu::Device, len: usize) -> Result<gpu::Buffer> {
@@ -209,6 +210,7 @@ impl Renderer {
         let data = Vec::new();
         let instances = instance_buffer(&device, 1)?;
         let mut renderer = Self {
+            overlay: crate::overlay::Overlay::new(&device, config.format),
             window,
             gpu,
             device,
@@ -286,7 +288,18 @@ impl Renderer {
             Validation => bail!("invalid presentation surface"),
         };
         let aspect = self.config.width as f32 / self.config.height as f32;
-        let matrix = projection(&scene.camera, aspect).to_cols_array();
+        let size = [self.config.width, self.config.height];
+        let mut matrix = projection(&scene.camera, aspect);
+        // Keep the same world framing as the logical canvas, even in portrait.
+        let [w, h] = state.ui.resolution;
+        if w > 0 && h > 0 {
+            let (scale, _) = state.ui.viewport(size);
+            // Reserve a 5% border on each side for edge controls. Keep it
+            // across modal transitions so opening a panel never moves the world.
+            let fit = 0.9 * scale * h as f32 / size[1] as f32;
+            matrix = Mat4::from_scale(Vec3::new(fit, fit, 1.)) * matrix;
+        }
+        let matrix = matrix.to_cols_array();
         self.queue
             .write_buffer(&self.camera, 0, bytemuck::cast_slice(&matrix));
         self.data.clear();
@@ -357,6 +370,14 @@ impl Renderer {
                 pass.draw_indexed(range, 0, i as u32..i as u32 + 1);
             }
         }
+        self.overlay.draw(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view,
+            size,
+            &state.ui,
+        );
         self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         frame.present();
