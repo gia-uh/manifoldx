@@ -29,9 +29,16 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
-      - name: Check the agreed example and extract the source distribution
+      - name: Recover the agreed game and check both examples
         run: |
           echo "5e2e8d43382433d50f3072d9473b628f31a6ded5f992c29c9ec1010b9cc57af0  examples/keep_it_up.py" | sha256sum --check
+          echo "4e8cf8b00371be17e6d1701d8e123e8edfa7b3fb250de3cdb15e40dfcc8c8b15  examples/chime_court.py" | sha256sum --check
+          uv venv --python 3.14 "$RUNNER_TEMP/book"
+          uv pip install --python "$RUNNER_TEMP/book/bin/python" 'scriptorium[pdf] @ git+https://github.com/gia-uh/scriptorium.git@feeed4beeef4f886b4d942a3bbb4a4429418f921'
+          "$RUNNER_TEMP/book/bin/scriptorium" tangle book/chapters/01-introduction.md -d "$RUNNER_TEMP/extracted"
+          cmp examples/chime_court.py "$RUNNER_TEMP/extracted/chime_court.py"
+      - name: Extract the source distribution
+        run: |
           version=$(python3 .github/release.py version)
           echo "VERSION=$version" >> "$GITHUB_ENV"
           uv build --sdist --python 3.14 --out-dir sdist
@@ -59,8 +66,8 @@ jobs:
             uv pip install --python "$python" --no-index --only-binary :all: --find-links "$GITHUB_WORKSPACE/dist" "manifold-gfx==$VERSION"
             PATH=/nonexistent "$python" -I -c 'import sys, manifoldx; assert sys._is_gil_enabled() == (sys.argv[1] == "3.14")' "$abi"
             PATH=/nonexistent "$python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
+            uvx pyright@1.1.414 --pythonpath "$python" extracted/chime_court.py "$GITHUB_WORKSPACE/examples/keep_it_up.py" "$GITHUB_WORKSPACE/tests/check_types.py"
           done
-          uvx pyright@1.1.414 --pythonpath smoke-3.14/bin/python "$GITHUB_WORKSPACE/examples/keep_it_up.py" "$GITHUB_WORKSPACE/tests/check_types.py"
       - name: Desktop and book
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
         env:
@@ -69,21 +76,30 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb mesa-vulkan-drivers libpango-1.0-0 libpangoft2-1.0-0
-          uv tool install --python 3.14 'git+https://github.com/gia-uh/scriptorium.git@d26532ba59f404c97069655e04cd3aa3cbfe6872'
-          book="$(uv tool dir --bin)/scriptorium"
-          "$book" tangle book/chapters/01-introduction.md -d "$RUNNER_TEMP/extracted"
-          cmp examples/keep_it_up.py "$RUNNER_TEMP/extracted/keep_it_up.py"
           rm book/building-interactive-virtual-worlds.pdf
-          "$book" render book/scriptorium.yaml --no-execute
+          "$RUNNER_TEMP/book/bin/scriptorium" render book/scriptorium.yaml --no-execute
           test -s book/building-interactive-virtual-worlds.pdf
-          test -s book/site/index.html
+          grep -q 'href="chime-court.html"' book/site/index.html
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          site = Path("book/site")
+          images = re.findall(r'<img src="([^"]+)"', (site / "chime-court.html").read_text())
+          assert [(site / src).read_bytes() for src in images] == [
+              Path(f"book/{name}.svg").read_bytes() for name in ("court", "margin", "hud", "flow")
+          ]
+          PY
           cd "$RUNNER_TEMP"
           for abi in 3.14 3.14t; do
             python="smoke-$abi/bin/python"
             uv pip install --python "$python" Pillow python-xlib
-            timeout 60 "$python" -I "$GITHUB_WORKSPACE/tests/desktop.py" "$python" -I -u extracted/keep_it_up.py
             mkdir -p "$GITHUB_WORKSPACE/screenshots/$abi"
-            mv initial.png bounce.png wall.png miss.png "$GITHUB_WORKSPACE/screenshots/$abi/"
+            (
+              cd "$GITHUB_WORKSPACE/screenshots/$abi"
+              export HOME="$(mktemp -d)"
+              timeout 60 "$RUNNER_TEMP/$python" -I "$GITHUB_WORKSPACE/tests/desktop.py"
+              timeout 60 "$RUNNER_TEMP/$python" "$GITHUB_WORKSPACE/tests/court_desktop.py" "$RUNNER_TEMP/extracted/chime_court.py"
+            )
           done
       - name: Dry run and review evidence
         run: |
@@ -101,4 +117,6 @@ jobs:
           path: |
             candidate.json
             screenshots/
+            book/building-interactive-virtual-worlds.pdf
+            book/site/
           if-no-files-found: error

@@ -1,5 +1,6 @@
 """Scene data and the signatures available inside compiled functions."""
 
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from math import isfinite
@@ -15,6 +16,9 @@ class _Record:
             if name in vars(cls):
                 value = vars(cls)[name]
                 setattr(cls, name, field(default_factory=lambda v=value: deepcopy(v)))
+        cls._generated_init = "__init__" not in vars(cls) and not hasattr(
+            cls, "__post_init__"
+        )
         dataclass(cls, eq=False)
         cls._types = get_type_hints(cls)
 
@@ -112,6 +116,31 @@ class Mesh(Component):
         self.color = color
 
 
+class Collider(Component):
+    """An axis-aligned box centered on the owning transform."""
+
+    shape: _Shape | None
+
+    def __init__(self, shape: _Shape):
+        self.shape = shape
+
+    @classmethod
+    def from_mesh(cls) -> Collider:
+        instance = cls.__new__(cls)
+        instance.shape = None
+        return instance
+
+
+class Contact[A: Entity, B: Entity](Protocol):
+    """An entering contact with a normal pointing from B toward A."""
+
+    @property
+    def other(self) -> B: ...
+    @property
+    def normal(self) -> Vector3: ...
+    def bounce(self) -> None: ...
+
+
 @dataclass(frozen=True)
 class Camera:
     position: _Point
@@ -127,6 +156,16 @@ class Input(Protocol):
 class Context(Protocol):
     @property
     def dt(self) -> float: ...
+    @property
+    def input(self) -> Input: ...
+    def emit(self, event: Event) -> None: ...
+    def query[T: Entity](self, cls: type[T]) -> Iterable[T]: ...
+    def destroy(self, entity: Entity) -> None: ...
+    def spawn(self, entity: Entity, *, position: Vector3) -> None: ...
+    def tone(self, *, hz: float, seconds: float) -> None: ...
+
+
+class UIContext(Protocol):
     @property
     def input(self) -> Input: ...
     def emit(self, event: Event) -> None: ...

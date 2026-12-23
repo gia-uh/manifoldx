@@ -10,17 +10,20 @@ from dataclasses import fields
 from functools import wraps
 from math import isfinite
 from queue import SimpleQueue
-from typing import Concatenate, get_type_hints, overload
+from typing import Concatenate, get_args, get_origin, get_type_hints, overload
 
 from . import _native
 from ._model import (
     Camera,
+    Collider,
     Component,
+    Contact,
     Context,
     Entity,
     Event,
     Mesh,
     Transform,
+    UIContext,
     Vector3,
     Velocity,
 )
@@ -134,11 +137,22 @@ def _dispatch(reference, runtime, stop):
             queue.put(None)
 
 
+def components_of(entity):
+    components = {}
+    for f in fields(entity):
+        obj = getattr(entity, f.name)
+        if not isinstance(obj, Component) or type(obj) is not entity._types[f.name]:
+            raise TypeError(f"expected declared component for {f.name}")
+        components[f.name] = obj
+    return components
+
+
 class Scene:
     def __init__(self, name: str):
         self.name = name
         self.camera: Camera | None = None
         self._entities = []
+        self._ui = None
         self._systems = []
         self._reactions = []
         self._events = []
@@ -157,15 +171,7 @@ class Scene:
     def spawn(self, first: Entity | Component, /, *others: Component) -> Entity:
         if isinstance(first, Entity) and not others:
             entity = first
-            components = {}
-            for f in fields(entity):
-                obj = getattr(entity, f.name)
-                if (
-                    not isinstance(obj, Component)
-                    or type(obj) is not entity._types[f.name]
-                ):
-                    raise TypeError(f"expected declared component for {f.name}")
-                components[f.name] = obj
+            components = components_of(entity)
         else:
             entity = Entity()
             components = {}
@@ -179,6 +185,27 @@ class Scene:
                 setattr(entity, name, obj)
         self._entities.append((entity, components))
         return entity
+
+    def ui(self, *, resolution: tuple[int, int]):
+        if len(resolution) != 2 or any(
+            type(n) is not int or n <= 0 for n in resolution
+        ):
+            raise ValueError("expected positive integer UI dimensions")
+
+        def register[F: Callable[[UIContext], None]](fn: F) -> F:
+            return self._register_ui(fn, resolution)
+
+        return register
+
+    @_declaration
+    def _register_ui[F: Callable](self, fn: F, resolution: tuple[int, int]) -> F:
+        hints, loc = signature(fn, 1)
+        if hints != [UIContext]:
+            raise TypeError(f"{loc}: expected a UIContext parameter")
+        if self._ui is not None:
+            raise ValueError(f"{loc}: duplicate UI declaration")
+        self._ui = (fn, resolution)
+        return fn
 
     def system(self, *, frequency: float, after: tuple[Callable, ...] = ()):
         def register[F: Callable](fn: F) -> F:
@@ -218,10 +245,20 @@ class Scene:
     def _listener(self, fn, count):
         hints, loc = signature(fn, count)
         cls = hints[0]
+        if count == 2:
+            if hints[1] is not Context:
+                raise TypeError(f"{loc}: expected a Context parameter")
+            if get_origin(cls) is Contact:
+                for t in get_args(cls):
+                    if (
+                        not isinstance(t, type)
+                        or not issubclass(t, Entity)
+                        or t is Entity
+                    ):
+                        raise TypeError(f"{loc}: expected two Entity subclasses")
+                return cls
         if not isinstance(cls, type) or not issubclass(cls, Event) or cls is Event:
             raise TypeError(f"{loc}: expected an Event subclass annotation")
-        if count == 2 and hints[1] is not Context:
-            raise TypeError(f"{loc}: expected a Context parameter")
         self._event_id(cls)
         return cls
 
@@ -270,6 +307,11 @@ class Scene:
             else:
                 setattr(obj, name, next(lanes))
 
+    def drain_tones(self) -> list[tuple[float, float]]:
+        """Consume pending (Hz, seconds) pairs in commit order during stepping."""
+        with self._lock:
+            return self._runtime.drain_tones() if self._runtime else []
+
     def close(self) -> None:
         with self._lock:
             self._stop.set()
@@ -285,20 +327,33 @@ class Scene:
         keys = []
 
         def body(fn, event_type=None):
-            return Compiler(fn, layout.refs, keys, self._event_id, event_type).compile()
+            return Compiler(fn, layout, keys, self._event_id, event_type).compile()
 
         systems = [
             {"frequency": freq, "after": deps, "body": body(fn)}
             for fn, freq, deps in self._systems
         ]
-        reactions = [
-            {"event": self._event_id(cls), "body": body(fn, cls)}
-            for cls, fn in self._reactions
-        ]
+        reactions = []
+        for cls, fn in self._reactions:
+            if get_origin(cls) is Contact:
+                selector = {"contact": [layout.type_id(t) for t in get_args(cls)]}
+            else:
+                selector = {"event": self._event_id(cls)}
+            reactions.append({**selector, "body": body(fn, cls)})
+        interface = None
+        if self._ui:
+            from ._ui_compiler import UICompiler
+
+            fn, resolution = self._ui
+            compiler = UICompiler(fn, layout, keys, self._event_id, None)
+            interface = {"resolution": resolution, "body": compiler.compile()}
         camera = self.camera
         return {
             "version": 1,
+            "ui": interface,
             "entities": entities,
+            "templates": list(layout.templates.values()),
+            "type_count": len(layout.types),
             "keys": keys,
             "systems": systems,
             "reactions": reactions,
@@ -316,6 +371,30 @@ class Layout:
         self.refs = {}
         self.meshes = []
         self.slot = 0
+        self.types = {}
+        self.templates = {}
+
+    def type_id(self, cls):
+        if not isinstance(cls, type) or not issubclass(cls, Entity) or cls is Entity:
+            raise TypeError("expected an Entity subclass")
+        return self.types.setdefault(cls, len(self.types))
+
+    def template(self, cls):
+        kind = self.type_id(cls)
+        if kind not in self.templates:
+            if not cls._generated_init:
+                raise TypeError("runtime spawn requires a generated constructor")
+            instance = cls()
+            local = Layout([])
+            local.types = self.types
+            record = local.entity(0, instance, components_of(instance))
+            if record["position"] is None:
+                raise TypeError("position requires a Transform")
+            self.templates[kind] = {
+                "entity": record,
+                "mesh": local.meshes[0] if local.meshes else None,
+            }
+        return kind
 
     def register(self, obj, paths):
         if id(obj) in self.refs:
@@ -325,11 +404,16 @@ class Layout:
     def entity(self, index, entity, components):
         paths = {}
         self.register(entity, paths)
-        mesh = position = None
+        mesh = position = velocity = collider = None
         records = []
         for name, obj in components.items():
             if getattr(entity, name) is not obj:
                 raise ValueError(f"replaced component {name} after spawn")
+            if isinstance(obj, Collider):
+                if collider is not None:
+                    raise ValueError("multiple colliders on one entity")
+                collider = obj
+                continue
             if isinstance(obj, Mesh):
                 if mesh is not None:
                     raise ValueError("multiple meshes on one entity")
@@ -340,6 +424,10 @@ class Layout:
                     raise ValueError("multiple transforms on one entity")
                 position = self.slot
             vector = isinstance(obj, Velocity)
+            if vector:
+                if velocity is not None:
+                    raise ValueError("multiple velocities on one entity")
+                velocity = self.slot
             specs: list[dict] = (
                 [{"name": "value", "type": "vec3"}] if vector else schema(type(obj))
             )
@@ -368,7 +456,25 @@ class Layout:
                     "color": list(mesh.color),
                 }
             )
-        return {"components": records}
+        size = None
+        if collider is not None:
+            if position is None:
+                raise ValueError("collider requires a transform")
+            shape = collider.shape
+            if shape is None:
+                if mesh is None:
+                    raise ValueError("Collider.from_mesh requires a mesh")
+                shape = mesh.shape
+            if shape.kind != "box":
+                raise ValueError("expected a box collider")
+            size = shape.size
+        return {
+            "collider": size,
+            "components": records,
+            "kind": self.type_id(type(entity)) if type(entity) is not Entity else None,
+            "position": position,
+            "velocity": velocity,
+        }
 
 
 class Engine:

@@ -1,7 +1,8 @@
 use crate::{
-    plan::{Camera, Mesh, Plan},
+    plan::{Camera, Frame, Plan},
     renderer::Renderer,
     scheduler::Scheduler,
+    ui::Pointer,
 };
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
@@ -21,7 +22,6 @@ use winit::{
 
 pub struct Scene {
     pub camera: Camera,
-    pub meshes: Vec<Mesh>,
     keys: Vec<String>,
 }
 
@@ -29,33 +29,31 @@ pub enum Input {
     Start,
     Key(usize, bool),
     Reset,
+    Pointer(Pointer),
 }
 
 // Only the simulation owner touches scheduler clocks. A tap can begin and
 // end between two deadlines, so individual transitions must reach input().
-pub fn simulate(
-    s: &mut Scheduler,
-    rx: Receiver<Input>,
-    latest: Arc<ArcSwap<Vec<u64>>>,
-) -> Result<()> {
+pub fn simulate(s: &mut Scheduler, rx: Receiver<Input>, latest: Arc<ArcSwap<Frame>>) -> Result<()> {
     if rx.recv().is_err() {
         return Ok(());
     }
+    s.clear_input()?;
     let epoch = Instant::now();
     let mut previous = s.state.clone();
     latest.store(previous.clone());
     let mut held = vec![0; s.key_count()];
-    let edges = vec![0; held.len()];
-    s.clear_input();
+
     loop {
         match rx.recv_timeout(Duration::from_micros(500)) {
             Ok(Input::Key(i, down)) => {
                 held[i] = down as u64;
-                s.input(held.clone(), &edges);
+                s.input(held.clone());
             }
+            Ok(Input::Pointer(event)) => s.pointer(event),
             Ok(Input::Reset) => {
                 held.fill(0);
-                s.clear_input();
+                s.clear_input()?;
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
             _ => {}
@@ -87,7 +85,6 @@ impl Scene {
                 position: [0., 0., 10.],
                 target: [0.; 3],
             }),
-            meshes: plan.meshes.clone(),
             keys: plan.keys.clone(),
         }
     }
@@ -99,7 +96,7 @@ impl Scene {
         height: u32,
         tx: Sender<Input>,
         reply: &Receiver<Result<()>>,
-        latest: &ArcSwap<Vec<u64>>,
+        latest: &ArcSwap<Frame>,
     ) -> Result<()> {
         ensure!(
             width > 0 && height > 0,
@@ -133,7 +130,7 @@ struct Desktop<'a> {
     attributes: WindowAttributes,
     keys: Vec<KeyCode>,
     scene: &'a Scene,
-    latest: &'a ArcSwap<Vec<u64>>,
+    latest: &'a ArcSwap<Frame>,
     tx: Sender<Input>,
     reply: &'a Receiver<Result<()>>,
     renderer: Option<Renderer>,
@@ -147,12 +144,16 @@ impl ApplicationHandler for Desktop<'_> {
         }
         let open = || -> Result<Renderer> {
             let window = Arc::new(events.create_window(self.attributes.clone())?);
-            pollster::block_on(Renderer::new(window, self.scene))
+            pollster::block_on(Renderer::new(window))
         };
         match open() {
             Ok(renderer) => {
+                let size = renderer.window.inner_size();
                 self.renderer = Some(renderer);
                 let _ = self.tx.send(Input::Start);
+                let _ = self
+                    .tx
+                    .send(Input::Pointer(Pointer::Resize([size.width, size.height])));
             }
             Err(e) => {
                 self.error = Some(e);
@@ -181,7 +182,30 @@ impl ApplicationHandler for Desktop<'_> {
                     }
                 }
             }
-            WindowEvent::Resized(size) => renderer.resize(size),
+            WindowEvent::CursorMoved { position, .. } => {
+                let _ = self.tx.send(Input::Pointer(Pointer::Move(Some([
+                    position.x as f32,
+                    position.y as f32,
+                ]))));
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let _ = self.tx.send(Input::Pointer(Pointer::Move(None)));
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                let _ = self
+                    .tx
+                    .send(Input::Pointer(Pointer::Button(state.is_pressed())));
+            }
+            WindowEvent::Resized(size) => {
+                let _ = self
+                    .tx
+                    .send(Input::Pointer(Pointer::Resize([size.width, size.height])));
+                renderer.resize(size);
+            }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = renderer.draw(self.scene, &self.latest.load_full()) {
                     self.error = Some(e);

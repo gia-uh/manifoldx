@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="244" viewBox="0 0 1080 244">
+<defs><linearGradient id="navy" x2="0.2" y2="1"><stop stop-color="#142d47"/><stop offset="1" stop-color="#091a2a"/></linearGradient><radialGradient id="ball" cx=".35" cy=".24" r=".75"><stop stop-color="#f8ffff"/><stop offset=".38" stop-color="#60ede7"/><stop offset="1" stop-color="#019cae"/></radialGradient></defs>
+<rect x="0" y="0" width="1080" height="244" fill="#10263d" rx="14"/>
+<rect x="32" y="29" width="1016" height="184" fill="#28516a" rx="8"/>
+<rect x="34" y="31" width="1012" height="180" fill="#11283b" rx="7"/>
+<path d="M 55,31 L 55,211" stroke="#4e889f" stroke-width="1" fill="none" stroke-dasharray="5 4"/>
+<path d="M 890,31 L 890,211" stroke="#4e889f" stroke-width="1" fill="none" stroke-dasharray="5 4"/>
+<path d="M 34,52 L 1046,52" stroke="#4e889f" stroke-width="1" fill="none" stroke-dasharray="5 4"/>
+<text x="60" y="83" text-anchor="start" font-family="DejaVu Sans" font-size="24" font-weight="600" fill="white">Score 1      Best 4      Lives 3</text>
+<rect x="890" y="52" width="136" height="46" fill="#ffcb64" rx="7"/>
+<text x="958" y="83" text-anchor="middle" font-family="DejaVu Sans" font-size="22" font-weight="700" fill="#1b2f3c">Pause</text>
+<text x="60" y="163" text-anchor="start" font-family="DejaVu Sans" font-size="21" font-weight="700" fill="#8de6da">Top left</text>
+<text x="60" y="191" text-anchor="start" font-family="DejaVu Sans" font-size="19" font-weight="400" fill="#d7e4f2">Read the match</text>
+<text x="1025" y="163" text-anchor="end" font-family="DejaVu Sans" font-size="21" font-weight="700" fill="#8de6da">Top right</text>
+<text x="1025" y="191" text-anchor="end" font-family="DejaVu Sans" font-size="19" font-weight="400" fill="#d7e4f2">Request a pause</text>
+</svg>

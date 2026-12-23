@@ -18,8 +18,12 @@ uses have been checked and retirement is authorized.
    `pyproject.toml` to `X.Y.Z` or `X.Y.ZrcN`. Match Cargo.toml and Cargo.lock
    (`X.Y.Z` or `X.Y.Z-rc.N`). Run `python3 .github/release.py version`.
 2. Push the branch. Wait for both `test` and `portable` in **Test**.
-   A PR or manual Test run rehearses packaging without publishing. Only a
-   release branch push runs both desktop tests and renders the book.
+   Every Test run compares
+   the chapter export with Chime Court, checks both games with Pyright and
+   runs the offline tests on both installed wheels. Only a release branch
+   push renders the full book and plays both games on each ABI. Check the
+   chapter figures, menus, pause, replay and Keep It Up screenshots in
+   the evidence archive.
 3. An independent reviewer follows [constitutional review](constitutional-review.md)
    for all six articles. Download `candidate-N` and `evidence-N` from the same
    successful attempt. Check all three SHA-256 values against `candidate.json`

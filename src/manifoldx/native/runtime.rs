@@ -1,6 +1,7 @@
 use crate::{
     display, jit,
-    plan::{Kind, Plan, Schema},
+    jit::Tone,
+    plan::{Frame, Kind, Plan, Schema},
     scheduler::{Event, Ports, Scheduler},
 };
 use anyhow::Result;
@@ -22,8 +23,9 @@ pub struct Runtime {
     commands: Option<Sender<(Command, Sender<Result<()>>)>>,
     owner: Option<thread::JoinHandle<()>>,
     pending: Sender<Event>,
+    tones: Receiver<Tone>,
     deferred: Receiver<Event>,
-    state: Arc<ArcSwap<Vec<u64>>>,
+    state: Arc<ArcSwap<Frame>>,
     scene: display::Scene,
 }
 
@@ -62,6 +64,7 @@ impl Runtime {
         let (schema, state) = plan.validate()?;
         let schema = Arc::new(schema);
         let (commands, requests) = unbounded::<(Command, Sender<Result<()>>)>();
+        let (tones, replay) = unbounded();
         let (incoming, pending) = unbounded();
         let (deferred, outgoing) = unbounded();
         let (started, ready) = bounded(1);
@@ -76,8 +79,13 @@ impl Runtime {
                     &plan,
                     &layout,
                     state,
-                    Ports { pending, deferred },
+                    Ports {
+                        pending,
+                        deferred,
+                        tones,
+                    },
                     |scheduler| {
+                        latest.store(scheduler.state.clone());
                         started.send(Ok(()))?;
                         for (command, reply) in requests {
                             let outcome = command(scheduler);
@@ -102,6 +110,7 @@ impl Runtime {
             commands: Some(commands),
             owner: Some(owner),
             pending: incoming,
+            tones: replay,
             deferred: outgoing,
             schema,
             state: snapshot,
@@ -134,12 +143,29 @@ impl Runtime {
         py.detach(|| {
             let (tx, rx) = unbounded();
             let state = self.state.clone();
-            let reply = self.submit(Box::new(move |s| display::simulate(s, rx, state)))?;
+            let (audio, notes) = unbounded();
+            let (shutdown, stop) = bounded(0);
+            // The desktop sink owns this receiver until the simulation
+            // restores the replay port. In silent mode, drain without playback.
+            let consumer = thread::Builder::new()
+                .name("audio".into())
+                .spawn(move || crate::audio::play(notes, stop))
+                .map_err(stopped)?;
+            let reply = self.submit(Box::new(move |s| {
+                let replay = s.replace_audio(audio);
+                let result = display::simulate(s, rx, state);
+                s.replace_audio(replay);
+                result
+            }))?;
             // Returning from the window loop drops the sole input sender, even on error.
             let result = self
                 .scene
                 .run(title, width, height, tx, &reply, &self.state);
             let stopped_result = reply.recv().map_err(stopped)?;
+            drop(shutdown);
+            consumer
+                .join()
+                .map_err(|_| stopped("audio consumer failed"))?;
             result.and(stopped_result).map_err(stopped)
         })
     }
@@ -153,9 +179,30 @@ impl Runtime {
         })
     }
 
+    fn ui_snapshot(&self) -> PyResult<String> {
+        serde_json::to_string(&self.state.load().ui).map_err(invalid)
+    }
+
+    fn drain_tones(&self) -> Vec<(f64, f64)> {
+        self.tones
+            .try_iter()
+            .take(self.tones.len())
+            .map(|tone| (tone.hz, tone.seconds))
+            .collect()
+    }
+
     fn snapshot(&self, py: Python<'_>) -> PyResult<Values> {
         let state = self.state.load_full();
-        decode(py, &self.schema.state.lanes, &state)
+        decode(py, &self.schema.state.lanes, &state.lanes)
+    }
+
+    fn instances(&self) -> Vec<(usize, Option<usize>, Option<[f64; 3]>)> {
+        let frame = self.state.load_full();
+        frame
+            .live
+            .iter()
+            .map(|b| (b.id, b.kind, b.location(&frame)))
+            .collect()
     }
 
     fn emit(&self, py: Python<'_>, event_id: usize, values: Values) -> PyResult<()> {

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="218" viewBox="0 0 1080 218">
+<defs><linearGradient id="navy" x2="0.2" y2="1"><stop stop-color="#142d47"/><stop offset="1" stop-color="#091a2a"/></linearGradient><radialGradient id="ball" cx=".35" cy=".24" r=".75"><stop stop-color="#f8ffff"/><stop offset=".38" stop-color="#60ede7"/><stop offset="1" stop-color="#019cae"/></radialGradient></defs>
+<rect x="0" y="0" width="1080" height="218" fill="url(#navy)" rx="14"/>
+<text x="27" y="55" text-anchor="start" font-family="DejaVu Sans" font-size="19" font-weight="700" fill="#70e1d7">01   INPUT</text>
+<text x="27" y="114" text-anchor="start" font-family="DejaVu Sans" font-size="27" font-weight="700" fill="white">Play</text>
+<text x="27" y="167" text-anchor="start" font-family="DejaVu Sans" font-size="22" font-weight="400" fill="#ffdb7b">NewGame</text>
+<path d="M 332,41 L 332,176" stroke="#446078" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<circle cx="332" cy="105" r="19" fill="#29526a"/>
+<path d="M 323,105 L 341,105" stroke="white" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<path d="M 334,98 L 341,105" stroke="white" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<path d="M 334,112 L 341,105" stroke="white" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<text x="385" y="55" text-anchor="start" font-family="DejaVu Sans" font-size="19" font-weight="700" fill="#70e1d7">02   SIMULATION</text>
+<text x="385" y="114" text-anchor="start" font-family="DejaVu Sans" font-size="27" font-weight="700" fill="white">120 steps/s</text>
+<text x="385" y="167" text-anchor="start" font-family="DejaVu Sans" font-size="22" font-weight="400" fill="#ffdb7b">Contacts + score</text>
+<path d="M 690,41 L 690,176" stroke="#446078" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<circle cx="690" cy="105" r="19" fill="#29526a"/>
+<path d="M 681,105 L 699,105" stroke="white" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<path d="M 692,98 L 699,105" stroke="white" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<path d="M 692,112 L 699,105" stroke="white" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<text x="743" y="55" text-anchor="start" font-family="DejaVu Sans" font-size="19" font-weight="700" fill="#70e1d7">03   PRESENTATION</text>
+<text x="743" y="114" text-anchor="start" font-family="DejaVu Sans" font-size="27" font-weight="700" fill="white">Picture + sound</text>
+<text x="743" y="167" text-anchor="start" font-family="DejaVu Sans" font-size="22" font-weight="400" fill="#ffdb7b">Latest state + notes</text>
+</svg>

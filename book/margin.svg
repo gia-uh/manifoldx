@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="304" viewBox="0 0 1080 304">
+<defs><linearGradient id="navy" x2="0.2" y2="1"><stop stop-color="#142d47"/><stop offset="1" stop-color="#091a2a"/></linearGradient><radialGradient id="ball" cx=".35" cy=".24" r=".75"><stop stop-color="#f8ffff"/><stop offset=".38" stop-color="#60ede7"/><stop offset="1" stop-color="#019cae"/></radialGradient></defs>
+<rect x="0" y="0" width="1080" height="304" fill="#10263d" rx="14"/>
+<text x="34" y="43" text-anchor="start" font-family="DejaVu Sans" font-size="21" font-weight="700" fill="#ffd56c">58 STEPS   /   GRAZE</text>
+<rect x="107.49999999999997" y="159" width="350" height="28" fill="#983820" rx="5"/>
+<rect x="107.49999999999997" y="154" width="350" height="28" fill="#f67644" rx="4"/>
+<rect x="109.49999999999997" y="155" width="346" height="3" fill="#ffb78d" rx="1"/>
+<circle cx="475.0" cy="119" r="35" fill="#43ded8"/>
+<path d="M 475.0,66 L 475.0,213" stroke="#b7ffff" stroke-width="2" fill="none" stroke-dasharray="6 4"/>
+<path d="M 457.49999999999994,153 L 457.49999999999994,213" stroke="#ffb595" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<text x="483.0" y="81" text-anchor="start" font-family="DejaVu Sans" font-size="20" font-weight="600" fill="#b7ffff">4.0</text>
+<text x="457.49999999999994" y="235" text-anchor="middle" font-family="DejaVu Sans" font-size="19" font-weight="600" fill="#ffb595">3.9</text>
+<text x="34" y="274" text-anchor="start" font-family="DejaVu Sans" font-size="23" font-weight="600" fill="white">Normal only</text>
+<text x="282.5" y="139" text-anchor="middle" font-family="DejaVu Sans" font-size="21" font-weight="600" fill="#ffb595">2.9</text>
+<path d="M 282.5,152 L 282.5,192" stroke="#813f28" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<text x="574" y="43" text-anchor="start" font-family="DejaVu Sans" font-size="21" font-weight="700" fill="#ffd56c">62 STEPS   /   CENTER IN</text>
+<rect x="682.5" y="159" width="350" height="28" fill="#983820" rx="5"/>
+<rect x="682.5" y="154" width="350" height="28" fill="#f67644" rx="4"/>
+<rect x="684.5" y="155" width="346" height="3" fill="#ffb78d" rx="1"/>
+<circle cx="1015.0" cy="119" r="35" fill="#43ded8"/>
+<path d="M 1015.0,66 L 1015.0,213" stroke="#b7ffff" stroke-width="2" fill="none" stroke-dasharray="6 4"/>
+<path d="M 1032.5,153 L 1032.5,213" stroke="#ffb595" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<text x="1023.0" y="81" text-anchor="start" font-family="DejaVu Sans" font-size="20" font-weight="600" fill="#b7ffff">4.0</text>
+<text x="1032.5" y="235" text-anchor="middle" font-family="DejaVu Sans" font-size="19" font-weight="600" fill="#ffb595">4.1</text>
+<text x="574" y="274" text-anchor="start" font-family="DejaVu Sans" font-size="23" font-weight="600" fill="white">Both modes</text>
+<text x="857.5" y="139" text-anchor="middle" font-family="DejaVu Sans" font-size="21" font-weight="600" fill="#ffb595">3.1</text>
+<path d="M 857.5,152 L 857.5,192" stroke="#813f28" stroke-width="2" fill="none" stroke-dasharray="none"/>
+<path d="M 540,33 L 540,271" stroke="#416478" stroke-width="2" fill="none" stroke-dasharray="none"/>
+</svg>
