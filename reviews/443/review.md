@@ -67,3 +67,17 @@ step 103 and the minimum taps of 12 steps originally and 18 in the exercise.
 
 This closes the chapter deferral. I relied on the author's desktop run
 for GPU evidence. Manual laptop play remains unconfirmed.
+
+## Independent editorial review of aded248..5332ca1
+
+I approve the rewrite. The opening defines a game as a simulation the
+player can influence. The photograph explains why position alone cannot
+predict motion. The first return then connects state, systems, reactions
+and deferred reporting without instructional hooks or rhetorical questions.
+
+I checked PDF pages 3–9, including all six listings and both tables.
+The Scriptorium tangle test passed for the exact 98-line archive example.
+Five RC1 CPU replays with `Engine.step` confirmed the printed measurements,
+the return on step 103 and the minimum moves of 12 and 18 steps. The
+17-step move scores only under the original rule. The engine is unchanged.
+I found no constitutional violation and relied on the prior GPU evidence.
