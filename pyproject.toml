@@ -1,6 +1,6 @@
 [project]
 name = "manifold-gfx"
-version = "1.0.0.dev0"
+version = "1.0.0rc1"
 description = "ManifoldX engine"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -8,8 +8,11 @@ license = "MIT"
 dependencies = []
 
 [build-system]
-requires = ["uv_build>=0.11.7,<0.12"]
-build-backend = "uv_build"
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
 
-[tool.uv.build-backend]
-module-name = "manifoldx"
+[tool.maturin]
+python-source = "src"
+module-name = "manifoldx._native"
+locked = true
+exclude = [{ path = "src/manifoldx/native/**", format = "wheel" }]
